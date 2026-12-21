@@ -1,0 +1,590 @@
+"""Tác vụ tự động Thảo phạt (ThaoPhatTask) cho D-Game: Thiên Hạ.
+
+Khớp chính xác logic trong `play-ANGR2TOV.js`:
+- Theo dõi trận đánh đang diễn ra (`missions.active` + `missions.additional`).
+- Xác định pha `Xe(run, now_ms)`: `march` | `play` | `orders` | `wait` | `return` | `done`.
+- Trong pha `orders`: gọi `GET /api/missions/campaign?scope=city&id=<command>`,
+  giám sát quân ta/địch từng hiệp, focus-fire đội địch ít quân nhất, tự đổi trận hình
+  khắc chế (`FORMATION_COUNTER`), dùng mưu kế Mưu sĩ khi đủ HP (>= 200), và gửi lệnh
+  `POST /api/missions/campaign/order` (tối đa 1 lần / đội / hiệp).
+- Chuẩn bị trước khi xuất quân:
+  - Tự chiêu binh (`recruit-troops`) nếu bật `auto_recruit`.
+  - Tự luyện sĩ khí song song (`train-army`) cho mọi đội chưa đạt `effective_min_morale`
+    và CHỜ đủ sĩ khí mới xuất quân (không xuất quân sớm khi đang luyện).
+- Xuất quân (`launch-campaign`): option JSON `[army_ids, formation, tactic, stage_level]`
+  hoặc `[army_ids, formation, tactic, stage_level, null, retreat_below]`.
+"""
+
+import json
+import logging
+from typing import Callable, Optional
+
+from ..catalog import (
+    ADVISOR_PLAN_HP_COST,
+    ADVISOR_PLANS,
+    CAMPAIGN_CATALOG,
+    MAX_CAMPAIGN_ARMIES,
+    barracks_training_slots,
+    calc_train_morale,
+    counter_formation,
+    effective_train_goal,
+)
+from ..catalog import allowed_campaign_stages
+from ..gateway import DThienHaGateway, GatewayError
+from .base import format_duration_s, is_army_combat_ready, now_ms_from_state
+
+logger = logging.getLogger("dthienha.tasks.thao_phat")
+
+
+def determine_campaign_phase(run: dict, now_ms: int) -> str:
+    """Xác định pha hiện tại của một chuyến Thảo phạt (khớp hàm `Xe` trong `play-ANGR2TOV.js`)."""
+    if run.get("returned"):
+        return "done"
+    battle = run.get("battle")
+    if isinstance(battle, dict) and battle.get("recalledAt") is not None:
+        return "return"
+    arrived = run.get("arrived")
+    if arrived is not None and now_ms < int(arrived):
+        return "march"
+    report = run.get("report")
+    if report:
+        ended_at = int(report.get("endedAt") or 0)
+        return "play" if (battle and now_ms < ended_at + 4000) else "return"
+    if not battle or battle.get("marching"):
+        return "wait"
+    ends_at = battle.get("endsAt")
+    if ends_at is not None and now_ms >= int(ends_at):
+        return "wait"
+    round_start = battle.get("roundStart")
+    if round_start is not None and now_ms < int(round_start):
+        return "play"
+    return "orders"
+
+
+def get_active_campaign_runs(missions: dict) -> list[dict]:
+    runs: list[dict] = []
+    if isinstance(missions.get("active"), dict):
+        runs.append(missions["active"])
+    for extra in missions.get("additional") or []:
+        if isinstance(extra, dict):
+            runs.append(extra)
+    return runs
+
+
+def build_launch_option(
+    army_ids: list[str],
+    formation: str,
+    tactic: str,
+    stage_level: int,
+    retreat_below: Optional[int] = None,
+) -> str:
+    """Đóng gói `option` JSON cho `launch-campaign` (khớp `play-ANGR2TOV.js` offset 811400+)."""
+    arr: list = [list(army_ids), formation, tactic, int(stage_level)]
+    if retreat_below is not None:
+        arr.append(None)
+        arr.append(int(retreat_below))
+    return json.dumps(arr, separators=(",", ":"))
+
+
+def _army_troops(army: dict) -> int:
+    if army.get("units") is not None:
+        return int(army.get("units") or 0)
+    if army.get("troops") is not None:
+        return int(army.get("troops") or 0)
+    total = 0
+    for g in army.get("groups") or []:
+        total += int(g.get("count") or 0)
+    return total
+
+
+def _army_title(army: dict) -> str:
+    cmd = army.get("commander")
+    if isinstance(cmd, dict) and cmd.get("title"):
+        return str(cmd["title"])
+    return str(army.get("officerTitle") or army.get("id") or "?")
+
+
+def _foe_formation(foe: dict, battle: dict) -> str:
+    fmt = foe.get("formation")
+    if fmt:
+        return str(fmt)
+    rounds = battle.get("rounds") or []
+    if rounds:
+        last_used = (rounds[-1].get("used") or {}).get(str(foe.get("id") or "")) or {}
+        if last_used.get("formation"):
+            return str(last_used["formation"])
+    return ""
+
+
+class ThaoPhatTask:
+    def __init__(
+        self,
+        gateway: DThienHaGateway,
+        city_id: str = "",
+        *,
+        camp_id: str = "grass-bandits",
+        stage_mode: str = "auto_next",
+        stage_level: int = 1,
+        army_ids: Optional[list[str]] = None,
+        formation: str = "auto",
+        tactic: str = "auto",
+        plan: str = "",
+        retreat_below: Optional[int] = None,
+        min_morale: int = 20,
+        auto_train_morale: bool = False,
+        train_morale_goal: int = 60,
+        auto_counter_formation: bool = True,
+        use_advisor_plan: str = "",
+        auto_recruit: bool = False,
+        recruit_unit_id: str = "",
+        recruit_target_count: int = 0,
+        max_runs: int = 0,
+        notify: Callable[[str], None] = print,
+    ):
+        self.gateway = gateway
+        self.city_id = str(city_id or "")
+        self.camp_id = camp_id if camp_id in CAMPAIGN_CATALOG else "grass-bandits"
+        self.stage_mode = stage_mode if stage_mode in ("auto_next", "repeat_cleared", "fixed") else "auto_next"
+        self.stage_level = max(1, int(stage_level))
+        self.army_ids = [str(a) for a in (army_ids or []) if str(a)]
+        self.formation = formation or "auto"
+        self.tactic = tactic or "auto"
+        self.plan = plan or ""
+        self.retreat_below = None if retreat_below is None else int(retreat_below)
+        self.min_morale = max(20, min(100, int(min_morale)))
+        self.auto_train_morale = bool(auto_train_morale)
+        self.train_morale_goal = train_morale_goal if train_morale_goal in (0, 60, 80, 100) else 60
+        self.auto_counter_formation = bool(auto_counter_formation)
+        self.use_advisor_plan = str(use_advisor_plan or "").strip()
+        self.auto_recruit = bool(auto_recruit)
+        self.recruit_unit_id = str(recruit_unit_id or "")
+        self.recruit_target_count = max(0, int(recruit_target_count))
+        self.max_runs = max(0, int(max_runs))
+        self.notify = notify
+
+        self.runs_completed: int = 0
+        self._ordered_rounds: set[tuple[str, int, str]] = set()
+        self._logged_rounds: set[tuple[str, int]] = set()
+        self._last_active_cmd: Optional[str] = None
+        self._next_wait_s: Optional[float] = None
+
+    def reset(self) -> None:
+        self._ordered_rounds.clear()
+        self._logged_rounds.clear()
+        self._last_active_cmd = None
+        self._next_wait_s = None
+        self.runs_completed = 0
+
+    def suggested_wait_seconds(self) -> Optional[float]:
+        return self._next_wait_s
+
+    @property
+    def effective_min_morale(self) -> int:
+        if self.auto_train_morale and self.train_morale_goal > 0:
+            return max(self.min_morale, self.train_morale_goal)
+        return self.min_morale
+
+    def _select_stage(self, missions: dict) -> Optional[int]:
+        camps = missions.get("camps") or {}
+        camp_info = camps.get(self.camp_id)
+        if isinstance(camp_info, dict):
+            unlocked = bool(camp_info.get("unlocked", True))
+            if not unlocked:
+                return None
+            cleared = int(camp_info.get("cleared") or 0)
+        else:
+            victories = missions.get("victories") or []
+            cleared = 1 if self.camp_id in victories else 0
+            if self.camp_id != "grass-bandits" and cleared == 0:
+                return None
+
+        allowed = allowed_campaign_stages(cleared)
+        if not allowed:
+            return None
+        if self.stage_mode == "auto_next":
+            return max(allowed)
+        if self.stage_mode == "repeat_cleared":
+            return cleared if cleared in allowed else allowed[0]
+        if self.stage_level in allowed:
+            return self.stage_level
+        return max(allowed)
+
+    def _target_armies_raw(self, state: dict) -> list[dict]:
+        armies = ((state.get("services") or {}).get("military") or {}).get("armies") or []
+        valid = [a for a in armies if isinstance(a, dict) and a.get("officerTitle") and int(a.get("units") or 0) > 0]
+        if self.army_ids:
+            wanted = set(self.army_ids)
+            valid = [a for a in valid if str(a.get("id") or "") in wanted]
+        return valid[:MAX_CAMPAIGN_ARMIES]
+
+    def _select_armies(self, state: dict) -> list[dict]:
+        armies = ((state.get("services") or {}).get("military") or {}).get("armies") or []
+        min_m = self.effective_min_morale
+        ready = [
+            a for a in armies
+            if isinstance(a, dict)
+            and is_army_combat_ready(a)
+            and float(a.get("morale") or 0) >= min_m
+        ]
+        if self.army_ids:
+            wanted = set(self.army_ids)
+            ready = [a for a in ready if str(a.get("id") or "") in wanted]
+        return ready[:MAX_CAMPAIGN_ARMIES]
+
+    def _maybe_recruit(self, state: dict) -> bool:
+        if not self.auto_recruit or not self.recruit_unit_id or self.recruit_target_count <= 0:
+            return False
+        city = state.get("city") or {}
+        military = ((state.get("services") or {}).get("military")) or {}
+        barracks = next(
+            (b for b in (city.get("buildings") or []) if b.get("type") == "barracks" and int(b.get("level") or 0) > 0),
+            None,
+        )
+        if not barracks:
+            return False
+        recruits = military.get("recruits") or []
+        cur_count = 0
+        for r in recruits:
+            if str(r.get("id") or "") == self.recruit_unit_id:
+                cur_count = int(r.get("count") or 0)
+                break
+        need = self.recruit_target_count - cur_count
+        if need <= 0:
+            return False
+        available_pop = int(city.get("available") or 0)
+        if available_pop <= 0:
+            return False
+        qty = min(need, available_pop)
+        b_copy = int(barracks.get("copy") or 1)
+        try:
+            self.gateway.district_action(
+                "recruit-troops",
+                target=self.recruit_unit_id,
+                option=f"{b_copy}~{qty}",
+                city_id=self.city_id or str(city.get("id") or ""),
+            )
+            self.notify(f"Đã chiêu binh {qty:,} {self.recruit_unit_id} tại Binh Trường #{b_copy}.")
+            return True
+        except GatewayError as exc:
+            self.notify(f"Không chiêu binh được: {exc}")
+            return False
+
+    def _check_and_train_morale(self, state: dict, now_ms: int) -> Optional[str]:
+        """Kiểm tra & khởi chạy luyện sĩ khí song song. Trả mã trạng thái nếu phải chờ trước khi xuất quân."""
+        if not self.auto_train_morale:
+            return None
+
+        city = state.get("city") or {}
+        military = ((state.get("services") or {}).get("military")) or {}
+        target_armies = self._target_armies_raw(state)
+        if not target_armies:
+            return None
+
+        target_goal = self.effective_min_morale
+        jobs = list(military.get("jobs") or [])
+        grain = float(((state.get("resources") or {}).get("grain")) or 0)
+        slots_info = barracks_training_slots(city.get("buildings") or [], jobs)
+        free_slots = slots_info["free"]
+        nxt_slot = slots_info["next"]
+
+        started_any = False
+        training_dues: list[int] = []
+        still_low = False
+
+        for army in target_armies:
+            aid = str(army.get("id") or "")
+            morale = int(round(float(army.get("morale") or 0)))
+            status = str(army.get("status") or "")
+            if status == "training":
+                still_low = True
+                due = army.get("trainingUntil")
+                if due is None:
+                    job = next((j for j in jobs if str(j.get("army") or "") == aid), None)
+                    due = job.get("due") if job else None
+                if due is not None:
+                    training_dues.append(int(due))
+                continue
+
+            if morale >= target_goal or morale >= 100:
+                continue
+
+            still_low = True
+            if army.get("wounded") or status != "idle":
+                continue
+
+            if free_slots <= 0 or nxt_slot is None:
+                continue
+
+            people = int(army.get("people") or army.get("units") or 0)
+            if people <= 0:
+                continue
+            goal = effective_train_goal(nxt_slot["level"], morale, self.train_morale_goal)
+            quick_rem = int(army.get("quickTraining") or 0)
+            calc = calc_train_morale(nxt_slot["level"], people, morale, goal, quick_rem)
+            if calc["rounds"] <= 0 or grain < calc["grain"]:
+                continue
+
+            option = f"{nxt_slot['school']}~{goal}~{nxt_slot['level']}~{calc['quick']}"
+            try:
+                self.gateway.district_action(
+                    "train-army",
+                    target=aid,
+                    option=option,
+                    city_id=self.city_id or str(city.get("id") or ""),
+                )
+                self.notify(
+                    f"Luyện sĩ khí đội {army.get('officerTitle')} ({morale} → mục tiêu {target_goal}, {calc['grain']} Lương)."
+                )
+                started_any = True
+                grain -= calc["grain"]
+                free_slots -= 1
+                # Cập nhật danh sách suất nếu còn luyện nhiều đội trong 1 step
+                if free_slots > 0:
+                    refreshed = self.gateway.get_state(city_id=self.city_id or None)
+                    r_city = refreshed.get("city") or {}
+                    r_mil = ((refreshed.get("services") or {}).get("military")) or {}
+                    slots_info = barracks_training_slots(r_city.get("buildings") or [], r_mil.get("jobs") or [])
+                    free_slots = slots_info["free"]
+                    nxt_slot = slots_info["next"]
+            except GatewayError as exc:
+                self.notify(f"Không luyện sĩ khí được cho {army.get('officerTitle')}: {exc}")
+
+        if started_any:
+            self._next_wait_s = 5.0
+            return "training_morale"
+
+        if still_low:
+            if training_dues:
+                soonest = min(training_dues)
+                rem_s = max(2.0, (soonest - now_ms) / 1000.0)
+                self._next_wait_s = min(rem_s + 1.0, 60.0)
+                self.notify(f"Đang chờ luyện sĩ khí đạt {target_goal} (sớm nhất còn {format_duration_s(rem_s)}).")
+            else:
+                self._next_wait_s = 15.0
+            return "waiting_morale"
+        return None
+
+    def _resolve_advisor_plan(self, ally: dict, round_num: int) -> str:
+        raw = self.use_advisor_plan or self.plan
+        if not raw:
+            return ""
+        adv = ally.get("advisor")
+        if not isinstance(adv, dict) or int(adv.get("hp") or 0) < ADVISOR_PLAN_HP_COST:
+            return ""
+        if raw == "auto":
+            return "flood" if round_num == 1 else "ambush"
+        return raw if raw in ADVISOR_PLANS else ""
+
+    def _log_battle_report(self, run: dict) -> None:
+        report = run.get("report")
+        battle = run.get("battle") or {}
+        if not isinstance(report, dict) and battle.get("won") is None:
+            return
+        won = battle.get("won") if battle.get("won") is not None else (report or {}).get("won")
+        outcome = "THẮNG" if won else "THUA"
+        level = run.get("level")
+        camp_title = CAMPAIGN_CATALOG.get(str(run.get("camp") or ""), {}).get("title", run.get("camp"))
+        rounds_cnt = len(battle.get("rounds") or [])
+        self.notify(f"Kết quả Thảo phạt {camp_title} · Ải {level}: {outcome} sau {rounds_cnt} hiệp.")
+
+    def _handle_active_run(self, run: dict, now_ms: int) -> str:
+        run_id = str(run.get("command") or "")
+        owner = str(run.get("owner") or self.city_id or "")
+        phase = determine_campaign_phase(run, now_ms)
+
+        if phase == "march":
+            arrived = int(run.get("arrived") or now_ms)
+            rem = max(2.0, (arrived - now_ms) / 1000.0)
+            self._next_wait_s = min(rem + 1.0, 30.0)
+            return f"marching ({format_duration_s(rem)})"
+
+        if phase == "return":
+            due = int(run.get("due") or now_ms)
+            rem = max(2.0, (due - now_ms) / 1000.0)
+            self._next_wait_s = min(rem + 1.0, 30.0)
+            return f"returning ({format_duration_s(rem)})"
+
+        if phase == "done":
+            self._next_wait_s = 2.0
+            return "done"
+
+        if run_id:
+            try:
+                detail = self.gateway.get_campaign_battle(run_id, owner_city_id=owner or None)
+            except GatewayError as exc:
+                self.notify(f"Lỗi đọc chiến trường Thảo phạt: {exc}")
+                self._next_wait_s = 4.0
+                return "battle_poll_error"
+            if isinstance(detail.get("run"), dict):
+                run = detail["run"]
+            if detail.get("finished"):
+                self._log_battle_report(run)
+                self.runs_completed += 1
+                self._last_active_cmd = None
+                self.notify(f"Trận Thảo phạt kết thúc (tổng hoàn thành: {self.runs_completed}).")
+                self._next_wait_s = 3.0
+                return "battle_finished"
+            if detail.get("at") is not None:
+                now_ms = int(detail["at"])
+            phase = determine_campaign_phase(run, now_ms)
+
+        if phase != "orders":
+            self._next_wait_s = 2.5
+            return f"battle_{phase}"
+
+        battle = run.get("battle") or {}
+        round_num = len(battle.get("rounds") or []) + 1
+        version = int(battle.get("version") or 3)
+        allies = [
+            a for a in (battle.get("armies") or [])
+            if a.get("side") == "ally" and a.get("status") == "ready"
+        ]
+        foes = [
+            a for a in (battle.get("armies") or [])
+            if a.get("side") == "foe" and a.get("status") == "ready"
+        ]
+
+        # Focus-fire đội địch ít quân nhất còn sống để giảm sát thương địch sớm
+        foes_sorted = sorted(foes, key=lambda f: (_army_troops(f), int(f.get("index") or 0)))
+        target_foe_obj = foes_sorted[0] if foes_sorted else None
+        target_foe = str(target_foe_obj.get("id") or "") if target_foe_obj else ""
+        target_foe_fmt = _foe_formation(target_foe_obj, battle) if target_foe_obj else ""
+
+        if (run_id, round_num) not in self._logged_rounds:
+            self._logged_rounds.add((run_id, round_num))
+            ally_desc = ", ".join(f"{_army_title(a)}({_army_troops(a)})" for a in allies)
+            foe_desc = ", ".join(
+                f"{_army_title(f)}({_army_troops(f)},{_foe_formation(f, battle) or '?'})" for f in foes_sorted
+            )
+            self.notify(f"Giám sát Hiệp {round_num} | Ta: [{ally_desc}] | Địch: [{foe_desc}]")
+
+        if not allies:
+            self._next_wait_s = 2.5
+            return "waiting_round"
+
+        sent_count = 0
+        for ally in allies:
+            aid = str(ally.get("id") or "")
+            key = (run_id, round_num, aid)
+            if key in self._ordered_rounds:
+                continue
+
+            base_fmt = (
+                (ally.get("formation") or ally.get("defaultFormation") or "truy")
+                if self.formation == "auto"
+                else self.formation
+            )
+            if self.auto_counter_formation and target_foe_fmt:
+                chosen_fmt = counter_formation(target_foe_fmt, fallback=base_fmt)
+            else:
+                chosen_fmt = base_fmt
+
+            chosen_plan = self._resolve_advisor_plan(ally, round_num)
+            if chosen_plan:
+                chosen_tac = ""
+            else:
+                chosen_tac = (
+                    (ally.get("tactic") or ally.get("defaultTactic") or "balanced")
+                    if self.tactic == "auto"
+                    else self.tactic
+                )
+
+            retreat = self.retreat_below if self.retreat_below is not None else int(ally.get("retreatBelow") or 0)
+            try:
+                self.gateway.send_campaign_order(
+                    run_id,
+                    round_num,
+                    chosen_fmt,
+                    chosen_tac,
+                    army_id=aid,
+                    target=target_foe,
+                    plan=chosen_plan,
+                    retreat_below=retreat,
+                    battle_version=version,
+                    owner_city_id=owner or None,
+                )
+                self._ordered_rounds.add(key)
+                sent_count += 1
+                action_label = f"kế={chosen_plan}" if chosen_plan else f"lệnh={chosen_tac}"
+                self.notify(
+                    f"  → Lệnh Hiệp {round_num} | {_army_title(ally)}: trận={chosen_fmt} "
+                    f"(địch {target_foe_fmt or '?'}), {action_label}, mục tiêu={target_foe}"
+                )
+            except GatewayError as exc:
+                self.notify(f"Lỗi gửi lệnh hiệp {round_num} cho đội {aid}: {exc}")
+
+        self._next_wait_s = 3.0 if sent_count else 2.5
+        return "orders_sent"
+
+    def run_step(self) -> str:
+        self._next_wait_s = None
+        state = self.gateway.get_state(city_id=self.city_id or None)
+        city = state.get("city") or {}
+        missions = ((state.get("services") or {}).get("missions")) or {}
+        now_ms = now_ms_from_state(state)
+
+        active_runs = get_active_campaign_runs(missions)
+        campaign_runs = [r for r in active_runs if r.get("camp") in CAMPAIGN_CATALOG]
+
+        if self._last_active_cmd and not any(str(r.get("command") or "") == self._last_active_cmd for r in campaign_runs):
+            self.runs_completed += 1
+            self.notify(f"Đoàn quân Thảo phạt đã trở về (tổng lượt: {self.runs_completed}).")
+            self._last_active_cmd = None
+
+        if campaign_runs:
+            run = campaign_runs[0]
+            self._last_active_cmd = str(run.get("command") or "")
+            return self._handle_active_run(run, now_ms)
+
+        if self.max_runs > 0 and self.runs_completed >= self.max_runs:
+            self.notify(f"Đã hoàn thành đủ {self.runs_completed}/{self.max_runs} lượt Thảo phạt.")
+            return "max_runs_reached"
+
+        if self._maybe_recruit(state):
+            self._next_wait_s = 3.0
+            return "recruited"
+
+        train_status = self._check_and_train_morale(state, now_ms)
+        if train_status is not None:
+            return train_status
+
+        stage = self._select_stage(missions)
+        if stage is None:
+            self.notify(f"Chiến dịch '{self.camp_id}' chưa được mở khóa.")
+            self._next_wait_s = 60.0
+            return "camp_locked"
+
+        ready_armies = self._select_armies(state)
+        if not ready_armies:
+            self.notify(
+                f"Chưa có đội quân sẵn sàng xuất chinh (cần tướng, quân số > 0, sĩ khí >= {self.effective_min_morale})."
+            )
+            self._next_wait_s = 25.0
+            return "no_ready_army"
+
+        chosen_ids = [str(a["id"]) for a in ready_armies]
+        option_json = build_launch_option(
+            chosen_ids,
+            self.formation,
+            self.tactic,
+            stage,
+            retreat_below=self.retreat_below,
+        )
+        camp_title = CAMPAIGN_CATALOG[self.camp_id]["title"]
+        try:
+            self.gateway.district_action(
+                "launch-campaign",
+                target=self.camp_id,
+                option=option_json,
+                city_id=self.city_id or str(city.get("id") or ""),
+            )
+            self.notify(
+                f"Đã xuất quân Thảo phạt {camp_title} · Ải {stage} ({len(chosen_ids)} đội, "
+                f"trận: {self.formation}, khắc chế: {self.auto_counter_formation}, mưu kế: {self.use_advisor_plan or 'tắt'})."
+            )
+            self._next_wait_s = 4.0
+            return "launched"
+        except GatewayError as exc:
+            self.notify(f"Không thể xuất quân Thảo phạt {camp_title} ải {stage}: {exc}")
+            self._next_wait_s = 20.0
+            return "launch_failed"

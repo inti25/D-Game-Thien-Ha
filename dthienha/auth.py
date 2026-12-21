@@ -1,0 +1,337 @@
+"""Xác thực phiên D-Game: Thiên Hạ (play.dgamethienha.xyz).
+
+Lưu ý quan trọng về Cloudflare Turnstile:
+- Endpoint `POST /account {"op": "login", ...}` được bảo vệ bởi Cloudflare Turnstile
+  khi `/account {"op": "me"}` trả về `turnstileKey`.
+- Tool tuyệt đối KHÔNG tự động giải hoặc vượt Turnstile.
+- Thay vào đó hỗ trợ:
+  1. Đăng nhập bằng Cookie (người dùng đăng nhập trên trình duyệt, copy header Cookie).
+  2. Đăng nhập bằng Connect URL / 64-hex token (`/connect#<64-hex>`).
+  3. Đăng nhập trực tiếp bằng tài khoản/mật khẩu khi không có Turnstile hoặc khi người dùng
+     tự cung cấp `captcha_token` hợp lệ.
+"""
+
+from dataclasses import dataclass, field
+import re
+from typing import Any, Optional
+from urllib.parse import quote, urlsplit
+
+import requests
+
+from .catalog import DEFAULT_BASE_URL
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+_HEX64_RE = re.compile(r"([0-9a-f]{64})", re.IGNORECASE)
+
+
+class LoginError(Exception):
+    """Lỗi đăng nhập chung."""
+
+
+class TurnstileRequiredError(LoginError):
+    """Cổng đăng nhập đang bật Cloudflare Turnstile và không có captcha token."""
+
+    def __init__(self, turnstile_key: str, message: Optional[str] = None):
+        self.turnstile_key = turnstile_key
+        super().__init__(
+            message
+            or (
+                f"Cổng đăng nhập play.dgamethienha.xyz đang yêu cầu Cloudflare Turnstile "
+                f"(sitekey: {turnstile_key}). Tool không tự giải/vượt Turnstile. "
+                "Vui lòng đăng nhập trên trình duyệt rồi dùng Cookie hoặc Connect URL."
+            )
+        )
+
+
+@dataclass
+class SessionInfo:
+    user_id: str
+    login: str
+    email: str = ""
+    server_id: str = "S1"
+    play: bool = False
+    servers: list[dict[str, Any]] = field(default_factory=list)
+    turnstile_key: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+def normalize_proxy_url(
+    raw: Optional[str],
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+) -> Optional[str]:
+    """Chuẩn hóa chuỗi proxy (http, https, socks5 -> socks5h)."""
+    if not raw:
+        return None
+    raw = raw.strip()
+    if not raw:
+        return None
+
+    if "://" in raw:
+        scheme, rest = raw.split("://", 1)
+    else:
+        scheme, rest = "http", raw
+
+    u = (username or "").strip() or None
+    p = (password or "").strip() or None
+
+    if "@" not in rest and ":" in rest:
+        parts = rest.split(":")
+        if len(parts) == 4:
+            host, port, inline_user, inline_pwd = parts
+            rest = f"{host}:{port}"
+            if not u:
+                u = inline_user
+            if not p:
+                p = inline_pwd
+
+    if "@" not in rest and (u or p):
+        quoted_u = quote(u, safe="") if u else ""
+        quoted_p = quote(p, safe="") if p else ""
+        if quoted_u and quoted_p:
+            rest = f"{quoted_u}:{quoted_p}@{rest}"
+        elif quoted_u:
+            rest = f"{quoted_u}@{rest}"
+
+    candidate = f"{scheme}://{rest}"
+    parsed = urlsplit(candidate)
+    scheme_lower = parsed.scheme.lower()
+    if scheme_lower not in {"http", "https", "socks5", "socks5h"}:
+        raise ValueError(
+            f"Giao thức proxy '{parsed.scheme}' không được hỗ trợ. Chỉ hỗ trợ http, https, socks5."
+        )
+    if not parsed.hostname:
+        raise ValueError("Địa chỉ Proxy thiếu thông tin host.")
+    if not parsed.port:
+        raise ValueError("Địa chỉ Proxy cần chỉ định cổng (port).")
+
+    if scheme_lower == "socks5":
+        return parsed._replace(scheme="socks5h").geturl()
+    return parsed._replace(scheme=scheme_lower).geturl()
+
+
+def apply_proxy_to_session(
+    session: requests.Session,
+    proxy_raw: Optional[str],
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+) -> Optional[str]:
+    normalized = normalize_proxy_url(proxy_raw, username=username, password=password)
+    if normalized:
+        session.proxies = {"http": normalized, "https": normalized}
+    else:
+        session.proxies = {}
+    return normalized
+
+
+def parse_cookie_header(cookie_str: str) -> dict[str, str]:
+    """Chuyển chuỗi header `Cookie: a=1; b=2` thành dict."""
+    cookies: dict[str, str] = {}
+    raw = str(cookie_str or "").strip()
+    if raw.lower().startswith("cookie:"):
+        raw = raw[7:].strip()
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if name:
+            cookies[name] = value
+    return cookies
+
+
+def extract_connect_token(token_or_url: str) -> str:
+    """Trích xuất token 64 ký tự hex từ URL `/connect#<hex>` hoặc chuỗi token thô."""
+    raw = str(token_or_url or "").strip()
+    if not raw:
+        raise LoginError("Thiếu Connect URL hoặc token 64 ký tự hex.")
+    if "#" in raw:
+        raw = raw.split("#", 1)[1].strip()
+    m = _HEX64_RE.fullmatch(raw)
+    if not m:
+        raise LoginError("Connect token không hợp lệ (cần đúng 64 ký tự hex).")
+    return m.group(1).lower()
+
+
+def _account_headers(base_url: str) -> dict[str, str]:
+    origin = base_url.rstrip("/")
+    return {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+        "Origin": origin,
+        "Referer": f"{origin}/",
+    }
+
+
+def _post_account(
+    session: requests.Session,
+    payload: dict[str, Any],
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    url = f"{base_url.rstrip('/')}/account"
+    try:
+        resp = session.post(url, json=payload, headers=_account_headers(base_url), timeout=timeout)
+    except requests.RequestException as exc:
+        raise LoginError(f"Không kết nối được {url}: {exc}") from exc
+
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise LoginError(f"Máy chủ trả dữ liệu không phải JSON (HTTP {resp.status_code}).") from exc
+
+    if not isinstance(data, dict):
+        raise LoginError(f"Phản hồi /account không hợp lệ (HTTP {resp.status_code}).")
+
+    if resp.status_code >= 400:
+        raise LoginError(str(data.get("error") or f"Lỗi xác thực (HTTP {resp.status_code})."))
+    return data
+
+
+def _build_session_info(data: dict[str, Any], server_id: str = "S1") -> SessionInfo:
+    user = data.get("user") or {}
+    return SessionInfo(
+        user_id=str(user.get("id") or ""),
+        login=str(user.get("login") or ""),
+        email=str(user.get("email") or ""),
+        server_id=server_id,
+        play=bool(data.get("play")),
+        servers=list(data.get("servers") or []),
+        turnstile_key=str(data.get("turnstileKey") or ""),
+        raw=data,
+    )
+
+
+def fetch_account_me(
+    session: requests.Session,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    server_id: str = "S1",
+    timeout: float = 20.0,
+) -> SessionInfo:
+    """Gọi `POST /account {"op": "me"}` để kiểm tra phiên hiện tại và trạng thái Turnstile."""
+    data = _post_account(session, {"op": "me"}, base_url=base_url, timeout=timeout)
+    return _build_session_info(data, server_id=server_id)
+
+
+def enter_server(
+    session: requests.Session,
+    server_id: str = "S1",
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout: float = 20.0,
+) -> str:
+    """Gọi `POST /account {"op": "enter", "server": server_id}` và trả URL `/connect#<token>`."""
+    data = _post_account(session, {"op": "enter", "server": server_id}, base_url=base_url, timeout=timeout)
+    url = str(data.get("url") or "")
+    if not url:
+        raise LoginError("Máy chủ không trả địa chỉ /connect sau lệnh enter.")
+    return url
+
+
+def exchange_connect_token(
+    session: requests.Session,
+    token_or_url: str,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    token = extract_connect_token(token_or_url)
+    return _post_account(session, {"op": "exchange", "token": token}, base_url=base_url, timeout=timeout)
+
+
+def login_with_cookie(
+    session: requests.Session,
+    cookie_str: str,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    server_id: str = "S1",
+    timeout: float = 20.0,
+) -> SessionInfo:
+    """Nạp Cookie từ trình duyệt vào session và xác minh qua `/account {"op": "me"}`."""
+    cookies = parse_cookie_header(cookie_str)
+    if not cookies:
+        raise LoginError("Chuỗi Cookie rỗng hoặc không đúng định dạng `name=value; ...`.")
+    parsed = urlsplit(base_url)
+    domain = parsed.hostname or ""
+    for name, value in cookies.items():
+        session.cookies.set(name, value, domain=domain, path="/")
+
+    info = fetch_account_me(session, base_url=base_url, server_id=server_id, timeout=timeout)
+    if not info.user_id:
+        raise LoginError("Cookie không hợp lệ hoặc phiên đã hết hạn (không tìm thấy user).")
+    return info
+
+
+def login_with_connect_token(
+    session: requests.Session,
+    token_or_url: str,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    server_id: str = "S1",
+    timeout: float = 20.0,
+) -> SessionInfo:
+    """Đổi Connect URL / 64-hex token sang cookie phiên rồi xác minh bằng `me`."""
+    exchange_connect_token(session, token_or_url, base_url=base_url, timeout=timeout)
+    info = fetch_account_me(session, base_url=base_url, server_id=server_id, timeout=timeout)
+    if not info.user_id:
+        raise LoginError("Đổi Connect token thành công nhưng không lấy được thông tin user.")
+    return info
+
+
+def login_with_credentials(
+    session: requests.Session,
+    username: str,
+    password: str,
+    *,
+    server_id: str = "S1",
+    captcha_token: Optional[str] = None,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout: float = 20.0,
+) -> SessionInfo:
+    """Đăng nhập bằng username/password nếu không bị chặn Turnstile hoặc có sẵn captcha_token."""
+    clean_user = str(username or "").strip().lower()
+    if not clean_user or not password:
+        raise LoginError("Cần nhập đầy đủ tên đăng nhập và mật khẩu.")
+
+    precheck = fetch_account_me(session, base_url=base_url, server_id=server_id, timeout=timeout)
+    if precheck.turnstile_key and not captcha_token:
+        raise TurnstileRequiredError(precheck.turnstile_key)
+
+    payload: dict[str, Any] = {
+        "op": "login",
+        "login": clean_user,
+        "password": password,
+    }
+    if captcha_token:
+        payload["captcha"] = captcha_token
+
+    _post_account(session, payload, base_url=base_url, timeout=timeout)
+    info = fetch_account_me(session, base_url=base_url, server_id=server_id, timeout=timeout)
+    if not info.user_id:
+        raise LoginError("Đăng nhập thất bại: không nhận được thông tin tài khoản.")
+
+    if not info.play:
+        try:
+            connect_url = enter_server(session, server_id=server_id, base_url=base_url, timeout=timeout)
+            exchange_connect_token(session, connect_url, base_url=base_url, timeout=timeout)
+            info = fetch_account_me(session, base_url=base_url, server_id=server_id, timeout=timeout)
+        except LoginError:
+            pass
+    return info
+
+
+def watch_session(
+    session: requests.Session,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    return _post_account(session, {"op": "watch"}, base_url=base_url, timeout=timeout)

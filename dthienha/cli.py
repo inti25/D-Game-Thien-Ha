@@ -1,0 +1,382 @@
+"""CLI cho Auto D-Game: Thiên Hạ (`dthienha <command>`)."""
+
+import argparse
+import json
+import os
+import sys
+import time
+from typing import Optional
+
+import requests
+
+from .auth import (
+    LoginError,
+    TurnstileRequiredError,
+    apply_proxy_to_session,
+    login_with_connect_token,
+    login_with_cookie,
+    login_with_credentials,
+)
+from .catalog import BUILDING_LABELS, CAMPAIGN_CATALOG, DEFAULT_BASE_URL, TECH_LABELS
+from .engine import AutomationEngine
+from .gateway import DThienHaGateway, GatewayError
+from .military import provision_squads, train_army_morale
+from .profile import BuildingCityConfig, BuildingPlan, ProfileStore, TechPlan
+from .tasks.building import BuildingTask
+from .tasks.research import ResearchTask
+from .tasks.thao_phat import ThaoPhatTask
+
+
+def _load_json_config(path: Optional[str]) -> dict:
+    if not path:
+        return {}
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway, str, str]:
+    base_url = getattr(args, "base_url", None) or cfg.get("base_url") or DEFAULT_BASE_URL
+    server_id = getattr(args, "server", None) or cfg.get("server_id") or "S1"
+    username = getattr(args, "username", None) or cfg.get("username") or ""
+    cookie = getattr(args, "cookie", None) or os.environ.get("DTHIENHA_COOKIE", "") or cfg.get("cookie") or ""
+    connect_url = (
+        getattr(args, "connect_url", None)
+        or os.environ.get("DTHIENHA_CONNECT_URL", "")
+        or cfg.get("connect_url")
+        or ""
+    )
+    password = (
+        getattr(args, "password", None)
+        or os.environ.get("DTHIENHA_PASSWORD", "")
+        or cfg.get("password")
+        or ""
+    )
+    proxy = getattr(args, "proxy", None) or cfg.get("proxy") or ""
+    proxy_user = cfg.get("proxy_user") or ""
+    proxy_pass = cfg.get("proxy_pass") or ""
+
+    sess = requests.Session()
+    if proxy:
+        apply_proxy_to_session(sess, proxy, proxy_user, proxy_pass)
+
+    if cookie:
+        info = login_with_cookie(sess, cookie, base_url=base_url, server_id=server_id)
+    elif connect_url:
+        info = login_with_connect_token(sess, connect_url, base_url=base_url, server_id=server_id)
+    elif username and password:
+        info = login_with_credentials(sess, username, password, server_id=server_id, base_url=base_url)
+    else:
+        raise LoginError("Cần cung cấp --cookie, --connect-url, hoặc --username kèm DTHIENHA_PASSWORD.")
+
+    gw = DThienHaGateway(sess, info.user_id, base_url=base_url)
+    return gw, (info.login or username or info.user_id), server_id
+
+
+def _add_auth_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", help="Đường dẫn file JSON cấu hình")
+    parser.add_argument("--base-url", default=None, help=f"Địa chỉ game (mặc định {DEFAULT_BASE_URL})")
+    parser.add_argument("--server", default=None, help="Mã máy chủ (mặc định S1)")
+    parser.add_argument("--username", default=None, help="Tên tài khoản")
+    parser.add_argument("--cookie", default=None, help="Chuỗi Cookie header từ trình duyệt (hoặc DTHIENHA_COOKIE)")
+    parser.add_argument("--connect-url", default=None, help="URL /connect#<64-hex> hoặc token 64-hex")
+    parser.add_argument("--password", default=None, help="Mật khẩu (chỉ dùng khi không có Turnstile)")
+    parser.add_argument("--proxy", default=None, help="Proxy (http/https/socks5)")
+    parser.add_argument("--city-id", default=None, help="ID thành mục tiêu")
+    parser.add_argument("--interval", type=float, default=None, help="Chu kỳ lặp (giây)")
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    city_id = args.city_id or cfg.get("city_id") or None
+    state = gw.get_state(city_id=city_id)
+    city = state.get("city") or {}
+    res = state.get("resources") or {}
+    services = state.get("services") or {}
+    print(f"=== {username} @ {server_id} ===")
+    print(f"Thành: {city.get('title')} (id={city.get('id')}, Lv.{city.get('level')})")
+    print(
+        f"Tài nguyên: Lương={res.get('grain', 0):,} | Gỗ={res.get('wood', 0):,} | "
+        f"Đá={res.get('stone', 0):,} | KL={res.get('iron', 0):,} | Vàng={res.get('gold', 0):,}"
+    )
+    print("\nCông trình:")
+    for b in city.get("buildings") or []:
+        btype = str(b.get("type") or "")
+        print(f"  - {BUILDING_LABELS.get(btype, btype)} ({btype} #{b.get('copy', 1)}): Lv.{b.get('level', 0)}")
+    print("\nKhoa kỹ:")
+    tech = services.get("technology") or {}
+    for subj, label in TECH_LABELS.items():
+        if subj in tech:
+            print(f"  - {label} ({subj}): Lv.{tech[subj]}")
+    print("\nChiến dịch Thảo phạt:")
+    camps = (services.get("missions") or {}).get("camps") or {}
+    for cid, meta in CAMPAIGN_CATALOG.items():
+        info = camps.get(cid) or {}
+        print(f"  - {meta['title']} ({cid}): cleared={info.get('cleared', 0)}, unlocked={info.get('unlocked', False)}")
+    return 0
+
+
+def _run_loop(engine: AutomationEngine, label: str) -> int:
+    print(f"Đang chạy {label}. Nhấn Ctrl+C để dừng.")
+    try:
+        while any(v["running"] for v in engine.snapshot_statuses().values()):
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nĐang dừng...")
+        engine.stop_all()
+    return 0
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    bp = profile.building
+    if args.city_id:
+        city_id = args.city_id
+    else:
+        city_id = cfg.get("city_id") or next(iter(bp.cities.keys()), "")
+    if not city_id:
+        state = gw.get_state()
+        city_id = str((state.get("city") or {}).get("id") or "")
+    plans = bp.cities.get(city_id, BuildingCityConfig()).plans
+    if args.once:
+        task = BuildingTask(gw, city_id, plans, even_upgrade=bp.even_upgrade, use_queue=bp.use_queue)
+        print("Kết quả:", task.run_step())
+        return 0
+    engine = AutomationEngine(log_cb=lambda t, m: print(m))
+    task = BuildingTask(gw, city_id, plans, even_upgrade=bp.even_upgrade, use_queue=bp.use_queue, notify=print)
+    engine.start("building", task, interval=args.interval or bp.interval_seconds)
+    return _run_loop(engine, "Xây dựng")
+
+
+def _cmd_research(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    rp = profile.research
+    city_id = args.city_id or cfg.get("city_id") or rp.city_id
+    plans = rp.plans or [TechPlan(subject="logging", target_level=5), TechPlan(subject="farming", target_level=5)]
+    if args.once:
+        task = ResearchTask(gw, city_id, plans, even_research=rp.even_research, use_queue=rp.use_queue)
+        print("Kết quả:", task.run_step())
+        return 0
+    engine = AutomationEngine(log_cb=lambda t, m: print(m))
+    task = ResearchTask(gw, city_id, plans, even_research=rp.even_research, use_queue=rp.use_queue, notify=print)
+    engine.start("research", task, interval=args.interval or rp.interval_seconds)
+    return _run_loop(engine, "Nghiên cứu")
+
+
+def _cmd_prepare_armies(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    city_id = args.city_id or cfg.get("city_id") or ""
+    if not city_id:
+        st = gw.get_state()
+        city_id = str((st.get("city") or {}).get("id") or "")
+
+    print(f"=== Biên chế {args.num_armies} đội quân tại {username} @ {server_id} (city={city_id}) ===")
+    res = provision_squads(
+        gw,
+        city_id,
+        num_armies=args.num_armies,
+        infantry_per_army=args.infantry,
+        archery_per_army=args.archery,
+        cavalry_per_army=args.cavalry,
+        require_advisor=not args.no_advisor,
+        default_formation=args.formation,
+        default_tactic=args.tactic,
+        retreat_below=args.retreat_below,
+        notify=print,
+    )
+    print(f"Đã chiêu thêm: {res['recruited'] or 'không cần'}")
+    if args.train_morale > 0:
+        for idx in range(len(res["armies"])):
+            st_cur = gw.get_state(city_id=city_id, full_sync=True)
+            armies = ((st_cur.get("services") or {}).get("military") or {}).get("armies") or []
+            if idx >= len(armies):
+                break
+            a = armies[idx]
+            tr = train_army_morale(gw, city_id, st_cur, str(a["id"]), target_morale=args.train_morale)
+            print(f"  Luyện sĩ khí [{a.get('officerTitle')}]: {tr}")
+    final_st = gw.get_state(city_id=city_id, full_sync=True)
+    for a in ((final_st.get("services") or {}).get("military") or {}).get("armies") or []:
+        groups = ", ".join(f"{g['kind']}={g['count']}" for g in (a.get("groups") or []))
+        print(
+            f"  • id={a['id']} | {a.get('officerTitle')} + {a.get('advisorTitle') or '—'} "
+            f"| {groups} | sĩ khí={a.get('morale')} | trạng thái={a.get('status')}"
+        )
+    return 0
+
+
+def _cmd_thao_phat(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    tp = profile.thao_phat
+    city_id = args.city_id or cfg.get("city_id") or tp.city_id
+    army_ids = [a.strip() for a in args.army_ids.split(",") if a.strip()] if args.army_ids else tp.army_ids
+    train_goal = args.train_morale if args.train_morale is not None else tp.train_morale_goal
+    auto_train = (args.train_morale is not None and args.train_morale > 0) or tp.auto_train_morale
+    min_morale = args.min_morale if args.min_morale is not None else (train_goal if auto_train else tp.min_morale)
+    task = ThaoPhatTask(
+        gw,
+        city_id,
+        camp_id=args.camp or tp.camp_id,
+        stage_mode=args.stage_mode or tp.stage_mode,
+        stage_level=args.stage or tp.stage_level,
+        army_ids=army_ids,
+        formation=args.formation or tp.formation,
+        tactic=args.tactic or tp.tactic,
+        retreat_below=args.retreat_below if args.retreat_below is not None else tp.retreat_below,
+        min_morale=min_morale,
+        auto_train_morale=auto_train,
+        train_morale_goal=train_goal if train_goal in (0, 60, 80, 100) else 100,
+        auto_counter_formation=(not args.no_counter_formation) if args.no_counter_formation else tp.auto_counter_formation,
+        use_advisor_plan=args.advisor_plan if args.advisor_plan is not None else tp.use_advisor_plan,
+        auto_recruit=tp.auto_recruit,
+        recruit_unit_id=tp.recruit_unit_id,
+        recruit_target_count=tp.recruit_target_count,
+        max_runs=args.max_runs if args.max_runs is not None else tp.max_runs,
+        notify=lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True),
+    )
+    if args.once:
+        print("Kết quả:", task.run_step(), flush=True)
+        return 0
+    engine = AutomationEngine(log_cb=lambda t, m: print(m, flush=True))
+    engine.start("thaophat", task, interval=args.interval or tp.interval_seconds)
+    return _run_loop(engine, "Thảo phạt")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    city_id = args.city_id or cfg.get("city_id") or ""
+    engine = AutomationEngine(log_cb=lambda t, m: print(f"[{t}] {m}"))
+
+    bp = profile.building
+    if bp.cities:
+        b_tasks = [
+            BuildingTask(gw, cid, c.plans, even_upgrade=bp.even_upgrade, use_queue=bp.use_queue)
+            for cid, c in bp.cities.items()
+            if c.enabled and c.plans
+        ]
+        if b_tasks:
+            engine.start("building", b_tasks if len(b_tasks) > 1 else b_tasks[0], interval=bp.interval_seconds)
+
+    rp = profile.research
+    if rp.plans:
+        engine.start(
+            "research",
+            ResearchTask(gw, rp.city_id or city_id, rp.plans, even_research=rp.even_research, use_queue=rp.use_queue),
+            interval=rp.interval_seconds,
+        )
+
+    tp = profile.thao_phat
+    engine.start(
+        "thaophat",
+        ThaoPhatTask(
+            gw,
+            tp.city_id or city_id,
+            camp_id=tp.camp_id,
+            stage_mode=tp.stage_mode,
+            stage_level=tp.stage_level,
+            army_ids=tp.army_ids,
+            formation=tp.formation,
+            tactic=tp.tactic,
+            retreat_below=tp.retreat_below,
+            auto_train_morale=tp.auto_train_morale,
+            train_morale_goal=tp.train_morale_goal,
+            max_runs=tp.max_runs,
+        ),
+        interval=tp.interval_seconds,
+    )
+    return _run_loop(engine, "Tất cả tác vụ")
+
+
+def _cmd_web(args: argparse.Namespace) -> int:
+    from .web.server import main as web_main
+
+    web_args = ["--host", args.host, "--port", str(args.port)]
+    return web_main(web_args)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dthienha",
+        description="Auto Xây dựng, Nghiên cứu, Thảo phạt cho D-Game: Thiên Hạ (play.dgamethienha.xyz)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Kiểm tra trạng thái thành, công trình, khoa kỹ và Thảo phạt")
+    _add_auth_args(p_ins)
+    p_ins.set_defaults(func=_cmd_inspect)
+
+    p_bld = sub.add_parser("build", help="Chạy tự động Xây dựng")
+    _add_auth_args(p_bld)
+    p_bld.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_bld.set_defaults(func=_cmd_build)
+
+    p_res = sub.add_parser("research", help="Chạy tự động Nghiên cứu")
+    _add_auth_args(p_res)
+    p_res.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_res.set_defaults(func=_cmd_research)
+
+    p_pa = sub.add_parser("prepare-armies", help="Biên chế quân đội (tướng, mưu sĩ, quân số) và luyện sĩ khí")
+    _add_auth_args(p_pa)
+    p_pa.add_argument("--num-armies", type=int, default=3)
+    p_pa.add_argument("--infantry", type=int, default=1000)
+    p_pa.add_argument("--archery", type=int, default=1000)
+    p_pa.add_argument("--cavalry", type=int, default=0)
+    p_pa.add_argument("--no-advisor", action="store_true")
+    p_pa.add_argument("--formation", default="truy")
+    p_pa.add_argument("--tactic", default="assault")
+    p_pa.add_argument("--retreat-below", type=int, default=0)
+    p_pa.add_argument("--train-morale", type=int, default=100, help="Luyện sĩ khí đến mức này (0 = không luyện)")
+    p_pa.set_defaults(func=_cmd_prepare_armies)
+
+    p_tp = sub.add_parser("thao-phat", help="Chạy tự động Thảo phạt")
+    _add_auth_args(p_tp)
+    p_tp.add_argument("--camp", choices=list(CAMPAIGN_CATALOG.keys()), default=None)
+    p_tp.add_argument("--stage-mode", choices=["auto_next", "repeat_cleared", "fixed"], default=None)
+    p_tp.add_argument("--stage", type=int, default=None)
+    p_tp.add_argument("--army-ids", default=None, help="Danh sách army_id cách nhau bằng dấu phẩy")
+    p_tp.add_argument("--formation", default=None)
+    p_tp.add_argument("--tactic", default=None)
+    p_tp.add_argument("--retreat-below", type=int, default=None)
+    p_tp.add_argument("--min-morale", type=int, default=None)
+    p_tp.add_argument("--train-morale", type=int, default=None, help="Mục tiêu sĩ khí (0|60|80|100)")
+    p_tp.add_argument("--no-counter-formation", action="store_true")
+    p_tp.add_argument("--advisor-plan", default=None, help="Mưu kế Mưu sĩ: auto|ambush|onslaught|flood|fire|counter")
+    p_tp.add_argument("--max-runs", type=int, default=None)
+    p_tp.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_tp.set_defaults(func=_cmd_thao_phat)
+
+    p_run = sub.add_parser("run", help="Chạy đồng thời Xây dựng + Nghiên cứu + Thảo phạt")
+    _add_auth_args(p_run)
+    p_run.set_defaults(func=_cmd_run)
+
+    p_web = sub.add_parser("web", help="Khởi động Bảng điều khiển Web Dashboard")
+    p_web.add_argument("--host", default="127.0.0.1")
+    p_web.add_argument("--port", type=int, default=8080)
+    p_web.set_defaults(func=_cmd_web)
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except TurnstileRequiredError as exc:
+        print(f"[Turnstile] {exc}", file=sys.stderr)
+        return 2
+    except (LoginError, GatewayError, ValueError, OSError) as exc:
+        print(f"[Lỗi] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

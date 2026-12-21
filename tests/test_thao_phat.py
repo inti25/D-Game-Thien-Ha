@@ -1,0 +1,293 @@
+"""Tests for ThaoPhatTask and campaign helpers."""
+
+import json
+
+from dthienha.catalog import allowed_campaign_stages, calc_train_morale
+from dthienha.tasks.thao_phat import ThaoPhatTask, build_launch_option, determine_campaign_phase
+
+
+class _FakeGateway:
+    def __init__(self, state, battle_detail=None):
+        self.state = state
+        self.battle_detail = battle_detail or {}
+        self.district_calls = []
+        self.orders = []
+
+    def get_state(self, city_id=None, **kwargs):
+        return self.state
+
+    def district_action(self, action, target="", option="", **kwargs):
+        self.district_calls.append((action, target, option, kwargs))
+        return {"ok": True}
+
+    def get_campaign_battle(self, run_id, owner_city_id=None):
+        return self.battle_detail
+
+    def send_campaign_order(self, run_id, round_num, formation, tactic, **kwargs):
+        self.orders.append((run_id, round_num, formation, tactic, kwargs))
+        return {"ok": True}
+
+
+def test_allowed_stages_and_launch_option():
+    assert allowed_campaign_stages(0) == [1]
+    assert allowed_campaign_stages(5) == [4, 5, 6]
+    assert json.loads(build_launch_option(["a1"], "truy", "assault", 3)) == [["a1"], "truy", "assault", 3]
+    assert json.loads(build_launch_option(["a1"], "truy", "assault", 3, retreat_below=20)) == [
+        ["a1"],
+        "truy",
+        "assault",
+        3,
+        None,
+        20,
+    ]
+
+
+def test_calc_train_morale():
+    res = calc_train_morale(barracks_level=1, people=100, current_morale=40, goal=60, quick_remaining=5)
+    assert res["rounds"] == 2
+    assert res["quick"] == 2
+    assert res["grain"] == 100
+
+
+def test_determine_campaign_phase():
+    assert determine_campaign_phase({"returned": True}, 1000) == "done"
+    assert determine_campaign_phase({"arrived": 5000}, 1000) == "march"
+    assert determine_campaign_phase({"arrived": 500, "battle": {"recalledAt": 800}}, 1000) == "return"
+    assert (
+        determine_campaign_phase(
+            {"arrived": 500, "battle": {"marching": False, "roundStart": 900, "endsAt": 5000}}, 1000
+        )
+        == "orders"
+    )
+
+
+def test_thao_phat_launches_campaign():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 5000},
+        "city": {"id": "c1", "buildings": [{"type": "barracks", "copy": 1, "level": 3}]},
+        "services": {
+            "military": {
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Trương Phi",
+                        "status": "idle",
+                        "units": 120,
+                        "morale": 80,
+                        "load": 120,
+                        "capacity": 200,
+                        "combatReady": True,
+                    }
+                ]
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 2}}, "active": None, "additional": []},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        camp_id="grass-bandits",
+        stage_mode="auto_next",
+        formation="truy",
+        tactic="assault",
+        retreat_below=20,
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "launched"
+    action, target, opt, _ = gw.district_calls[0]
+    assert (action, target) == ("launch-campaign", "grass-bandits")
+    assert json.loads(opt) == [["a1"], "truy", "assault", 3, None, 20]
+
+
+def test_thao_phat_trains_morale_before_launch():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 5000},
+        "city": {"id": "c1", "buildings": [{"type": "barracks", "copy": 1, "level": 1}]},
+        "services": {
+            "military": {
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Quan Vũ",
+                        "status": "idle",
+                        "units": 100,
+                        "people": 100,
+                        "morale": 40,
+                        "quickTraining": 3,
+                        "load": 100,
+                        "capacity": 200,
+                        "combatReady": True,
+                    }
+                ]
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(gw, "c1", auto_train_morale=True, train_morale_goal=60, notify=lambda _: None)
+    assert task.run_step() == "training_morale"
+    assert gw.district_calls[0][:3] == ("train-army", "a1", "1~60~1~2")
+
+
+def test_thao_phat_sends_battle_order_once_per_round():
+    run = {
+        "command": "run-1",
+        "owner": "c1",
+        "camp": "grass-bandits",
+        "arrived": 500,
+        "battle": {
+            "version": 3,
+            "marching": False,
+            "roundStart": 900,
+            "endsAt": 5000,
+            "rounds": [],
+            "armies": [
+                {"id": "ally-1", "side": "ally", "status": "ready", "defaultFormation": "truy", "defaultTactic": "balanced"},
+                {"id": "foe-1", "side": "foe", "status": "ready"},
+            ],
+        },
+    }
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "city": {"id": "c1"},
+        "services": {"military": {"armies": []}, "missions": {"active": run, "camps": {}}},
+    }
+    gw = _FakeGateway(state, battle_detail={"run": run, "at": 1000})
+    task = ThaoPhatTask(gw, "c1", formation="cau", tactic="guard", retreat_below=10, notify=lambda _: None)
+
+    assert task.run_step() == "orders_sent"
+    assert len(gw.orders) == 1
+    run_id, rnd, fmt, tac, kw = gw.orders[0]
+    assert (run_id, rnd, fmt, tac) == ("run-1", 1, "cau", "guard")
+    assert kw["army_id"] == "ally-1"
+    assert kw["target"] == "foe-1"
+    assert kw["retreat_below"] == 10
+
+    # Calling again in the same round must NOT duplicate the order
+    task.run_step()
+    assert len(gw.orders) == 1
+
+
+def test_thao_phat_auto_reads_battle_formation_and_tactic():
+    run = {
+        "command": "run-2",
+        "owner": "c1",
+        "camp": "grass-bandits",
+        "arrived": 500,
+        "battle": {
+            "version": 3,
+            "marching": False,
+            "roundStart": 900,
+            "endsAt": 5000,
+            "rounds": [],
+            "armies": [
+                {"id": "ally-1", "side": "ally", "status": "ready", "formation": "ngu-lan", "tactic": "assault"},
+                {"id": "foe-1", "side": "foe", "status": "ready"},
+            ],
+        },
+    }
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "city": {"id": "c1"},
+        "services": {"military": {"armies": []}, "missions": {"active": run, "camps": {}}},
+    }
+    gw = _FakeGateway(state, battle_detail={"run": run, "at": 1000})
+    task = ThaoPhatTask(gw, "c1", formation="auto", tactic="auto", notify=lambda _: None)
+    assert task.run_step() == "orders_sent"
+    _, _, fmt, tac, _ = gw.orders[0]
+    assert (fmt, tac) == ("ngu-lan", "assault")
+
+
+def test_thao_phat_waits_for_morale_100_before_launching():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 50000},
+        "city": {"id": "c1", "buildings": [{"type": "barracks", "copy": 1, "level": 21}]},
+        "services": {
+            "military": {
+                "jobs": [{"workshop": "barracks", "copy": 1, "army": "a1", "due": 120000}],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Mạnh đạt",
+                        "status": "training",
+                        "units": 2000,
+                        "people": 2000,
+                        "morale": 60,
+                        "trainingUntil": 120000,
+                        "load": 2000,
+                        "capacity": 8000,
+                        "combatReady": True,
+                    }
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 18}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        camp_id="grass-bandits",
+        auto_train_morale=True,
+        train_morale_goal=100,
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "waiting_morale"
+    assert not any(c[0] == "launch-campaign" for c in gw.district_calls)
+
+
+def test_thao_phat_dynamic_counter_formation_and_advisor_plan():
+    run = {
+        "command": "run-3",
+        "owner": "c1",
+        "camp": "grass-bandits",
+        "arrived": 500,
+        "battle": {
+            "version": 3,
+            "marching": False,
+            "roundStart": 900,
+            "endsAt": 5000,
+            "rounds": [],
+            "armies": [
+                {
+                    "id": "ally-1",
+                    "side": "ally",
+                    "status": "ready",
+                    "units": 2000,
+                    "formation": "truy",
+                    "tactic": "assault",
+                    "advisor": {"hp": 1200},
+                },
+                {"id": "foe-strong", "side": "foe", "status": "ready", "units": 900, "formation": "truy"},
+                {"id": "foe-weak", "side": "foe", "status": "ready", "units": 200, "formation": "hac-duc"},
+            ],
+        },
+    }
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "city": {"id": "c1"},
+        "services": {"military": {"armies": []}, "missions": {"active": run, "camps": {}}},
+    }
+    gw = _FakeGateway(state, battle_detail={"run": run, "at": 1000})
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        formation="auto",
+        tactic="auto",
+        auto_counter_formation=True,
+        use_advisor_plan="auto",
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "orders_sent"
+    _, rnd, fmt, tac, kw = gw.orders[0]
+    assert rnd == 1
+    assert kw["target"] == "foe-weak"  # Focus-fire weakest living enemy
+    assert fmt == "cau"  # Counter hac-duc -> cau
+    assert kw["plan"] == "flood"  # Advisor has HP 1200 >= 200
+    assert tac == ""  # Mutual exclusivity: tactic empty when plan is set
+
+
