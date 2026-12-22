@@ -14,7 +14,7 @@ import time
 from typing import Callable, Optional
 
 from ..catalog import MAX_RESEARCH_QUEUE, MAX_TECH_LEVEL, TECH_LABELS, calc_research_gold
-from ..gateway import DThienHaGateway, GatewayError
+from ..gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from ..profile import TechPlan
 from .base import now_ms_from_state
 
@@ -202,6 +202,8 @@ class ResearchTask:
                     )
                     self._next_wait_s = 3.0
                     return "queued" if queue_mode else "researching"
+                except SessionExpiredError:
+                    raise
                 except GatewayError as exc:
                     self.notify(f"Lỗi nghiên cứu {label} Lv.{next_lv}: {exc}")
                     saw_waiting_prereq = True

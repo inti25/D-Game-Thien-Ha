@@ -620,12 +620,25 @@ def renew_gameplay_session(
     """Gia hạn / cấp lại phiên gameplay bằng `me` → (`enter` → `exchange` → `me`), không cần Turnstile."""
     info = fetch_account_me(session, base_url=base_url, server_id=server_id, timeout=timeout)
     if not info.user_id:
+        notice = str(info.raw.get("sessionNotice") or "").strip() if isinstance(info.raw, dict) else ""
+        if notice:
+            raise LoginError(notice, status=401, code="SESSION_REPLACED")
         raise LoginError("Phiên tài khoản đã hết hạn, cần đăng nhập lại.", status=401, code="SESSION_EXPIRED")
-    return ensure_gameplay_session(
-        session,
-        info,
-        base_url=base_url,
-        server_id=server_id,
-        force=force_reenter,
-        timeout=timeout,
-    )
+    try:
+        return ensure_gameplay_session(
+            session,
+            info,
+            base_url=base_url,
+            server_id=server_id,
+            force=force_reenter,
+            timeout=timeout,
+        )
+    except LoginError as exc:
+        if (
+            force_reenter
+            and info.play
+            and exc.status == 403
+            and exc.code not in ("SESSION_REPLACED", "SESSION_EXPIRED")
+        ):
+            return info
+        raise

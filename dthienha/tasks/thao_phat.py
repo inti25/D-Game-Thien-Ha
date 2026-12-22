@@ -38,7 +38,7 @@ from ..catalog import (
     effective_train_goal,
     resolve_auto_train_goal,
 )
-from ..gateway import DThienHaGateway, GatewayError
+from ..gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from .base import format_duration_s, is_army_combat_ready, now_ms_from_state
 
 logger = logging.getLogger("dthienha.tasks.thao_phat")
@@ -272,6 +272,8 @@ class ThaoPhatTask:
             )
             self.notify(f"Đã chiêu binh {qty:,} {self.recruit_unit_id} tại Binh Trường #{b_copy}.")
             return True
+        except SessionExpiredError:
+            raise
         except GatewayError as exc:
             self.notify(f"Không chiêu binh được: {exc}")
             return False
@@ -355,6 +357,8 @@ class ThaoPhatTask:
                     slots_info = barracks_training_slots(r_city.get("buildings") or [], r_mil.get("jobs") or [])
                     free_slots = slots_info["free"]
                     nxt_slot = slots_info["next"]
+            except SessionExpiredError:
+                raise
             except GatewayError as exc:
                 self.notify(f"Không luyện sĩ khí được cho {army.get('officerTitle')}: {exc}")
 
@@ -517,6 +521,8 @@ class ThaoPhatTask:
             )
             self._next_wait_s = 4.0
             return "launched"
+        except SessionExpiredError:
+            raise
         except GatewayError as exc:
             self.notify(f"Không thể xuất quân Thảo phạt {camp_title} ải {stage}: {exc}")
             self._next_wait_s = 20.0

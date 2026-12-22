@@ -30,7 +30,7 @@ from .catalog import (
     counter_formation,
     formation_matchup_label,
 )
-from .gateway import DThienHaGateway, GatewayError
+from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from .profile import ArenaProfile
 
 _VN_TZ = timezone(timedelta(hours=7))
@@ -372,6 +372,8 @@ class ArenaTask:
                     payload=order_payload,
                     city_id=prof.city_id or None,
                 )
+            except SessionExpiredError:
+                raise
             except GatewayError as exc:
                 self.notify(f"Không gửi được lệnh Lôi Đài hiệp {round_num}: {exc}")
                 self._next_wait_s = 2.0
@@ -440,6 +442,8 @@ class ArenaTask:
                     )
                     self._next_wait_s = 15.0
                     return "lineup_saved"
+                except SessionExpiredError:
+                    raise
                 except GatewayError as exc:
                     self.notify(f"Không lưu được biên chế Lôi Đài: {exc}")
                     self._next_wait_s = 15.0
@@ -497,6 +501,8 @@ class ArenaTask:
                 payload={"warrior": prof.warrior_id, "scholar": prof.scholar_id},
                 city_id=prof.city_id or None,
             )
+        except SessionExpiredError:
+            raise
         except GatewayError as exc:
             self.notify(f"Không đăng ký được Lôi Đài: {exc}")
             self._next_wait_s = 15.0
@@ -521,6 +527,8 @@ class ArenaTask:
                 )
                 self._next_wait_s = 15.0
                 return "joined_and_saved"
+            except SessionExpiredError:
+                raise
             except GatewayError as exc:
                 self.notify(f"Đã đăng ký nhưng chưa lưu được biên chế Lôi Đài: {exc}")
                 self._next_wait_s = 10.0

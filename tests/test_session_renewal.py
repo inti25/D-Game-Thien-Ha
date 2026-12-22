@@ -196,7 +196,11 @@ def test_review_regressions_session_replaced_keepalive_monotonic_and_logout(tmp_
         lambda _s, cookie, **_kw: SessionInfo(user_id="u1", login="quilia", play=True),
     )
     monkeypatch.setattr(runtime, "get_current_session_expiry_ms", lambda *_a, **_kw: now_ms + 600_000)
-    monkeypatch.setattr(runtime, "watch_session", lambda *_a, **_kw: {"active": True, "account": "u1"})
+    monkeypatch.setattr(
+        runtime,
+        "fetch_account_me",
+        lambda *_a, **_kw: SessionInfo(user_id="u1", login="quilia", play=True),
+    )
     renews = []
     monkeypatch.setattr(
         runtime,
@@ -204,15 +208,20 @@ def test_review_regressions_session_replaced_keepalive_monotonic_and_logout(tmp_
         lambda *_a, **_kw: renews.append(True) or SessionInfo(user_id="u1", login="quilia", play=True),
     )
     sess.login(cookie="sid=fresh")
-    assert sess._keepalive_step() == "renewed"
-    assert len(renews) == 1
+    assert sess._keepalive_step() == "ok"
+    assert len(renews) == 0
 
-    # 3. watch_session returning active=False + code=SESSION_REPLACED must NOT call renew_gameplay_session
+    # 3. fetch_account_me reporting user=None + sessionNotice must mark replaced & NOT call renew_gameplay_session
     renews.clear()
     monkeypatch.setattr(
         runtime,
-        "watch_session",
-        lambda *_a, **_kw: {"active": False, "code": "SESSION_REPLACED", "error": "Kicked"},
+        "fetch_account_me",
+        lambda *_a, **_kw: SessionInfo(
+            user_id="",
+            login="",
+            play=False,
+            raw={"user": None, "sessionNotice": "Kicked"},
+        ),
     )
     assert sess._keepalive_step() == "expired"
     assert sess.session_expired is True
@@ -302,35 +311,273 @@ def test_cli_gateway_renewal_single_flight_and_auto_renew_flag(tmp_path, monkeyp
     assert gw_calls == []
 
 
-def test_keepalive_proactive_renew_and_cooldown(tmp_path, monkeypatch):
+def test_keepalive_ignores_portal_403_and_time_based_expiry(tmp_path, monkeypatch):
     mgr = runtime.WorkspaceManager(base_dir=tmp_path)
     sess = mgr.upsert_account("quilia", "S1")
-    now_ms = int(time.time() * 1000)
+    past_ms = int(time.time() * 1000) - 3600_000
     monkeypatch.setattr(
         runtime,
         "login_with_cookie",
         lambda _s, cookie, **_kw: SessionInfo(user_id="u1", login="quilia", play=True),
     )
-    monkeypatch.setattr(runtime, "get_current_session_expiry_ms", lambda *_a, **_kw: now_ms + 600_000)
-    monkeypatch.setattr(runtime, "watch_session", lambda *_a, **_kw: {"active": True, "account": "u1"})
+    monkeypatch.setattr(runtime, "get_current_session_expiry_ms", lambda *_a, **_kw: past_ms)
+    monkeypatch.setattr(
+        runtime,
+        "fetch_account_me",
+        lambda *_a, **_kw: SessionInfo(user_id="u1", login="quilia", play=True),
+    )
 
     renew_calls = []
-
-    def _fake_renew(**kw):
-        renew_calls.append(kw)
-        return {"ok": True, "account": sess.to_summary()}
-
-    monkeypatch.setattr(sess, "renew_session", _fake_renew)
+    monkeypatch.setattr(sess, "renew_session", lambda **kw: renew_calls.append(kw))
     sess.login(cookie="sid=init")
     sess.profile.session.renew_before_seconds = 1800
+    sess.session_expires_at = past_ms
 
-    # Within renew_before_seconds -> triggers proactive renew once
-    assert sess._keepalive_step() == "renewed"
-    assert len(renew_calls) == 1
-
-    # Immediate second call respects 600s cooldown
+    # Even when local session_expires_at is in the past, valid server me() keeps session alive
     assert sess._keepalive_step() == "ok"
-    assert len(renew_calls) == 1
+    assert sess.session_expired is False
+    assert renew_calls == []
+
+    # Non-expiry errors (portal-only 403, network timeout, 5xx) must NOT mark expired
+    for err in (
+        LoginError("Vui lòng về trang chủ.", status=403),
+        LoginError("timeout", status=0),
+        LoginError("server error", status=502),
+    ):
+        monkeypatch.setattr(
+            runtime,
+            "fetch_account_me",
+            lambda *_a, _e=err, **_kw: (_ for _ in ()).throw(_e),
+        )
+        assert sess._keepalive_step() == "error"
+        assert sess.session_expired is False
+        assert renew_calls == []
+    sess.stop_all()
+
+
+def test_keepalive_marks_expired_only_when_game_server_reports_expiry(tmp_path, monkeypatch):
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+    monkeypatch.setattr(
+        runtime,
+        "login_with_cookie",
+        lambda _s, cookie, **_kw: SessionInfo(user_id="u1", login="quilia", play=True),
+    )
+    monkeypatch.setattr(runtime, "get_current_session_expiry_ms", lambda *_a, **_kw: None)
+    sess.login(cookie="sid=init")
+
+    class _SlowTask:
+        def run_step(self):
+            time.sleep(0.2)
+            return "ok"
+
+    # Case 1: user=None without sessionNotice -> marks expired and stops tasks without duplicate Đang dừng...
+    sess.engine.start("research", _SlowTask(), interval=10)
+    sess.engine.start("building", _SlowTask(), interval=10)
+    time.sleep(0.05)
+    monkeypatch.setattr(
+        runtime,
+        "fetch_account_me",
+        lambda *_a, **_kw: SessionInfo(user_id="", login="", play=False, raw={"user": None}),
+    )
+    assert sess._keepalive_step() == "expired"
+    assert sess.session_expired is True
+    time.sleep(0.35)
+    stopping_research = [
+        l["message"] for l in sess.get_logs() if l["message"] == "Trạng thái research: Đang dừng..."
+    ]
+    assert len(stopping_research) == 1
+
+    # Case 2: user=None with sessionNotice -> marks replaced and does NOT renew
+    sess2 = mgr.upsert_account("quilia", "S2")
+    sess2.login(cookie="sid=init2")
+    renew_calls = []
+    monkeypatch.setattr(sess2, "renew_session", lambda **kw: renew_calls.append(kw))
+    monkeypatch.setattr(
+        runtime,
+        "fetch_account_me",
+        lambda *_a, **_kw: SessionInfo(
+            user_id="",
+            login="",
+            play=False,
+            raw={"user": None, "sessionNotice": "Thiết bị khác"},
+        ),
+    )
+    assert sess2._keepalive_step() == "expired"
+    assert sess2.session_expired is True
+    assert renew_calls == []
+    assert any("Phiên bị thay thế bởi thiết bị khác" in l["message"] for l in sess2.get_logs())
+
+    # Case 3: fetch_account_me raising SESSION_REPLACED -> marks expired without renewing
+    sess3 = mgr.upsert_account("quilia", "S3")
+    sess3.login(cookie="sid=init3")
+    monkeypatch.setattr(sess3, "renew_session", lambda **kw: renew_calls.append(kw))
+    monkeypatch.setattr(
+        runtime,
+        "fetch_account_me",
+        lambda *_a, **_kw: (_ for _ in ()).throw(LoginError("Replaced", status=401, code="SESSION_REPLACED")),
+    )
+    assert sess3._keepalive_step() == "expired"
+    assert sess3.session_expired is True
+    assert renew_calls == []
+    sess.stop_all()
+    sess2.stop_all()
+    sess3.stop_all()
+
+
+def test_renew_session_403_does_not_mark_expired_and_play_fallback(tmp_path, monkeypatch):
+    # 1. renew_gameplay_session returns valid info when enter_server returns 403 on play host
+    monkeypatch.setattr(
+        auth,
+        "fetch_account_me",
+        lambda *_a, **_kw: SessionInfo(user_id="u1", login="quilia", play=True),
+    )
+    monkeypatch.setattr(
+        auth,
+        "enter_server",
+        lambda *_a, **_kw: (_ for _ in ()).throw(LoginError("Vui lòng về trang chủ.", status=403)),
+    )
+    info = renew_gameplay_session(object(), force_reenter=True)
+    assert info.user_id == "u1"
+    assert info.play is True
+
+    # 2. sess.renew_session raises 403 LoginError without setting session_expired=True
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+    monkeypatch.setattr(
+        runtime,
+        "login_with_cookie",
+        lambda _s, cookie, **_kw: SessionInfo(user_id="u1", login="quilia", play=True),
+    )
+    monkeypatch.setattr(runtime, "get_current_session_expiry_ms", lambda *_a, **_kw: None)
+    sess.login(cookie="sid=init")
+    monkeypatch.setattr(
+        runtime,
+        "renew_gameplay_session",
+        lambda *_a, **_kw: (_ for _ in ()).throw(LoginError("Vui lòng về trang chủ.", status=403)),
+    )
+    with pytest.raises(LoginError):
+        sess.renew_session(force_reenter=True, reason="thủ công")
+    assert sess.session_expired is False
+    sess.stop_all()
+
+
+def test_gateway_blocks_construction_after_session_expired_and_tasks_propagate(tmp_path):
+    from dthienha.engine import TaskRunnerThread, TaskStatus
+    from dthienha.profile import BuildingPlan, TechPlan
+    from dthienha.tasks.building import BuildingTask
+    from dthienha.tasks.research import ResearchTask
+
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+
+    post_calls = []
+
+    class _FakeHttp:
+        headers = {}
+        cookies = {}
+
+        def get(self, url, **kw):
+            sess._mark_session_expired("Phiên đã hết hạn.", replaced=False)
+            return _FakeResp(
+                200,
+                {
+                    "city": {
+                        "id": "c1",
+                        "title": "Đồn",
+                        "works": [],
+                        "queued": [],
+                        "buildings": [
+                            {"type": "watch", "copy": 1, "level": 14, "upgrade": {"action": "upgrade", "target": 15}}
+                        ],
+                    },
+                    "resources": {},
+                    "world": {"clock": {"now": 1000}},
+                },
+            )
+
+        def post(self, url, json=None, **kw):
+            post_calls.append((url, json))
+            return _FakeResp(200, {"ok": True})
+
+    sess.session = _FakeHttp()
+    sess.logged_in = True
+    sess.gateway = DThienHaGateway(
+        sess.session,
+        "u1",
+        on_session_expired=sess._on_gateway_session_expired,
+        is_session_expired=lambda: sess.session_expired,
+    )
+    bt = BuildingTask(
+        sess.gateway,
+        "c1",
+        [BuildingPlan(type="watch", copy=1, target_level=15, enabled=True)],
+        notify=lambda _m: None,
+    )
+    with pytest.raises(SessionExpiredError):
+        bt.run_step()
+    assert sess.session_expired is True
+    assert post_calls == []
+
+    # ResearchTask also propagates SessionExpiredError
+    class _ResHttp:
+        headers = {}
+        cookies = {}
+
+        def get(self, url, **kw):
+            return _FakeResp(
+                200,
+                {
+                    "city": {
+                        "id": "c1",
+                        "title": "Đồn",
+                        "main": True,
+                        "buildings": [{"type": "academy", "copy": 1, "level": 10}],
+                    },
+                    "services": {"technology": {"farming": 1}, "learned": {"farming": 1}, "research": [], "researchSlots": 1},
+                    "resources": {"gold": 999999},
+                    "world": {"clock": {"now": 1000}},
+                },
+            )
+
+        def post(self, url, json=None, **kw):
+            return _FakeResp(401, {"error": "Expired", "code": "SESSION_EXPIRED"})
+
+    gw_res = DThienHaGateway(_ResHttp(), "u1")
+    rt = ResearchTask(
+        gw_res,
+        "c1",
+        [TechPlan(subject="farming", target_level=5, enabled=True)],
+        notify=lambda _m: None,
+    )
+    with pytest.raises(SessionExpiredError):
+        rt.run_step()
+
+    # TaskRunnerThread.stop() is idempotent and does not emit WAITING after stop()
+    statuses = []
+    started = time.monotonic()
+
+    class _StepTask:
+        def run_step(self):
+            time.sleep(0.15)
+            return "ok"
+
+    runner = TaskRunnerThread(
+        "building",
+        _StepTask(),
+        interval=10.0,
+        status_cb=lambda _tid, st: statuses.append(st),
+    )
+    runner.start()
+    time.sleep(0.05)
+    runner.stop()
+    runner.stop()
+    runner.join(timeout=2.0)
+    assert statuses.count(TaskStatus.STOPPING) == 1
+    stop_idx = statuses.index(TaskStatus.STOPPING)
+    assert TaskStatus.WAITING not in statuses[stop_idx:]
+    assert statuses[-1] == TaskStatus.STOPPED
+    assert time.monotonic() - started < 2.0
     sess.stop_all()
 
 

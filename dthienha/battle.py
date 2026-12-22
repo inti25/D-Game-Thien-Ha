@@ -28,7 +28,7 @@ from .catalog import (
     formation_matchup_label,
     formation_score,
 )
-from .gateway import DThienHaGateway, GatewayError
+from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
 
 
 def _now_ms_from_state(state: dict[str, Any]) -> int:
@@ -390,6 +390,8 @@ def execute_battle_orders(
     if run_id:
         try:
             detail = gateway.get_campaign_battle(run_id, owner_city_id=owner or None)
+        except SessionExpiredError:
+            raise
         except GatewayError as exc:
             notify(f"Lỗi đọc chiến trường: {exc}")
             return "battle_poll_error", 0, detail
@@ -455,6 +457,8 @@ def execute_battle_orders(
                 f"  → Hiệp {round_num} | {o.army_title}: trận={fmt_lbl} ({o.formation_reason}, {o.matchup_label}), "
                 f"{action_lbl}, mục tiêu={o.target_title}"
             )
+        except SessionExpiredError:
+            raise
         except GatewayError as exc:
             notify(f"Lỗi gửi lệnh hiệp {round_num} cho đội {o.army_title}: {exc}")
 

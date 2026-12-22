@@ -139,6 +139,7 @@ class DThienHaGateway:
         max_retries: int = 2,
         on_cookies_updated: Optional[Callable[[], None]] = None,
         on_session_expired: Optional[Callable[[SessionExpiredError], bool]] = None,
+        is_session_expired: Optional[Callable[[], bool]] = None,
     ):
         self.session = session
         self.account_id = str(account_id)
@@ -149,6 +150,7 @@ class DThienHaGateway:
         self.max_retries = max(1, int(max_retries))
         self._on_cookies_updated = on_cookies_updated
         self._on_session_expired = on_session_expired
+        self._is_session_expired = is_session_expired
         self._coin: int = 0
         self._default_city_id: Optional[str] = None
         self._sync_cache: dict[str, dict[str, Any]] = {}
@@ -166,11 +168,14 @@ class DThienHaGateway:
         *,
         on_cookies_updated: Optional[Callable[[], None]] = None,
         on_session_expired: Optional[Callable[[SessionExpiredError], bool]] = None,
+        is_session_expired: Optional[Callable[[], bool]] = None,
     ) -> None:
         if on_cookies_updated is not None:
             self._on_cookies_updated = on_cookies_updated
         if on_session_expired is not None:
             self._on_session_expired = on_session_expired
+        if is_session_expired is not None:
+            self._is_session_expired = is_session_expired
 
     def set_account(self, account_id: str) -> None:
         with self._sync_lock:
@@ -215,6 +220,18 @@ class DThienHaGateway:
         retry: bool = True,
         _recovered: bool = False,
     ) -> dict[str, Any]:
+        if self._is_session_expired is not None:
+            expired = False
+            try:
+                expired = bool(self._is_session_expired())
+            except Exception:
+                expired = False
+            if expired:
+                raise SessionExpiredError(
+                    "Phiên đăng nhập đã hết hạn.",
+                    status=401,
+                    code="SESSION_EXPIRED",
+                )
         url = f"{self.base_url}/api/{path.lstrip('/')}"
         method = "POST" if payload is not None else "GET"
         headers = self._build_headers(

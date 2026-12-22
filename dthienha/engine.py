@@ -58,6 +58,8 @@ class TaskRunnerThread(threading.Thread):
         self.log_cb(self.task_id, f"[{ts}] {msg}")
 
     def stop(self) -> None:
+        if self.stop_event.is_set():
+            return
         self.stop_event.set()
         self._set_status(TaskStatus.STOPPING)
 
@@ -126,6 +128,9 @@ class TaskRunnerThread(threading.Thread):
                     self._log(f"Nhiệm vụ '{self.task_id}' đã hoàn tất ({res}).")
                     self._set_status(TaskStatus.COMPLETED)
                     return
+
+                if self.stop_event.is_set():
+                    break
 
                 self._set_status(TaskStatus.WAITING)
                 wait_for = self.interval
@@ -197,7 +202,7 @@ class AutomationEngine:
         with self._lock:
             runners = list(self._runners.values())
             for r in runners:
-                if r.is_alive():
+                if r.is_alive() and not r.stop_event.is_set():
                     r.stop()
         for r in runners:
             if r.is_alive():

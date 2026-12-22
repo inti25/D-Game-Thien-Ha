@@ -141,7 +141,11 @@ def _attach_cli_gateway_renewal(
 
     _save_cookies()
     install_response_cookie_hook(sess, base_url=base_url, on_cookies_updated=_save_cookies)
-    gw.set_session_hooks(on_cookies_updated=_save_cookies, on_session_expired=_recover)
+    gw.set_session_hooks(
+        on_cookies_updated=_save_cookies,
+        on_session_expired=_recover,
+        is_session_expired=lambda: bool(state["expired"]),
+    )
 
 
 def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway, str, str]:

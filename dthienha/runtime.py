@@ -21,6 +21,7 @@ from .auth import (
     TurnstileRequiredError,
     apply_proxy_to_session,
     ensure_gameplay_session,
+    fetch_account_me,
     format_cookie_header,
     get_current_session_expiry_ms,
     install_response_cookie_hook,
@@ -272,7 +273,7 @@ class AccountSession:
             if sess is None or not self.logged_in:
                 return None
         try:
-            exp_ms = get_current_session_expiry_ms(sess, base_url=self.entry.base_url)
+            exp_ms = get_current_session_expiry_ms(sess, base_url=self.entry.base_url, timeout=5.0)
         except Exception:
             return None
         with self._renew_lock:
@@ -303,7 +304,13 @@ class AccountSession:
         if resumed:
             self._append_log("system", f"▶️ Đã tự chạy lại các tác vụ: {', '.join(resumed)}.")
 
-    def renew_session(self, *, force_reenter: bool = True, reason: str = "") -> dict[str, Any]:
+    def renew_session(
+        self,
+        *,
+        force_reenter: bool = True,
+        reason: str = "",
+        mark_expired_on_auth_error: bool = True,
+    ) -> dict[str, Any]:
         with self._renew_lock:
             sess_obj = self.session
             gen = self._session_gen
@@ -318,8 +325,10 @@ class AccountSession:
                     force_reenter=force_reenter,
                 )
             except LoginError as exc:
-                if self._session_gen == gen and (
-                    exc.code in ("SESSION_REPLACED", "SESSION_EXPIRED") or exc.status in (401, 403)
+                if (
+                    mark_expired_on_auth_error
+                    and self._session_gen == gen
+                    and (exc.code in ("SESSION_REPLACED", "SESSION_EXPIRED") or exc.status == 401)
                 ):
                     self._mark_session_expired(str(exc), replaced=(exc.code == "SESSION_REPLACED"))
                 raise
@@ -338,6 +347,7 @@ class AccountSession:
                     base_url=self.entry.base_url,
                     on_cookies_updated=self._persist_cookies,
                     on_session_expired=self._on_gateway_session_expired,
+                    is_session_expired=lambda: self.session_expired,
                 )
             self.logged_in = True
             self.session_expired = False
@@ -369,7 +379,7 @@ class AccountSession:
             self.session_expired = True
             self.last_error = message
             self._keepalive_stop.set()
-            if running:
+            if running and (self._expire_stop_thread is None or not self._expire_stop_thread.is_alive()):
                 stop_t = threading.Thread(
                     target=self.engine.stop_all,
                     name=f"dth-expire-stop-{self.entry.username}-{self.entry.server_id}",
@@ -388,7 +398,7 @@ class AccountSession:
                     "system",
                     f"🟠 Hết hạn phiên ({message}). Đã ghi nhớ {len(self._resume_tasks)} tác vụ — đăng nhập lại để tự chạy tiếp.",
                 )
-        self._emit("status_changed", self.to_summary())
+            self._emit("status_changed", self.to_summary())
 
     def _on_gateway_session_expired(self, exc: SessionExpiredError) -> bool:
         if exc.code == "SESSION_REPLACED":
@@ -403,10 +413,16 @@ class AccountSession:
             if self._last_renew_ok_mono is not None and (time.monotonic() - self._last_renew_ok_mono) < 5.0:
                 return True
             try:
-                self.renew_session(force_reenter=True, reason="tự phục hồi lỗi 401/403")
+                self.renew_session(
+                    force_reenter=True,
+                    reason="tự phục hồi lỗi 401/403",
+                    mark_expired_on_auth_error=False,
+                )
                 return True
             except (LoginError, GatewayError) as r_exc:
-                self._mark_session_expired(f"{exc} (tự gia hạn thất bại: {r_exc})", replaced=False)
+                is_replaced = isinstance(r_exc, LoginError) and r_exc.code == "SESSION_REPLACED"
+                msg = str(r_exc) if is_replaced else f"{exc} (tự gia hạn thất bại: {r_exc})"
+                self._mark_session_expired(msg, replaced=is_replaced)
                 return False
 
     def _keepalive_step(self) -> str:
@@ -418,17 +434,13 @@ class AccountSession:
             sess = self.session
             gen = self._session_gen
         try:
-            w = watch_session(sess, base_url=self.entry.base_url)
+            info = fetch_account_me(
+                sess,
+                base_url=self.entry.base_url,
+                server_id=self.entry.server_id,
+                timeout=15.0,
+            )
             self._persist_cookies(expected_gen=gen)
-            if isinstance(w, dict) and w.get("active") is False:
-                if str(w.get("code") or "") == "SESSION_REPLACED":
-                    self._mark_session_expired(
-                        str(w.get("error") or "Phiên bị thay thế bởi thiết bị khác."),
-                        replaced=True,
-                    )
-                    return "expired"
-                ok = self._on_gateway_session_expired(SessionExpiredError("Phiên không còn hoạt động."))
-                return "recovered" if ok else "expired"
         except LoginError as exc:
             low = str(exc).lower()
             is_replaced = exc.code == "SESSION_REPLACED" or (
@@ -437,26 +449,34 @@ class AccountSession:
             if is_replaced:
                 self._mark_session_expired(str(exc), replaced=True)
                 return "expired"
-            ok = self._on_gateway_session_expired(SessionExpiredError(str(exc), status=exc.status, code=exc.code))
-            return "recovered" if ok else "expired"
+            if exc.status == 401 or exc.code == "SESSION_EXPIRED":
+                ok = self._on_gateway_session_expired(
+                    SessionExpiredError(str(exc), status=exc.status, code=exc.code)
+                )
+                return "recovered" if ok else "expired"
+            return "error"
         except Exception:
             return "error"
 
-        self.refresh_session_expiry()
-        if self.session_expires_at:
-            rem_s = (self.session_expires_at - int(time.time() * 1000)) / 1000.0
-            cooldown_ok = (
-                self._last_proactive_renew_mono is None
-                or (time.monotonic() - self._last_proactive_renew_mono) >= _PROACTIVE_RENEW_COOLDOWN_S
+        session_notice = str(info.raw.get("sessionNotice") or "").strip() if isinstance(info.raw, dict) else ""
+        if not info.user_id:
+            if session_notice:
+                self._mark_session_expired(session_notice, replaced=True)
+            else:
+                self._mark_session_expired("Máy chủ trò chơi báo phiên đăng nhập đã hết hạn.", replaced=False)
+            return "expired"
+        if not info.play:
+            if session_notice:
+                self._mark_session_expired(session_notice, replaced=True)
+                return "expired"
+            ok = self._on_gateway_session_expired(
+                SessionExpiredError(
+                    "Phiên gameplay trên máy chủ trò chơi đã kết thúc.",
+                    status=401,
+                    code="SESSION_EXPIRED",
+                )
             )
-            if rem_s <= self.profile.session.renew_before_seconds and cooldown_ok:
-                self._last_proactive_renew_mono = time.monotonic()
-                try:
-                    self.renew_session(force_reenter=True, reason="sắp hết hạn")
-                    return "renewed"
-                except (LoginError, GatewayError) as exc:
-                    self._append_log("system", f"Chưa gia hạn chủ động được: {exc}")
-                    return "renew_failed"
+            return "recovered" if ok else "expired"
         return "ok"
 
     def _start_keepalive(self) -> None:
@@ -521,6 +541,7 @@ class AccountSession:
                 base_url=self.entry.base_url,
                 on_cookies_updated=self._persist_cookies,
                 on_session_expired=self._on_gateway_session_expired,
+                is_session_expired=lambda: self.session_expired,
             )
             self.logged_in = True
             self.session_expired = False

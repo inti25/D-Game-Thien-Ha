@@ -14,7 +14,7 @@ import time
 from typing import Callable, Optional
 
 from ..catalog import BUILDING_LABELS, calc_civic_aid
-from ..gateway import DThienHaGateway, GatewayError
+from ..gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from ..profile import BuildingPlan
 from .base import format_duration_s, now_ms_from_state
 
@@ -129,6 +129,8 @@ class BuildingTask:
             )
             self.notify(f"An dân ({quote['label']}) thành công — dân nộ {anger:.0f} → {quote['after']:.0f}.")
             return True
+        except SessionExpiredError:
+            raise
         except GatewayError as exc:
             self.notify(f"Không thể an dân ({quote['label']}): {exc}")
             return False
@@ -161,6 +163,8 @@ class BuildingTask:
                     f"(còn {format_duration_s(rem_s)})."
                 )
                 return True
+            except SessionExpiredError:
+                raise
             except GatewayError as exc:
                 self.notify(f"Tăng tốc xây dựng thất bại: {exc}")
                 return False
@@ -182,6 +186,8 @@ class BuildingTask:
             )
             self.notify("Đã kích hoạt gói 3 suất xây dựng (build-pass).")
             return True
+        except SessionExpiredError:
+            raise
         except GatewayError as exc:
             self.notify(f"Không kích hoạt được build-pass: {exc}")
             return False
@@ -320,6 +326,8 @@ class BuildingTask:
                 )
                 self._next_wait_s = 3.0
                 return "queued" if send_action == "queue" else "upgrading"
+            except SessionExpiredError:
+                raise
             except GatewayError as exc:
                 self.notify(f"Lỗi nâng cấp {plan.label}: {exc}")
                 tried_any_reason = True
