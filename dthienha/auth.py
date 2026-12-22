@@ -13,9 +13,11 @@ Lưu ý quan trọng về Cloudflare Turnstile:
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from http.cookies import SimpleCookie
 import math
 import re
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Optional
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -206,6 +208,161 @@ def _account_headers(base_url: str) -> dict[str, str]:
     }
 
 
+def _delete_cookie_all_variants(jar: Any, name: str) -> None:
+    if isinstance(jar, dict):
+        jar.pop(name, None)
+        return
+    try:
+        matches = [
+            (getattr(c, "domain", None), getattr(c, "path", None))
+            for c in list(jar)
+            if getattr(c, "name", None) == name
+        ]
+    except Exception:
+        return
+    for dom, path in matches:
+        try:
+            jar.clear(domain=dom, path=path, name=name)
+        except Exception:
+            try:
+                jar.set(name, None, domain=dom or "", path=path or "/")
+            except Exception:
+                pass
+
+
+def _is_morsel_expired(morsel: Any) -> bool:
+    if not str(morsel.value or ""):
+        return True
+    max_age = str(morsel.get("max-age") or "").strip()
+    if max_age:
+        try:
+            if int(max_age) <= 0:
+                return True
+        except ValueError:
+            pass
+    expires_raw = str(morsel.get("expires") or "").strip()
+    if expires_raw:
+        from email.utils import parsedate_to_datetime
+
+        try:
+            exp_dt = parsedate_to_datetime(expires_raw)
+            if exp_dt.timestamp() <= time.time():
+                return True
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return False
+
+
+def sync_response_cookies(
+    session: Any,
+    resp: Any,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+) -> bool:
+    """Đồng bộ cookie mới từ HTTP response vào `session.cookies`, khử trùng theo `name`."""
+    jar = getattr(session, "cookies", None)
+    if jar is None:
+        return False
+
+    default_host = urlsplit(base_url).hostname or ""
+    updates: list[tuple[str, str, str, str, bool]] = []
+
+    resp_cookies = getattr(resp, "cookies", None)
+    if resp_cookies is not None:
+        try:
+            for c in list(resp_cookies):
+                name = str(getattr(c, "name", "") or "").strip()
+                if not name:
+                    continue
+                val = str(getattr(c, "value", "") if getattr(c, "value", None) is not None else "")
+                dom = str(getattr(c, "domain", "") or default_host)
+                path = str(getattr(c, "path", "") or "/")
+                expired = bool(getattr(c, "is_expired", lambda: False)()) or val == ""
+                updates.append((name, val, dom, path, expired))
+        except Exception:
+            updates = []
+
+    if not updates:
+        headers = getattr(resp, "headers", None)
+        if headers is not None:
+            raw_list: list[str] = []
+            raw_obj = getattr(resp, "raw", None)
+            raw_headers = getattr(raw_obj, "headers", None)
+            if raw_headers is not None and hasattr(raw_headers, "getlist"):
+                try:
+                    raw_list = list(raw_headers.getlist("Set-Cookie") or [])
+                except Exception:
+                    raw_list = []
+            if not raw_list:
+                try:
+                    sc = headers.get("Set-Cookie")
+                    if sc:
+                        raw_list = [str(sc)]
+                except Exception:
+                    raw_list = []
+            for header_line in raw_list:
+                sc_obj = SimpleCookie()
+                try:
+                    sc_obj.load(header_line)
+                except Exception:
+                    continue
+                for name, morsel in sc_obj.items():
+                    clean_name = str(name or "").strip()
+                    if not clean_name:
+                        continue
+                    val = str(morsel.value or "")
+                    dom = str(morsel.get("domain") or default_host)
+                    path = str(morsel.get("path") or "/")
+                    expired = _is_morsel_expired(morsel)
+                    updates.append((clean_name, val, dom, path, expired))
+
+    if not updates:
+        return False
+
+    changed = False
+    for name, val, dom, path, expired in updates:
+        try:
+            _delete_cookie_all_variants(jar, name)
+            if not expired:
+                if isinstance(jar, dict):
+                    jar[name] = val
+                else:
+                    jar.set(name, val, domain=dom, path=path)
+            changed = True
+        except Exception:
+            pass
+    return changed
+
+
+def install_response_cookie_hook(
+    session: Any,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    on_cookies_updated: Optional[Callable[[], None]] = None,
+) -> None:
+    """Gắn hook phản hồi (idempotent) để tự đồng bộ & lưu cookie sau MỌI response từ server."""
+    hooks = getattr(session, "hooks", None)
+    if not isinstance(hooks, dict):
+        return
+    resp_hooks = hooks.get("response")
+    if not isinstance(resp_hooks, list):
+        resp_hooks = []
+        hooks["response"] = resp_hooks
+    resp_hooks[:] = [fn for fn in resp_hooks if not getattr(fn, "_dth_cookie_hook", False)]
+
+    def _on_response(resp: Any, *_args: Any, **_kwargs: Any) -> Any:
+        sync_response_cookies(session, resp, base_url=base_url)
+        if on_cookies_updated is not None:
+            try:
+                on_cookies_updated()
+            except Exception:
+                pass
+        return resp
+
+    _on_response._dth_cookie_hook = True  # type: ignore[attr-defined]
+    resp_hooks.append(_on_response)
+
+
 def _post_account(
     session: requests.Session,
     payload: dict[str, Any],
@@ -218,6 +375,8 @@ def _post_account(
         resp = session.post(url, json=payload, headers=_account_headers(base_url), timeout=timeout)
     except requests.RequestException as exc:
         raise LoginError(f"Không kết nối được {url}: {exc}") from exc
+
+    sync_response_cookies(session, resp, base_url=base_url)
 
     try:
         data = resp.json()

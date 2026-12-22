@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import quote
 import uuid
 
-from .auth import USER_AGENT
+from .auth import USER_AGENT, sync_response_cookies
 from .catalog import DEFAULT_BASE_URL
 
 logger = logging.getLogger("dthienha.gateway")
@@ -239,19 +239,12 @@ class DThienHaGateway:
                     continue
                 raise GatewayError(f"Mất kết nối máy chủ ({path}): {exc}", status=0) from exc
 
+            sync_response_cookies(self.session, resp, base_url=self.base_url)
             if self._on_cookies_updated is not None:
-                resp_headers = getattr(resp, "headers", None)
-                has_set_cookie = False
-                if resp_headers is not None:
-                    try:
-                        has_set_cookie = bool(resp_headers.get("Set-Cookie"))
-                    except Exception:
-                        has_set_cookie = False
-                if has_set_cookie:
-                    try:
-                        self._on_cookies_updated()
-                    except Exception:
-                        pass
+                try:
+                    self._on_cookies_updated()
+                except Exception:
+                    pass
 
             try:
                 data = resp.json()

@@ -105,7 +105,7 @@ def test_gateway_cookie_rotation_and_single_retry_on_401():
     assert res == {"ok": True}
     assert len(calls) == 2
     assert len(recoveries) == 1
-    assert len(cookies_saved) == 1
+    assert len(cookies_saved) == 2
 
     # Always-401 should NOT loop infinitely (retries exactly once)
     class _Always401:
@@ -379,3 +379,63 @@ def test_web_api_renew_session_and_profile_session_roundtrip(tmp_path, monkeypat
     assert r.json()["account"]["session_expires_at"] == future_ms
     assert r.json()["account"]["session_expires_label"] != ""
     sess.stop_all()
+
+
+def test_sync_response_cookies_dedupes_domains_and_handles_expiry_and_hook(tmp_path):
+    import requests
+    from requests.cookies import RequestsCookieJar
+
+    s = requests.Session()
+    s.cookies.set("sid", "old_val", domain="play.dgamethienha.xyz", path="/")
+    s.cookies.set("keep", "1", domain="play.dgamethienha.xyz", path="/")
+
+    # 1. resp.cookies with different domain (.dgamethienha.xyz) replaces old host-only sid cleanly
+    resp_jar = RequestsCookieJar()
+    resp_jar.set("sid", "new_val", domain=".dgamethienha.xyz", path="/")
+
+    class _MockResp:
+        def __init__(self, cookies=None, headers=None, body=None):
+            self.cookies = cookies
+            self.headers = headers or {}
+            self._body = body or {"ok": True}
+            self.status_code = 200
+
+        def json(self):
+            return self._body
+
+    assert auth.sync_response_cookies(s, _MockResp(cookies=resp_jar)) is True
+    hdr = auth.format_cookie_header(s.cookies)
+    assert hdr == "keep=1; sid=new_val" or hdr == "sid=new_val; keep=1"
+    assert "old_val" not in hdr
+
+    # 2. Fallback Set-Cookie header updates cookie & Max-Age=0 deletes cookie
+    assert auth.sync_response_cookies(s, _MockResp(headers={"Set-Cookie": "sid=hdr_val; Path=/"})) is True
+    assert auth.parse_cookie_header(auth.format_cookie_header(s.cookies))["sid"] == "hdr_val"
+
+    assert auth.sync_response_cookies(s, _MockResp(headers={"Set-Cookie": "keep=; Max-Age=0; Path=/"})) is True
+    assert "keep" not in auth.parse_cookie_header(auth.format_cookie_header(s.cookies))
+
+    # 3. install_response_cookie_hook is idempotent & persists on every response via AccountSession
+    events = []
+    auth.install_response_cookie_hook(s, on_cookies_updated=lambda: events.append(True))
+    auth.install_response_cookie_hook(s, on_cookies_updated=lambda: events.append(True))
+    assert len([fn for fn in s.hooks["response"] if getattr(fn, "_dth_cookie_hook", False)]) == 1
+    s.hooks["response"][0](_MockResp(headers={"Set-Cookie": "sid=hook_val; Path=/"}))
+    assert len(events) == 1
+    assert auth.parse_cookie_header(auth.format_cookie_header(s.cookies))["sid"] == "hook_val"
+
+    # 4. DThienHaGateway._request syncs cookies & notifies on EVERY response (with or without Set-Cookie)
+    cb_count = []
+    s2 = requests.Session()
+    s2.cookies.set("sid", "v1", domain="play.dgamethienha.xyz", path="/")
+    s2.get = lambda *a, **kw: (
+        _MockResp(headers={})
+        if len(cb_count) == 0
+        else _MockResp(headers={"Set-Cookie": "sid=v2; Path=/"})
+    )
+    gw = DThienHaGateway(s2, "u1", on_cookies_updated=lambda: cb_count.append(True))
+    gw._request("state")
+    assert len(cb_count) == 1  # Called even when response has no Set-Cookie header
+    gw._request("state")
+    assert len(cb_count) == 2
+    assert auth.parse_cookie_header(auth.format_cookie_header(s2.cookies))["sid"] == "v2"

@@ -21,6 +21,7 @@ from .auth import (
     ensure_gameplay_session,
     format_cookie_header,
     get_current_session_expiry_ms,
+    install_response_cookie_hook,
     login_with_connect_token,
     login_with_cookie,
     login_with_credentials,
@@ -475,6 +476,11 @@ class AccountSession:
             self._last_saved_cookie = ""
             self._last_proactive_renew_mono = None
             self._last_renew_ok_mono = None
+            install_response_cookie_hook(
+                sess,
+                base_url=self.entry.base_url,
+                on_cookies_updated=self._persist_cookies,
+            )
             self._persist_cookies(seed_cookie=seed_cookie, expected_gen=gen)
         self.refresh_session_expiry()
         self._start_keepalive()

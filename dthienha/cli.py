@@ -17,6 +17,7 @@ from .auth import (
     apply_proxy_to_session,
     ensure_gameplay_session,
     format_cookie_header,
+    install_response_cookie_hook,
     login_with_connect_token,
     login_with_cookie,
     login_with_credentials,
@@ -139,6 +140,7 @@ def _attach_cli_gateway_renewal(
         return True
 
     _save_cookies()
+    install_response_cookie_hook(sess, base_url=base_url, on_cookies_updated=_save_cookies)
     gw.set_session_hooks(on_cookies_updated=_save_cookies, on_session_expired=_recover)
 
 
