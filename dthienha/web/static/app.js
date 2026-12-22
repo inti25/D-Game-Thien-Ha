@@ -48,7 +48,46 @@ const state = {
   browserJobId: "",
   browserPollTimer: null,
   lastLogSig: "",
+  ws: null,
+  wsConnected: false,
+  wsHasConnectedOnce: false,
+  wsReconnectTimer: null,
+  wsPingTimer: null,
+  pendingSelfProfileUpdates: 0,
+  pendingSelfProfileExpiresAt: 0,
 };
+
+function markSelfProfileEcho() {
+  state.pendingSelfProfileUpdates += 1;
+  state.pendingSelfProfileExpiresAt = Date.now() + 5000;
+}
+
+function unmarkSelfProfileEcho() {
+  state.pendingSelfProfileUpdates = Math.max(0, state.pendingSelfProfileUpdates - 1);
+  if (state.pendingSelfProfileUpdates === 0) {
+    state.pendingSelfProfileExpiresAt = 0;
+  }
+}
+
+function isEditingInTabContent() {
+  const root = $("tab-content");
+  const active = document.activeElement;
+  if (!root || !active || !root.contains(active)) return false;
+  const tag = (active.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function setWsPill(connected) {
+  const el = $("ws-realtime-pill");
+  if (!el) return;
+  if (connected) {
+    el.textContent = "WS: Realtime";
+    el.className = "pill ok";
+  } else {
+    el.textContent = "WS: Mất kết nối";
+    el.className = "pill warn";
+  }
+}
 
 function esc(raw) {
   return String(raw ?? "")
@@ -262,12 +301,18 @@ async function saveProfileNow({ silent = false } = {}) {
   clearTimeout(state.saveTimer);
   state.saveTimer = null;
   if (!state.currentKey || !state.profile) return;
-  const res = await api(`/api/accounts/${encKey(state.currentKey)}/profile`, {
-    method: "PUT",
-    body: JSON.stringify(state.profile),
-  });
-  state.profile = res.profile;
-  if (!silent) showToast("Đã lưu cấu hình.", "success");
+  markSelfProfileEcho();
+  try {
+    const res = await api(`/api/accounts/${encKey(state.currentKey)}/profile`, {
+      method: "PUT",
+      body: JSON.stringify(state.profile),
+    });
+    state.profile = res.profile;
+    if (!silent) showToast("Đã lưu cấu hình.", "success");
+  } catch (err) {
+    unmarkSelfProfileEcho();
+    throw err;
+  }
 }
 
 function updateRunningButtonsOnly() {
@@ -378,6 +423,7 @@ async function selectAccount(key) {
 
 async function syncBuildings(cityId = "", { silent = false, skipRender = false } = {}) {
   if (!state.currentKey) return;
+  markSelfProfileEcho();
   try {
     const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/buildings`, {
       method: "POST",
@@ -391,12 +437,14 @@ async function syncBuildings(cityId = "", { silent = false, skipRender = false }
     if (!silent) showToast(`Đã tải công trình cho ${res.state.city.title}.`, "success");
     if (!skipRender) renderActiveTab();
   } catch (err) {
+    unmarkSelfProfileEcho();
     if (!silent) showToast(`Lỗi tải công trình: ${err.message}`, "error");
   }
 }
 
 async function syncTechnologies({ silent = false, skipRender = false } = {}) {
   if (!state.currentKey) return;
+  markSelfProfileEcho();
   try {
     const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/technologies`, {
       method: "POST",
@@ -409,6 +457,7 @@ async function syncTechnologies({ silent = false, skipRender = false } = {}) {
     if (!silent) showToast("Đã tải dữ liệu 21 khoa kỹ.", "success");
     if (!skipRender) renderActiveTab();
   } catch (err) {
+    unmarkSelfProfileEcho();
     if (!silent) showToast(`Lỗi tải khoa kỹ: ${err.message}`, "error");
   }
 }
@@ -1710,16 +1759,84 @@ function renderLogsTab(root) {
   loadLogsInto("log-box-main", state.logChannel);
 }
 
+function formatLogEntry(entry) {
+  const chLabel = state.catalogs.log_channels?.[entry.channel] || entry.channel;
+  return `[${entry.ts}] [${chLabel}] ${entry.message}`;
+}
+
+function appendLogEntryToBox(elementId, entry) {
+  const el = $(elementId);
+  if (!el || !entry) return;
+  const seq = Number(entry.seq || 0);
+  const lastSeq = Number(el.dataset.lastSeq || 0);
+  if (seq && lastSeq >= seq) return;
+  if (seq) el.dataset.lastSeq = String(seq);
+
+  const line = formatLogEntry(entry);
+  const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+  const cur = el.textContent || "";
+  if (!cur || cur === "Đang tải nhật ký..." || cur === "Chưa có nhật ký.") {
+    el.textContent = line;
+  } else {
+    const lines = cur.split("\n");
+    lines.push(line);
+    if (lines.length > 500) {
+      el.textContent = lines.slice(lines.length - 500).join("\n");
+    } else {
+      el.textContent = `${cur}\n${line}`;
+    }
+  }
+  if (stick) el.scrollTop = el.scrollHeight;
+}
+
+function applyLogEvent(entry) {
+  if (!entry) return;
+  const ch = String(entry.channel || "");
+  if ($("log-box-main") && (!state.logChannel || state.logChannel === ch)) {
+    appendLogEntryToBox("log-box-main", entry);
+  }
+  if (ch === "thaophat" && $("log-thaophat")) appendLogEntryToBox("log-thaophat", entry);
+  if (ch === "battle" && $("log-battle")) appendLogEntryToBox("log-battle", entry);
+  if (ch === "arena" && $("log-arena")) appendLogEntryToBox("log-arena", entry);
+}
+
+function applyLogsClearedEvent(channel = "") {
+  const clearBox = (id) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = "Chưa có nhật ký.";
+    el.dataset.lastSeq = "0";
+  };
+  if ($("log-box-main")) {
+    if (!channel || state.logChannel === channel) {
+      clearBox("log-box-main");
+    } else if (!state.logChannel) {
+      loadLogsInto("log-box-main", "");
+    }
+  }
+  if (!channel || channel === "thaophat") clearBox("log-thaophat");
+  if (!channel || channel === "battle") clearBox("log-battle");
+  if (!channel || channel === "arena") clearBox("log-arena");
+}
+
+function reloadVisibleLogs() {
+  if (state.addingNew || !state.currentKey) return;
+  if ($("log-box-main")) loadLogsInto("log-box-main", state.logChannel);
+  if ($("log-thaophat")) loadLogsInto("log-thaophat", "thaophat");
+  if ($("log-battle")) loadLogsInto("log-battle", "battle");
+  if ($("log-arena")) loadLogsInto("log-arena", "arena");
+}
+
 async function loadLogsInto(elementId, channel = "") {
   const el = $(elementId);
   if (!el || !state.currentKey) return;
   try {
     const qs = channel ? `?channel=${encodeURIComponent(channel)}` : "";
     const { logs } = await api(`/api/accounts/${encKey(state.currentKey)}/logs${qs}`);
-    const chLabel = (ch) => state.catalogs.log_channels?.[ch] || ch;
-    const text = logs.map((l) => `[${l.ts}] [${chLabel(l.channel)}] ${l.message}`).join("\n");
+    const text = logs.map((l) => formatLogEntry(l)).join("\n");
     const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
     el.textContent = text || "Chưa có nhật ký.";
+    el.dataset.lastSeq = String(logs.length ? logs[logs.length - 1].seq || 0 : 0);
     if (stick) el.scrollTop = el.scrollHeight;
   } catch {}
 }
@@ -1768,6 +1885,28 @@ function stopBrowserPolling() {
   }
 }
 
+async function handleBrowserJobUpdate(job) {
+  if (!job || !state.browserJobId || job.job_id !== state.browserJobId) return;
+  if (job.state === "running") {
+    setBrowserLoginUI(true, job.message);
+    return;
+  }
+  stopBrowserPolling();
+  state.browserJobId = "";
+  setBrowserLoginUI(false, job.message);
+  if (job.state === "succeeded") {
+    state.addingNew = false;
+    state.currentKey = job.account_key || state.currentKey;
+    showToast(job.message || "Đăng nhập thành công!", "success");
+    await loadAccounts({ keepSelection: true });
+    await selectAccount(state.currentKey);
+  } else if (job.state === "failed") {
+    showToast(job.error || job.message || "Đăng nhập thất bại.", "error");
+  } else {
+    showToast(job.message || "Đã hủy đăng nhập trình duyệt.");
+  }
+}
+
 async function startBrowserLogin() {
   try {
     const user = $("gl-user").value.trim();
@@ -1794,27 +1933,11 @@ async function startBrowserLogin() {
     setBrowserLoginUI(true, res.job.message || "Đang mở trình duyệt...");
     stopBrowserPolling();
     state.browserPollTimer = setInterval(async () => {
+      if (state.wsConnected) return;
       if (!state.browserJobId) return stopBrowserPolling();
       try {
         const { job } = await api(`/api/browser-login/${encodeURIComponent(state.browserJobId)}`);
-        if (job.state === "running") {
-          setBrowserLoginUI(true, job.message);
-          return;
-        }
-        stopBrowserPolling();
-        state.browserJobId = "";
-        setBrowserLoginUI(false, job.message);
-        if (job.state === "succeeded") {
-          state.addingNew = false;
-          state.currentKey = job.account_key || state.currentKey;
-          showToast(job.message || "Đăng nhập thành công!", "success");
-          await loadAccounts({ keepSelection: true });
-          await selectAccount(state.currentKey);
-        } else if (job.state === "failed") {
-          showToast(job.error || job.message || "Đăng nhập thất bại.", "error");
-        } else {
-          showToast(job.message || "Đã hủy đăng nhập trình duyệt.");
-        }
+        await handleBrowserJobUpdate(job);
       } catch (err) {
         stopBrowserPolling();
         state.browserJobId = "";
@@ -1905,6 +2028,7 @@ function bindEvents() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !state.currentKey) return;
+    markSelfProfileEcho();
     try {
       const parsed = JSON.parse(await file.text());
       const res = await api(`/api/accounts/${encKey(state.currentKey)}/profile`, {
@@ -1917,6 +2041,7 @@ function bindEvents() {
       renderActiveTab();
       showToast("Đã nạp hồ sơ JSON.", "success");
     } catch (err) {
+      unmarkSelfProfileEcho();
       showToast(`Không nạp được JSON: ${err.message}`, "error");
     }
   };
@@ -1992,6 +2117,184 @@ function bindEvents() {
   });
 }
 
+async function applyAccountsSnapshot(accounts) {
+  const prevAcc = currentAccount();
+  const prevLoggedIn = !!prevAcc?.logged_in;
+  const inLoginView = !$("game-login-view")?.classList.contains("hidden");
+  state.accounts = Array.isArray(accounts) ? accounts : [];
+  if (!state.accounts.length) {
+    state.currentKey = "";
+    state.addingNew = true;
+    renderSidebar();
+    showLoginView(null);
+    return;
+  }
+  if (!state.addingNew && (!state.currentKey || !state.accounts.some((a) => a.key === state.currentKey))) {
+    state.currentKey = state.accounts[0].key;
+    renderSidebar();
+    await selectAccount(state.currentKey);
+    return;
+  }
+  renderSidebar();
+  const cur = currentAccount();
+  if (!state.addingNew && cur) {
+    if (!prevLoggedIn && cur.logged_in && inLoginView) {
+      await selectAccount(state.currentKey);
+      return;
+    }
+    if (prevLoggedIn && !cur.logged_in && !inLoginView) {
+      showLoginView(cur);
+      return;
+    }
+    updateRunningButtonsOnly();
+  } else {
+    renderTopbar();
+  }
+}
+
+async function handleWsEvent(msg) {
+  if (!msg || !msg.event) return;
+  const { event, account_key, payload } = msg;
+
+  if (event === "connected" || event === "accounts_changed") {
+    const accounts = msg.accounts || payload?.accounts || [];
+    await applyAccountsSnapshot(accounts);
+    return;
+  }
+
+  if (event === "status_changed" && payload?.key) {
+    const prev = state.accounts.find((a) => a.key === payload.key);
+    const prevLoggedIn = !!prev?.logged_in;
+    const idx = state.accounts.findIndex((a) => a.key === payload.key);
+    if (idx >= 0) state.accounts[idx] = payload;
+    else state.accounts.push(payload);
+    if (account_key === state.currentKey && !state.addingNew) {
+      const inLoginView = !$("game-login-view")?.classList.contains("hidden");
+      if (!prevLoggedIn && payload.logged_in && inLoginView) {
+        await selectAccount(state.currentKey);
+        return;
+      }
+      if (prevLoggedIn && !payload.logged_in && !inLoginView) {
+        renderSidebar();
+        showLoginView(payload);
+        return;
+      }
+      updateRunningButtonsOnly();
+    } else {
+      renderSidebar();
+    }
+    return;
+  }
+
+  if (event === "log") {
+    if (account_key === state.currentKey && !state.addingNew) {
+      applyLogEvent(payload);
+    }
+    return;
+  }
+
+  if (event === "logs_cleared") {
+    if (account_key === state.currentKey && !state.addingNew) {
+      applyLogsClearedEvent(payload?.channel || "");
+    }
+    return;
+  }
+
+  if (event === "profile_updated") {
+    if (account_key === state.currentKey && !state.addingNew && payload) {
+      if (state.pendingSelfProfileUpdates > 0 && Date.now() < state.pendingSelfProfileExpiresAt) {
+        unmarkSelfProfileEcho();
+        return;
+      }
+      state.pendingSelfProfileUpdates = 0;
+      state.pendingSelfProfileExpiresAt = 0;
+      state.profile = payload;
+      state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+      syncSessionHeaderControls();
+      if (!isEditingInTabContent()) {
+        renderActiveTab();
+      }
+    }
+    return;
+  }
+
+  if (event === "state_updated") {
+    if (account_key === state.currentKey && !state.addingNew && payload?.state) {
+      state.currentState = payload.state;
+      if (payload.city_id) state.stateByCity[payload.city_id] = payload.state;
+      const inSelfSyncWindow = state.pendingSelfProfileUpdates > 0 && Date.now() < state.pendingSelfProfileExpiresAt;
+      if (
+        !inSelfSyncWindow &&
+        !isEditingInTabContent() &&
+        (state.activeTab === "internal" || state.activeTab === "thaophat" || state.activeTab === "overview")
+      ) {
+        renderActiveTab();
+      }
+    }
+    return;
+  }
+
+  if (event === "browser_login_updated") {
+    await handleBrowserJobUpdate(payload);
+  }
+}
+
+function connectWebSocket() {
+  if (state.wsReconnectTimer) {
+    clearTimeout(state.wsReconnectTimer);
+    state.wsReconnectTimer = null;
+  }
+  if (state.wsPingTimer) {
+    clearInterval(state.wsPingTimer);
+    state.wsPingTimer = null;
+  }
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  let ws;
+  try {
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+  } catch {
+    state.wsConnected = false;
+    setWsPill(false);
+    state.wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+    return;
+  }
+  state.ws = ws;
+  ws.onopen = () => {
+    state.wsConnected = true;
+    setWsPill(true);
+    if (state.wsHasConnectedOnce) {
+      reloadVisibleLogs();
+    }
+    state.wsHasConnectedOnce = true;
+    state.wsPingTimer = setInterval(() => {
+      try {
+        if (ws.readyState === WebSocket.OPEN) ws.send("ping");
+      } catch {}
+    }, 25000);
+  };
+  ws.onmessage = (ev) => {
+    if (ev.data === "pong") return;
+    try {
+      const msg = JSON.parse(ev.data);
+      handleWsEvent(msg).catch(() => {});
+    } catch {}
+  };
+  ws.onclose = () => {
+    if (state.wsPingTimer) {
+      clearInterval(state.wsPingTimer);
+      state.wsPingTimer = null;
+    }
+    state.wsConnected = false;
+    setWsPill(false);
+    state.wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+  };
+  ws.onerror = () => {
+    try {
+      ws.close();
+    } catch {}
+  };
+}
+
 (async () => {
   bindEvents();
   await loadCatalogs();
@@ -1999,7 +2302,21 @@ function bindEvents() {
   if (state.currentKey && currentAccount()?.logged_in) {
     await selectAccount(state.currentKey);
   }
+  connectWebSocket();
   setInterval(async () => {
+    if (state.wsConnected) {
+      if (
+        !state.addingNew &&
+        state.activeTab === "battle" &&
+        currentAccount()?.logged_in &&
+        !currentAccount()?.session_expired
+      ) {
+        try {
+          await refreshBattleLive();
+        } catch {}
+      }
+      return;
+    }
     if (!state.accounts.length && !state.currentKey) return;
     try {
       const { accounts } = await api("/api/accounts");

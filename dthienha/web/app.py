@@ -1,10 +1,11 @@
 """Ứng dụng FastAPI cho Bảng Điều Khiển Web Auto D-Game: Thiên Hạ."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -16,6 +17,57 @@ from ..profile import Profile
 from ..runtime import WorkspaceManager
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
+
+
+class WebSocketHub:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        if self._loop is None or self._loop.is_closed():
+            self._loop = asyncio.get_running_loop()
+        self._clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def _broadcast(self, message: dict[str, Any]) -> None:
+        dead: list[WebSocket] = []
+        for ws in list(self._clients):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+
+    def publish_from_thread(self, account_key: str, event_type: str, payload: dict[str, Any]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self._clients:
+            return
+        message = {
+            "account_key": account_key,
+            "event": event_type,
+            "payload": payload,
+        }
+        try:
+            loop.call_soon_threadsafe(lambda: loop.create_task(self._broadcast(message)))
+        except RuntimeError:
+            pass
 
 
 class AccountCreateRequest(BaseModel):
@@ -78,25 +130,48 @@ class ArenaCityRequest(BaseModel):
 
 def create_app(base_dir: Optional[Path] = None) -> FastAPI:
     manager = WorkspaceManager(base_dir=base_dir)
+    hub = WebSocketHub()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        hub.bind_loop(asyncio.get_running_loop())
+        manager.subscribe(hub.publish_from_thread)
         manager.restore_saved_sessions_async()
-        yield
-        manager.stop_all()
+        try:
+            yield
+        finally:
+            manager.unsubscribe(hub.publish_from_thread)
+            manager.stop_all()
 
     app = FastAPI(title="Auto D-Game: Thiên Hạ", version="0.1.0", lifespan=lifespan)
     app.state.manager = manager
+    app.state.hub = hub
 
     if STATIC_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/", include_in_schema=False)
     def index():
         idx = STATIC_DIR / "index.html"
         if idx.is_file():
-            return FileResponse(idx)
+            return FileResponse(idx, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
         return {"ok": True, "service": "auto-dthienha"}
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket):
+        await hub.connect(ws)
+        try:
+            await ws.send_json({"event": "connected", "accounts": manager.list_accounts()})
+            while True:
+                msg = await ws.receive_text()
+                if msg == "ping":
+                    await ws.send_text("pong")
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            hub.disconnect(ws)
 
     @app.get("/api/catalogs")
     def get_catalogs() -> dict[str, Any]:

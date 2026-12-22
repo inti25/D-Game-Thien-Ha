@@ -137,10 +137,12 @@ class AccountSession:
         *,
         base_dir: Optional[Path] = None,
         cookie_store: Optional[SessionCookieStore] = None,
+        event_cb: Optional[Callable[[str, str, dict[str, Any]], None]] = None,
     ):
         self.entry = entry
         self.base_dir = base_dir
         self.cookie_store = cookie_store
+        self._event_cb = event_cb
         self.key = entry.canonical_key
         self.logger = setup_logger(f"dthienha.acc.{entry.username}", account_key=self.key, base_dir=base_dir)
         self.session: Optional[requests.Session] = None
@@ -171,18 +173,27 @@ class AccountSession:
         self.order_guard = OrderGuard()
         self.engine = AutomationEngine(log_cb=self._on_task_log, status_cb=self._on_task_status)
 
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        cb = self._event_cb
+        if cb is None:
+            return
+        try:
+            cb(self.key, event_type, payload)
+        except Exception:
+            pass
+
     def _append_log(self, channel: str, message: str) -> None:
         with self._log_lock:
             self._log_seq += 1
-            self._logs.append(
-                {
-                    "seq": self._log_seq,
-                    "ts": time.strftime("%H:%M:%S"),
-                    "channel": channel,
-                    "message": str(message),
-                }
-            )
+            entry = {
+                "seq": self._log_seq,
+                "ts": time.strftime("%H:%M:%S"),
+                "channel": channel,
+                "message": str(message),
+            }
+            self._logs.append(entry)
         self.logger.info(f"[{channel}] {message}")
+        self._emit("log", entry)
 
     def _on_task_log(self, task_id: str, msg: str) -> None:
         self._append_log(task_id, msg)
@@ -191,6 +202,8 @@ class AccountSession:
         self._append_log("system", f"Trạng thái {task_id}: {status}")
         if status == TaskStatus.SESSION_EXPIRED and not self.session_expired:
             self._mark_session_expired("Phiên đăng nhập đã hết hạn.", replaced=False)
+            return
+        self._emit("status_changed", self.to_summary())
 
     def get_logs(self, *, channel: Optional[str] = None, limit: int = 200) -> list[dict[str, Any]]:
         with self._log_lock:
@@ -207,6 +220,7 @@ class AccountSession:
                 kept = [item for item in self._logs if item.get("channel") != channel]
                 self._logs.clear()
                 self._logs.extend(kept)
+        self._emit("logs_cleared", {"channel": channel or ""})
 
     def _new_http_session(self) -> requests.Session:
         sess = requests.Session()
@@ -330,6 +344,7 @@ class AccountSession:
         if was_expired:
             self._maybe_resume_tasks()
             summary = self.to_summary()
+        self._emit("status_changed", summary)
         return {"ok": True, "account": summary}
 
     def _mark_session_expired(self, message: str, *, replaced: bool = False) -> None:
@@ -362,6 +377,7 @@ class AccountSession:
                     "system",
                     f"🟠 Hết hạn phiên ({message}). Đã ghi nhớ {len(self._resume_tasks)} tác vụ — đăng nhập lại để tự chạy tiếp.",
                 )
+        self._emit("status_changed", self.to_summary())
 
     def _on_gateway_session_expired(self, exc: SessionExpiredError) -> bool:
         if exc.code == "SESSION_REPLACED":
@@ -488,6 +504,7 @@ class AccountSession:
         exp_suffix = f", hết hạn {exp_txt}" if exp_txt else ""
         self._append_log("system", f"Đã đăng nhập: {info.login or self.entry.username} (id={info.user_id}, server={self.entry.server_id}{exp_suffix}).")
         self._maybe_resume_tasks()
+        self._emit("status_changed", self.to_summary())
         return info
 
     def login(
@@ -602,11 +619,13 @@ class AccountSession:
                     pass
         self.engine.stop_all()
         self._append_log("system", "Đã đăng xuất phiên.")
+        self._emit("status_changed", self.to_summary())
 
     def save_profile(self, profile: Optional[Profile] = None) -> Profile:
         if profile is not None:
             self.profile = profile
         self.profile_store.save(self.profile)
+        self._emit("profile_updated", self.profile.to_dict())
         return self.profile
 
     def fetch_state(self, city_id: Optional[str] = None, *, full_sync: bool = False) -> dict[str, Any]:
@@ -821,6 +840,7 @@ class AccountSession:
             cur_cfg.plans = merge_city_building_plans(cur_cfg.plans, summary.get("buildings") or [])
 
         self.save_profile()
+        self._emit("state_updated", {"city_id": resolved_cid, "state": summary})
         return {
             "city_id": resolved_cid,
             "state": summary,
@@ -835,6 +855,7 @@ class AccountSession:
         if not self.profile.research.city_id and summary["city"].get("id"):
             self.profile.research.city_id = str(summary["city"]["id"])
         self.save_profile()
+        self._emit("state_updated", {"city_id": str(summary["city"].get("id") or ""), "state": summary})
         return {
             "state": summary,
             "profile": self.profile.to_dict(),
@@ -873,7 +894,9 @@ class AccountSession:
                     )
             if not tasks:
                 raise ValueError("Chưa có quy hoạch công trình nào được bật.")
-            return self.engine.start("building", tasks if len(tasks) > 1 else tasks[0], interval=bp.interval_seconds)
+            ok = self.engine.start("building", tasks if len(tasks) > 1 else tasks[0], interval=bp.interval_seconds)
+            self._emit("status_changed", self.to_summary())
+            return ok
 
         if task_id == "research":
             rp = self.profile.research
@@ -887,7 +910,9 @@ class AccountSession:
                 use_queue=rp.use_queue,
                 notify=lambda m: self._append_log("research", m),
             )
-            return self.engine.start("research", task, interval=rp.interval_seconds)
+            ok = self.engine.start("research", task, interval=rp.interval_seconds)
+            self._emit("status_changed", self.to_summary())
+            return ok
 
         if task_id == "battle":
             task_bt = BattleMonitorTask(
@@ -897,7 +922,9 @@ class AccountSession:
                 order_guard=self.order_guard,
                 notify=lambda m: self._append_log("battle", m),
             )
-            return self.engine.start("battle", task_bt, interval=self.profile.battle.interval_seconds)
+            ok = self.engine.start("battle", task_bt, interval=self.profile.battle.interval_seconds)
+            self._emit("status_changed", self.to_summary())
+            return ok
 
         if task_id == "arena":
             task_ar = ArenaTask(
@@ -906,7 +933,9 @@ class AccountSession:
                 order_guard=self.order_guard,
                 notify=lambda m: self._append_log("arena", m),
             )
-            return self.engine.start("arena", task_ar, interval=self.profile.arena.interval_seconds)
+            ok = self.engine.start("arena", task_ar, interval=self.profile.arena.interval_seconds)
+            self._emit("status_changed", self.to_summary())
+            return ok
 
         tp = self.profile.thao_phat
         bp_tactics = self.profile.battle
@@ -935,7 +964,9 @@ class AccountSession:
             max_runs=tp.max_runs,
             notify=lambda m: self._append_log("thaophat", m),
         )
-        return self.engine.start("thaophat", task_tp, interval=tp.interval_seconds)
+        ok = self.engine.start("thaophat", task_tp, interval=tp.interval_seconds)
+        self._emit("status_changed", self.to_summary())
+        return ok
 
     def manual_train_morale(
         self,
@@ -997,11 +1028,13 @@ class AccountSession:
             )
             self._append_log("thaophat", f"Không thể luyện sĩ khí thủ công ({details or 'không rõ lý do'}).")
 
+        summary = self.summarize_state(city_id=cid or None)
+        self._emit("state_updated", {"city_id": str(summary["city"].get("id") or ""), "state": summary})
         return {
             "started": started,
             "skipped": skipped,
             "goal": goal,
-            "state": self.summarize_state(city_id=cid or None),
+            "state": summary,
         }
 
     def inspect_arena(self, *, city_id: Optional[str] = None) -> dict[str, Any]:
@@ -1203,7 +1236,9 @@ class AccountSession:
         return {"ok": True, "action": action}
 
     def stop_task(self, task_id: str) -> bool:
-        return self.engine.stop(task_id)
+        ok = self.engine.stop(task_id)
+        self._emit("status_changed", self.to_summary())
+        return ok
 
     def stop_all(self) -> None:
         self._stop_keepalive()
@@ -1235,13 +1270,38 @@ class WorkspaceManager:
     def __init__(self, base_dir: Optional[Path] = None):
         self.base_dir = base_dir
         self._lock = threading.RLock()
+        self._listeners: list[Callable[[str, str, dict[str, Any]], None]] = []
         self.cookie_store = SessionCookieStore(base_dir=base_dir)
         self.registry_store = AccountRegistryStore(base_dir=base_dir)
         self.registry: AccountRegistry = self.registry_store.load()
         self.sessions: dict[str, AccountSession] = {}
         self._login_jobs: dict[str, BrowserLoginJob] = {}
         for key, entry in self.registry.accounts.items():
-            self.sessions[key] = AccountSession(entry, base_dir=base_dir, cookie_store=self.cookie_store)
+            self.sessions[key] = AccountSession(
+                entry,
+                base_dir=base_dir,
+                cookie_store=self.cookie_store,
+                event_cb=self._broadcast,
+            )
+
+    def subscribe(self, listener: Callable[[str, str, dict[str, Any]], None]) -> None:
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def unsubscribe(self, listener: Callable[[str, str, dict[str, Any]], None]) -> None:
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def _broadcast(self, account_key: str, event_type: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener(account_key, event_type, payload)
+            except Exception:
+                pass
 
     def list_accounts(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -1278,28 +1338,35 @@ class WorkspaceManager:
                 existing.entry = entry
                 sess = existing
             else:
-                sess = AccountSession(entry, base_dir=self.base_dir, cookie_store=self.cookie_store)
+                sess = AccountSession(
+                    entry,
+                    base_dir=self.base_dir,
+                    cookie_store=self.cookie_store,
+                    event_cb=self._broadcast,
+                )
                 self.sessions[key] = sess
             self.registry.accounts[key] = entry
             self.registry.last_account = key
             self.registry_store.save(self.registry)
-            return sess
+        self._broadcast(key, "accounts_changed", {"accounts": self.list_accounts()})
+        return sess
 
     def remove_account(self, key: str) -> bool:
         with self._lock:
             sess = self.sessions.pop(key, None)
             if sess is None:
                 return False
-            sess.logout()
-            try:
-                self.cookie_store.delete_cookie(key)
-            except OSError:
-                pass
             self.registry.accounts.pop(key, None)
             if self.registry.last_account == key:
                 self.registry.last_account = next(iter(self.registry.accounts.keys()), "")
             self.registry_store.save(self.registry)
-            return True
+        sess.logout()
+        try:
+            self.cookie_store.delete_cookie(key)
+        except OSError:
+            pass
+        self._broadcast(key, "accounts_changed", {"accounts": self.list_accounts()})
+        return True
 
     def restore_saved_sessions(self) -> dict[str, bool]:
         with self._lock:
@@ -1309,6 +1376,8 @@ class WorkspaceManager:
             if not self.cookie_store.load_cookie(key):
                 continue
             results[key] = sess.restore_saved_session() is not None
+        if results:
+            self._broadcast("", "accounts_changed", {"accounts": self.list_accounts()})
         return results
 
     def restore_saved_sessions_async(self) -> Optional[threading.Thread]:
@@ -1368,11 +1437,17 @@ class WorkspaceManager:
                 message="Đang mở trình duyệt...",
             )
             self._login_jobs[job_id] = job
+            initial_snapshot = job.to_dict()
+        self._broadcast(target_key, "browser_login_updated", initial_snapshot)
 
         def _update_status(msg: str) -> None:
+            snap: Optional[dict[str, Any]] = None
             with self._lock:
                 if job.state == "running":
                     job.message = msg
+                    snap = job.to_dict()
+            if snap is not None:
+                self._broadcast(target_key, "browser_login_updated", snap)
 
         def _worker() -> None:
             try:
@@ -1407,27 +1482,35 @@ class WorkspaceManager:
                     job.user_id = info.user_id
                     job.login = info.login or target_sess.entry.username
                     job.message = f"Đăng nhập thành công: {job.login} ({target_sess.entry.server_id})."
+                    snap = job.to_dict()
+                self._broadcast(snap.get("account_key") or target_key, "browser_login_updated", snap)
             except BrowserLoginCancelledError as exc:
                 with self._lock:
                     job.state = "cancelled"
                     job.error = str(exc)
                     job.message = str(exc)
+                    snap = job.to_dict()
+                self._broadcast(snap.get("account_key") or target_key, "browser_login_updated", snap)
             except (LoginError, TurnstileRequiredError, ValueError, OSError) as exc:
                 with self._lock:
                     job.state = "failed"
                     job.error = str(exc)
                     job.message = str(exc)
+                    snap = job.to_dict()
                 if sess is not None:
                     sess.last_error = str(exc)
+                self._broadcast(snap.get("account_key") or target_key, "browser_login_updated", snap)
             except Exception as exc:
                 with self._lock:
                     job.state = "failed"
                     job.error = f"Lỗi không mong đợi: {exc}"
                     job.message = job.error
+                    snap = job.to_dict()
+                self._broadcast(snap.get("account_key") or target_key, "browser_login_updated", snap)
 
         thread = threading.Thread(target=_worker, name=f"dthienha-browser-login-{job_id}", daemon=True)
         thread.start()
-        return job.to_dict()
+        return initial_snapshot
 
     def get_browser_login_job(self, job_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -1442,7 +1525,9 @@ class WorkspaceManager:
             if job.state == "running":
                 job.cancel_event.set()
                 job.message = "Đang hủy đăng nhập trình duyệt..."
-            return job.to_dict()
+            snap = job.to_dict()
+        self._broadcast(snap.get("account_key") or snap.get("target_key") or "", "browser_login_updated", snap)
+        return snap
 
     def stop_all(self) -> None:
         with self._lock:
