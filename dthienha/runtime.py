@@ -70,6 +70,8 @@ from .catalog import (
     CIVIC_AID_LABELS,
     DEFAULT_BASE_URL,
     FORMATIONS,
+    GEAR_CATALOG,
+    GEAR_ORDER,
     LOG_CHANNEL_LABELS,
     MAX_CAMPAIGN_ARMIES,
     SPEED_BUILD_MODES,
@@ -79,6 +81,10 @@ from .catalog import (
     TASK_LABELS,
     TECH_LABELS,
     TRAIN_MORALE_GOALS,
+    WORKSHOP_LABELS,
+    calc_craft_max_affordable,
+    calc_craft_quote,
+    is_gear_unlocked,
 )
 from .engine import AutomationEngine, TaskStatus
 from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
@@ -87,18 +93,27 @@ from .military import train_army_morale
 from .paths import browser_profile_dir, ephemeral_browser_profile_dir, safe_filename_part
 from .profile import (
     BuildingCityConfig,
+    CraftCityConfig,
     Profile,
     ProfileStore,
     merge_city_building_plans,
+    merge_city_craft_plans,
     merge_research_plans,
 )
 from .session_store import SessionCookieStore
 from .tasks.building import BuildingTask
+from .tasks.craft import (
+    CraftTask,
+    build_craft_tasks,
+    cancel_craft_job,
+    collect_city_gear_state,
+    start_craft_order,
+)
 from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
-TASK_IDS = ("building", "research", "thaophat", "battle", "arena")
+TASK_IDS = ("building", "research", "craft", "thaophat", "battle", "arena")
 _VN_TZ = timezone(timedelta(hours=7))
 _PROACTIVE_RENEW_COOLDOWN_S = 600.0
 
@@ -832,6 +847,86 @@ class AccountSession:
             for r in get_active_campaign_runs(missions)
         ]
 
+        gear_info = collect_city_gear_state(state)
+        workshops_out = [
+            {
+                "type": w["type"],
+                "label": w["label"],
+                "copy": w["copy"],
+                "level": w["level"],
+                "blocked_reason": w["blocked_reason"],
+                "max_batch": w["max_batch"],
+                "speed_bonus": w["speed_bonus"],
+                "idle": w["idle"],
+                "active_job": (
+                    {
+                        "item": str(w["active_job"].get("item") or ""),
+                        "label": str(w["active_job"].get("label") or ""),
+                        "amount": int(w["active_job"].get("amount") or 0),
+                        "due": w["active_job"].get("due"),
+                        "command": str(w["active_job"].get("command") or ""),
+                    }
+                    if w["active_job"] is not None
+                    else None
+                ),
+            }
+            for w in gear_info["workshops"]
+        ]
+        gear_status: list[dict[str, Any]] = []
+        max_idle_level_by_ws: dict[str, int] = {ws: 0 for ws in WORKSHOP_LABELS}
+        for w in gear_info["workshops"]:
+            if w["idle"] and w["level"] > max_idle_level_by_ws[w["type"]]:
+                max_idle_level_by_ws[w["type"]] = w["level"]
+        for gid in GEAR_ORDER:
+            spec = GEAR_CATALOG[gid]
+            wtype = spec["workshop"]
+            gtype = spec["type"]
+            max_ws_lv = int(gear_info["max_level_by_workshop"].get(wtype, 0))
+            max_idle_lv = int(max_idle_level_by_ws.get(wtype, 0))
+            forge_lv = int(gear_info["forge_tech"].get(gtype, 0))
+            cost_ovr = gear_info["cost_override_by_gear"].get(gid)
+            quote = calc_craft_quote(
+                gid,
+                1,
+                max(1, max_idle_lv or max_ws_lv),
+                forge_lv,
+                cost_override=cost_ovr,
+            )
+            unlocked = is_gear_unlocked(gid, max_ws_lv, forge_lv)
+            idle_unlocked = is_gear_unlocked(gid, max_idle_lv, forge_lv) if max_idle_lv > 0 else False
+            max_aff = (
+                calc_craft_max_affordable(
+                    gid,
+                    max_idle_lv or max_ws_lv,
+                    forge_lv,
+                    resources,
+                    cost_override=cost_ovr,
+                )
+                if (max_idle_lv or max_ws_lv) > 0
+                else 0
+            )
+            gear_status.append(
+                {
+                    "id": gid,
+                    "label": spec["label"],
+                    "workshop": wtype,
+                    "type": gtype,
+                    "tier": int(spec["tier"]),
+                    "stock": int(gear_info["stock_by_gear"].get(gid, 0)),
+                    "crafting": int(gear_info["crafting_by_gear"].get(gid, 0)),
+                    "unlocked": unlocked,
+                    "idle_unlocked": idle_unlocked,
+                    "can_craft_now": bool(idle_unlocked and max_aff > 0),
+                    "required": int(spec["required"]),
+                    "research_required": int(spec["research_required"]),
+                    "max_workshop_level": max_ws_lv,
+                    "max_idle_workshop_level": max_idle_lv,
+                    "forge_tech_level": forge_lv,
+                    "max_affordable": max_aff,
+                    "unit_cost": quote["unit_cost"],
+                }
+            )
+
         return {
             "city": {
                 "id": str(city.get("id") or ""),
@@ -861,6 +956,11 @@ class AccountSession:
             "armies": armies,
             "campaigns": campaigns,
             "active_runs": active_runs,
+            "workshops": workshops_out,
+            "craft_jobs": gear_info["jobs"],
+            "gear_stock": gear_info["stock_by_gear"],
+            "gear_crafting": gear_info["crafting_by_gear"],
+            "gear_status": gear_status,
         }
 
     def sync_city_buildings(self, city_id: Optional[str] = None) -> dict[str, Any]:
@@ -945,6 +1045,100 @@ class AccountSession:
             "profile": self.profile.to_dict(),
         }
 
+    def sync_city_craft(self, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đồng bộ bảo toàn danh sách xưởng, tồn kho và đủ 16 loại Quân giới của thành vào hồ sơ."""
+        raw_cid = str(city_id or "").strip()
+        req_cid = None if raw_cid.lower() in ("", "main") else raw_cid
+        summary = self.summarize_state(city_id=req_cid)
+        resolved_cid = str(summary["city"]["id"] or req_cid or "")
+        live_cities = summary.get("cities") or []
+        any_existing_enabled = any(cfg.enabled for cfg in self.profile.craft.cities.values())
+
+        for c in live_cities:
+            cid = str(c.get("id") or "")
+            if not cid:
+                continue
+            existing = self.profile.craft.cities.get(cid)
+            if existing is None:
+                default_enabled = bool(c.get("main")) and not any_existing_enabled
+                self.profile.craft.cities[cid] = CraftCityConfig(
+                    enabled=default_enabled,
+                    name=str(c.get("title") or cid),
+                    plans=merge_city_craft_plans([]),
+                )
+            else:
+                existing.name = str(c.get("title") or existing.name or cid)
+                existing.plans = merge_city_craft_plans(existing.plans)
+
+        if resolved_cid:
+            cur_cfg = self.profile.craft.cities.get(resolved_cid)
+            if cur_cfg is None:
+                cur_cfg = CraftCityConfig(
+                    enabled=not any_existing_enabled,
+                    name=str(summary["city"].get("title") or resolved_cid),
+                    plans=[],
+                )
+                self.profile.craft.cities[resolved_cid] = cur_cfg
+            cur_cfg.name = str(summary["city"].get("title") or cur_cfg.name or resolved_cid)
+            cur_cfg.plans = merge_city_craft_plans(cur_cfg.plans)
+
+        self.save_profile()
+        self._emit("state_updated", {"city_id": resolved_cid, "state": summary})
+        return {
+            "city_id": resolved_cid,
+            "state": summary,
+            "profile": self.profile.to_dict(),
+        }
+
+    def manual_craft_gear(
+        self,
+        gear_id: str,
+        quantity: int,
+        *,
+        city_id: Optional[str] = None,
+        copy_num: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Chế tạo quân giới thủ công (không áp dụng ngưỡng Dự trữ Tài nguyên của tác vụ nền)."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi chế tạo quân giới.")
+        raw_cid = str(city_id or "").strip()
+        cid = "" if raw_cid.lower() == "main" else raw_cid
+        state = self.fetch_state(city_id=cid or None)
+        crafted = start_craft_order(
+            self.gateway,
+            cid,
+            state,
+            gear_id,
+            quantity,
+            copy_num=copy_num,
+            reserve=None,
+        )
+        self._append_log(
+            "craft",
+            f"⚒️ Chế thủ công {crafted['quantity']:,} × {crafted['label']} "
+            f"({crafted['workshop_label']} #{crafted['copy']} Lv.{crafted['level']}).",
+        )
+        summary = self.summarize_state(city_id=crafted["city_id"] or cid or None)
+        self._emit("state_updated", {"city_id": str(summary["city"].get("id") or ""), "state": summary})
+        return {"crafted": crafted, "state": summary}
+
+    def manual_cancel_craft(
+        self,
+        job_command: str,
+        *,
+        city_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Hủy một mẻ chế tạo đang chạy (không hoàn tài nguyên)."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi hủy mẻ chế tạo.")
+        raw_cid = str(city_id or "").strip()
+        cid = "" if raw_cid.lower() == "main" else raw_cid
+        cancel_craft_job(self.gateway, cid, job_command)
+        self._append_log("craft", f"✖ Đã hủy mẻ chế tạo quân giới (lệnh {job_command}).")
+        summary = self.summarize_state(city_id=cid or None)
+        self._emit("state_updated", {"city_id": str(summary["city"].get("id") or ""), "state": summary})
+        return {"ok": True, "state": summary}
+
     def start_task(self, task_id: str) -> bool:
         if not self.logged_in or self.gateway is None:
             raise GatewayError("Cần đăng nhập trước khi khởi chạy tác vụ.")
@@ -995,6 +1189,23 @@ class AccountSession:
                 notify=lambda m: self._append_log("research", m),
             )
             ok = self.engine.start("research", task, interval=rp.interval_seconds)
+            self._emit("status_changed", self.to_summary())
+            return ok
+
+        if task_id == "craft":
+            cp = self.profile.craft
+            craft_tasks = build_craft_tasks(
+                self.gateway,
+                cp,
+                notify=lambda m: self._append_log("craft", m),
+            )
+            if not craft_tasks:
+                raise ValueError("Chưa có quy hoạch quân giới nào được bật.")
+            ok = self.engine.start(
+                "craft",
+                craft_tasks if len(craft_tasks) > 1 else craft_tasks[0],
+                interval=cp.interval_seconds,
+            )
             self._emit("status_changed", self.to_summary())
             return ok
 
@@ -1685,6 +1896,9 @@ class WorkspaceManager:
         return {
             "buildings": BUILDING_LABELS,
             "technologies": TECH_LABELS,
+            "workshops": WORKSHOP_LABELS,
+            "gears": GEAR_CATALOG,
+            "gear_order": list(GEAR_ORDER),
             "campaigns": CAMPAIGN_LABELS,
             "stage_modes": STAGE_MODES,
             "formations": FORMATIONS,

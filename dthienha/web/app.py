@@ -170,6 +170,18 @@ class ClearLogsRequest(BaseModel):
     channel: str = ""
 
 
+class ManualCraftRequest(BaseModel):
+    gear_id: str
+    quantity: int
+    city_id: str = ""
+    copy_num: Optional[int] = None
+
+
+class CancelCraftRequest(BaseModel):
+    command: str
+    city_id: str = ""
+
+
 class ManualFormationRequest(BaseModel):
     formation: str
 
@@ -487,6 +499,40 @@ def create_app(
         cid = (req.city_id if req is not None else "").strip() or None
         try:
             return sess.sync_technologies(city_id=cid)
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/sync/craft", dependencies=[Depends(require_admin)])
+    def sync_craft(key: str, req: Optional[SyncRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        cid = (req.city_id if req is not None else "").strip() or None
+        try:
+            return sess.sync_city_craft(city_id=cid)
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/craft/start", dependencies=[Depends(require_admin)])
+    def start_craft_manual(key: str, req: ManualCraftRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_craft_gear(
+                req.gear_id,
+                req.quantity,
+                city_id=req.city_id.strip() or None,
+                copy_num=req.copy_num,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/craft/cancel", dependencies=[Depends(require_admin)])
+    def cancel_craft_manual(key: str, req: CancelCraftRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_cancel_craft(req.command, city_id=req.city_id.strip() or None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 

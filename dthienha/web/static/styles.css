@@ -348,6 +348,42 @@ tr.selected { background: rgba(108, 123, 255, 0.22); }
 tr.group-row { background: #1c2136; }
 tr.group-row.selected { background: rgba(108, 123, 255, 0.28); }
 tr.row-done td { color: #4ade80; }
+.craft-reserve-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+.craft-reserve-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.craft-badge-lock {
+  display: inline-block;
+  font-size: 11px;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  border-radius: 999px;
+  padding: 1px 6px;
+}
+.craft-badge-ok {
+  display: inline-block;
+  font-size: 11px;
+  color: #4ade80;
+  background: rgba(74, 222, 128, 0.12);
+  border: 1px solid rgba(74, 222, 128, 0.3);
+  border-radius: 999px;
+  padding: 1px 6px;
+}
+.craft-manual-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 td.center, th.center { text-align: center; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 

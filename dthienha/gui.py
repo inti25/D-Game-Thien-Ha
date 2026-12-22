@@ -24,7 +24,10 @@ from .catalog import (
     CAMPAIGN_LABELS,
     CIVIC_AID_LABELS,
     FORMATIONS,
+    GEAR_CATALOG,
+    GEAR_TIER_ROMAN,
     LOG_CHANNEL_LABELS,
+    RESOURCE_LABELS,
     SPEED_BUILD_MODES,
     STAGE_MODES,
     TACTICS,
@@ -32,15 +35,20 @@ from .catalog import (
     TASK_LABELS,
     TECH_LABELS,
     TRAIN_MORALE_GOALS,
+    WORKSHOP_CATALOG,
+    WORKSHOP_LABELS,
 )
 from .gateway import GatewayError
 from .paths import browser_profile_dir, ephemeral_browser_profile_dir
 from .profile import (
     BuildingCityConfig,
     BuildingPlan,
+    CraftCityConfig,
     Profile,
     TechPlan,
     group_building_plans_by_type,
+    group_craft_plans_by_workshop,
+    merge_city_craft_plans,
     merge_research_plans,
 )
 from .runtime import AccountSession, WorkspaceManager
@@ -157,6 +165,8 @@ class DThienHaApp(tk.Tk):
         self._current_state: Optional[dict] = None
         self._state_by_city: dict[str, dict] = {}
         self._selected_bld_city_id: str = ""
+        self._selected_craft_city_id: str = ""
+        self._craft_ws_commands: dict[str, str] = {}
         self._selected_army_ids: set[str] = set()
         self._selected_battle_run_id: str = ""
         self._battle_run_labels: dict[str, str] = {}
@@ -375,6 +385,7 @@ class DThienHaApp(tk.Tk):
         self.notebook.pack(fill="both", expand=True, padx=8, pady=8)
 
         self._build_tab_internal(self.notebook)
+        self._build_tab_craft(self.notebook)
         self._build_tab_thaophat(self.notebook)
         self._build_tab_battle(self.notebook)
         self._build_tab_arena(self.notebook)
@@ -551,7 +562,168 @@ class DThienHaApp(tk.Tk):
         self.res_tree.bind("<ButtonRelease-1>", self._on_res_tree_click)
 
     # -----------------------------------------------------------------------
-    # TAB 2: THẢO PHẠT
+    # TAB 2: QUÂN GIỚI (CHẾ TẠO ĐA THÀNH)
+    # -----------------------------------------------------------------------
+    def _build_tab_craft(self, nb: ttk.Notebook) -> None:
+        tab = tk.Frame(nb, bg=BG)
+        nb.add(tab, text="⚒️ Quân Giới")
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(3, weight=1)
+
+        # 1. Điều khiển tác vụ & Dự trữ tài nguyên
+        f_ctrl = ttk.LabelFrame(tab, text="⚒️ Điều khiển Tự động Chế tạo Quân giới", style="Card.TLabelframe")
+        f_ctrl.grid(row=0, column=0, sticky="ew", padx=6, pady=(6, 4))
+
+        self.var_craft_even = tk.BooleanVar(value=False)
+        self.var_craft_keep_mon = tk.BooleanVar(value=False)
+        self.var_craft_min_batch = tk.IntVar(value=10)
+        self.var_craft_max_batch = tk.IntVar(value=0)
+        self.var_craft_interval = tk.IntVar(value=20)
+        self.var_craft_city_enabled = tk.BooleanVar(value=True)
+        self.var_craft_target = tk.StringVar(value="0")
+        self.var_craft_manual_qty = tk.StringVar(value="10")
+        self._craft_reserve_vars: dict[str, tk.IntVar] = {
+            "grain": tk.IntVar(value=0),
+            "wood": tk.IntVar(value=0),
+            "stone": tk.IntVar(value=0),
+            "iron": tk.IntVar(value=0),
+            "gold": tk.IntVar(value=0),
+        }
+
+        row1 = tk.Frame(f_ctrl, bg=CARD)
+        row1.pack(fill="x", padx=6, pady=(4, 2))
+        self.btn_tgl_craft = ttk.Button(
+            row1,
+            text="▶️ Bắt đầu Quân giới",
+            style="Success.TButton",
+            command=lambda: self._toggle_task("craft"),
+        )
+        self.btn_tgl_craft.pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(row1, text="Chế đều", variable=self.var_craft_even, command=self._schedule_auto_save).pack(side="left", padx=4)
+        ttk.Checkbutton(row1, text="Duy trì tồn kho", variable=self.var_craft_keep_mon, command=self._schedule_auto_save).pack(side="left", padx=4)
+        tk.Label(row1, text="Mẻ min:", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(row1, from_=1, to=100000, textvariable=self.var_craft_min_batch, width=6, command=self._schedule_auto_save).pack(side="left")
+        tk.Label(row1, text="Mẻ max (0=max):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(row1, from_=0, to=1000000, textvariable=self.var_craft_max_batch, width=7, command=self._schedule_auto_save).pack(side="left")
+        tk.Label(row1, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="right", padx=(4, 2))
+        ttk.Spinbox(row1, from_=3, to=3600, textvariable=self.var_craft_interval, width=5, command=self._schedule_auto_save).pack(side="right")
+
+        row_rsv = tk.Frame(f_ctrl, bg=CARD)
+        row_rsv.pack(fill="x", padx=6, pady=(2, 5))
+        tk.Label(row_rsv, text="🛡️ Dự trữ tối thiểu:", bg=CARD, fg=MUTED).pack(side="left", padx=(0, 6))
+        for res_key, res_lbl in RESOURCE_LABELS.items():
+            tk.Label(row_rsv, text=f"{res_lbl}:", bg=CARD, fg=FG).pack(side="left", padx=(6, 2))
+            ttk.Spinbox(
+                row_rsv,
+                from_=0,
+                to=1000000000,
+                increment=1000,
+                textvariable=self._craft_reserve_vars[res_key],
+                width=9,
+                command=self._schedule_auto_save,
+            ).pack(side="left")
+
+        # 2. Chọn thành trì & đồng bộ xưởng
+        f_city = tk.Frame(tab, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        f_city.grid(row=1, column=0, sticky="ew", padx=6, pady=2)
+        tk.Label(f_city, text="Thành trì:", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 4), pady=5)
+        self.cb_craft_city = _LabeledCombobox(f_city, {"": "(Chưa có thành)"}, width=26, on_change=self._on_craft_city_changed)
+        self.cb_craft_city.widget.pack(side="left", padx=2, pady=5)
+        ttk.Checkbutton(
+            f_city,
+            text="Bật chế tạo ở thành này",
+            variable=self.var_craft_city_enabled,
+            command=self._on_craft_city_enabled_toggle,
+        ).pack(side="left", padx=10)
+        self.lbl_craft_res = tk.Label(f_city, text="", bg=CARD, fg=INFO, font=("Segoe UI", 9))
+        self.lbl_craft_res.pack(side="left", padx=8)
+        ttk.Button(
+            f_city,
+            text="🔄 Tải xưởng & kho",
+            style="Primary.TButton",
+            command=lambda: self._sync_craft_async(self._selected_craft_city_id),
+        ).pack(side="right", padx=6, pady=4)
+
+        # 3. Xưởng & Mẻ đang chế tạo
+        f_ws = ttk.LabelFrame(tab, text="🔥 Xưởng & Mẻ đang chế tạo (Hủy không hoàn tài nguyên)", style="Card.TLabelframe")
+        f_ws.grid(row=2, column=0, sticky="ew", padx=6, pady=4)
+        ws_top = tk.Frame(f_ws, bg=CARD)
+        ws_top.pack(fill="x", padx=6, pady=(4, 2))
+        ttk.Button(ws_top, text="✖ Hủy chế tạo đã chọn", style="Danger.TButton", command=self._on_craft_cancel_selected).pack(side="right")
+        tk.Label(ws_top, text="Chọn một dòng xưởng đang chế rồi bấm Hủy nếu cần dừng mẻ đó.", bg=CARD, fg=MUTED).pack(side="left")
+
+        ws_wrap = tk.Frame(f_ws, bg=CARD)
+        ws_wrap.pack(fill="x", padx=6, pady=(0, 6))
+        self.craft_ws_tree = ttk.Treeview(
+            ws_wrap,
+            columns=("copy", "level", "cap", "speed", "status"),
+            show="tree headings",
+            selectmode="browse",
+            height=5,
+        )
+        self.craft_ws_tree.heading("#0", text="Xưởng")
+        self.craft_ws_tree.heading("copy", text="Ô (#)")
+        self.craft_ws_tree.heading("level", text="Cấp")
+        self.craft_ws_tree.heading("cap", text="Max/mẻ")
+        self.craft_ws_tree.heading("speed", text="Tốc độ")
+        self.craft_ws_tree.heading("status", text="Trạng thái / Mẻ đang chế")
+        self.craft_ws_tree.column("#0", width=165)
+        self.craft_ws_tree.column("copy", width=70, anchor="center")
+        self.craft_ws_tree.column("level", width=60, anchor="center")
+        self.craft_ws_tree.column("cap", width=80, anchor="center")
+        self.craft_ws_tree.column("speed", width=70, anchor="center")
+        self.craft_ws_tree.column("status", width=400)
+        wsb = ttk.Scrollbar(ws_wrap, orient="vertical", command=self.craft_ws_tree.yview)
+        self.craft_ws_tree.configure(yscrollcommand=wsb.set)
+        wsb.pack(side="right", fill="y")
+        self.craft_ws_tree.pack(side="left", fill="x", expand=True)
+
+        # 4. Bảng Quy hoạch Quân giới (16 loại gom nhóm theo 3 xưởng)
+        f_plan = ttk.LabelFrame(tab, text="📋 Quy hoạch Quân giới (16 loại · Mục tiêu 0 = chế liên tục)", style="Card.TLabelframe")
+        f_plan.grid(row=3, column=0, sticky="nsew", padx=6, pady=(2, 6))
+
+        p_bar = tk.Frame(f_plan, bg=CARD)
+        p_bar.pack(fill="x", padx=6, pady=(4, 2))
+        tk.Label(p_bar, text="Mục tiêu (0=liên tục):", bg=CARD, fg=MUTED).pack(side="left", padx=(2, 2))
+        ttk.Entry(p_bar, textvariable=self.var_craft_target, width=8).pack(side="left", padx=2)
+        ttk.Button(p_bar, text="✏️ Đặt mục tiêu", style="Action.TButton", command=self._apply_craft_target_selected).pack(side="left", padx=2)
+        ttk.Button(p_bar, text="↑", style="Action.TButton", width=3, command=lambda: self._move_craft_selected(-1)).pack(side="left", padx=2)
+        ttk.Button(p_bar, text="↓", style="Action.TButton", width=3, command=lambda: self._move_craft_selected(1)).pack(side="left", padx=2)
+        ttk.Button(p_bar, text="⚒️ Chế ngay", style="Primary.TButton", command=self._on_craft_manual_selected).pack(side="right", padx=2)
+        ttk.Entry(p_bar, textvariable=self.var_craft_manual_qty, width=8).pack(side="right", padx=2)
+        tk.Label(p_bar, text="SL chế ngay:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
+
+        p_wrap = tk.Frame(f_plan, bg=CARD)
+        p_wrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        self.craft_tree = ttk.Treeview(
+            p_wrap,
+            columns=("unlock", "stock", "crafting", "target", "run"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        self.craft_tree.heading("#0", text="Quân giới")
+        self.craft_tree.heading("unlock", text="Mở khóa")
+        self.craft_tree.heading("stock", text="Tồn kho")
+        self.craft_tree.heading("crafting", text="Đang chế")
+        self.craft_tree.heading("target", text="Mục tiêu")
+        self.craft_tree.heading("run", text="Chạy")
+        self.craft_tree.column("#0", width=260)
+        self.craft_tree.column("unlock", width=160, anchor="center")
+        self.craft_tree.column("stock", width=95, anchor="center")
+        self.craft_tree.column("crafting", width=95, anchor="center")
+        self.craft_tree.column("target", width=110, anchor="center")
+        self.craft_tree.column("run", width=60, anchor="center")
+        self.craft_tree.tag_configure("group", background="#1c2136", foreground="#93c5fd")
+        self.craft_tree.tag_configure("done", background=CARD, foreground="#4ade80")
+        self.craft_tree.tag_configure("locked", background=CARD, foreground=MUTED)
+        csb = ttk.Scrollbar(p_wrap, orient="vertical", command=self.craft_tree.yview)
+        self.craft_tree.configure(yscrollcommand=csb.set)
+        csb.pack(side="right", fill="y")
+        self.craft_tree.pack(side="left", fill="both", expand=True)
+        self.craft_tree.bind("<ButtonRelease-1>", self._on_craft_tree_click)
+
+    # -----------------------------------------------------------------------
+    # TAB 3: THẢO PHẠT
     # -----------------------------------------------------------------------
     def _build_tab_thaophat(self, nb: ttk.Notebook) -> None:
         tab = tk.Frame(nb, bg=BG)
@@ -1063,6 +1235,8 @@ class DThienHaApp(tk.Tk):
         self._current_state = None
         self._state_by_city.clear()
         self._selected_bld_city_id = ""
+        self._selected_craft_city_id = ""
+        self._craft_ws_commands.clear()
         if sess.logged_in:
             self._show_dashboard_view()
             if not sess.session_expired:
@@ -1172,6 +1346,27 @@ class DThienHaApp(tk.Tk):
             self.var_res_queue.set(rp.use_queue)
             self.var_res_interval.set(int(rp.interval_seconds))
 
+            cp = prof.craft
+            self.var_craft_even.set(cp.even_craft)
+            self.var_craft_keep_mon.set(cp.keep_monitoring)
+            self.var_craft_min_batch.set(cp.min_batch_size)
+            self.var_craft_max_batch.set(cp.max_batch_size)
+            self.var_craft_interval.set(int(cp.interval_seconds))
+            for r_key, r_var in self._craft_reserve_vars.items():
+                r_var.set(int(getattr(cp, f"reserve_{r_key}", 0)))
+            craft_city_opts = {c["id"]: c["title"] for c in cities}
+            for cid, ccfg in cp.cities.items():
+                craft_city_opts.setdefault(cid, ccfg.name or cid)
+            if not self._selected_craft_city_id and craft_city_opts:
+                self._selected_craft_city_id = next(iter(craft_city_opts))
+            if craft_city_opts:
+                self.cb_craft_city.set_options(craft_city_opts, selected_key=self._selected_craft_city_id)
+                cur_ccfg = cp.cities.get(self._selected_craft_city_id)
+                self.var_craft_city_enabled.set(bool(cur_ccfg.enabled) if cur_ccfg else False)
+            else:
+                self.cb_craft_city.set_options({"": "(Chưa có thành)"}, selected_key="")
+                self.var_craft_city_enabled.set(False)
+
             tp = prof.thao_phat
             city_opts = {"": "Mặc định (Thành chính)", **{c["id"]: c["title"] for c in cities}}
             self.cb_tp_city.set_options(city_opts, selected_key=tp.city_id)
@@ -1227,6 +1422,7 @@ class DThienHaApp(tk.Tk):
             self._render_bases_tree()
             self._render_bld_tree()
             self._render_res_tree()
+            self._render_craft_views()
             self._render_overview_and_armies()
         finally:
             self._syncing_ui = False
@@ -1249,6 +1445,35 @@ class DThienHaApp(tk.Tk):
         rp.even_research = self.var_res_even.get()
         rp.use_queue = self.var_res_queue.get()
         rp.interval_seconds = max(3.0, float(self.var_res_interval.get() or 25))
+
+        cp = prof.craft
+        cp.even_craft = self.var_craft_even.get()
+        cp.keep_monitoring = self.var_craft_keep_mon.get()
+        try:
+            cp.min_batch_size = max(1, int(self.var_craft_min_batch.get() or 10))
+        except (tk.TclError, ValueError):
+            pass
+        try:
+            cp.max_batch_size = max(0, int(self.var_craft_max_batch.get() or 0))
+        except (tk.TclError, ValueError):
+            pass
+        if 0 < cp.max_batch_size < cp.min_batch_size:
+            cp.max_batch_size = cp.min_batch_size
+            self.var_craft_max_batch.set(cp.max_batch_size)
+        try:
+            cp.interval_seconds = max(3.0, min(3600.0, float(self.var_craft_interval.get() or 20)))
+        except (tk.TclError, ValueError):
+            pass
+        for r_key, r_var in self._craft_reserve_vars.items():
+            try:
+                val = max(0, int(r_var.get() or 0))
+            except (tk.TclError, ValueError):
+                val = 0
+            setattr(cp, f"reserve_{r_key}", val)
+        if self._selected_craft_city_id:
+            ccfg = cp.cities.get(self._selected_craft_city_id)
+            if ccfg is not None:
+                ccfg.enabled = bool(self.var_craft_city_enabled.get())
 
         tp = prof.thao_phat
         tp.city_id = self.cb_tp_city.get_key().strip()
@@ -1689,6 +1914,7 @@ class DThienHaApp(tk.Tk):
     def _on_refresh_all(self) -> None:
         self._sync_buildings_async(self._selected_bld_city_id)
         self._sync_techs_async()
+        self._sync_craft_async(self._selected_craft_city_id)
 
     def _sync_buildings_async(self, city_id: str = "") -> None:
         sess = self.current_session
@@ -1773,13 +1999,319 @@ class DThienHaApp(tk.Tk):
 
         threading.Thread(target=_work, daemon=True).start()
 
+    def _render_craft_views(self) -> None:
+        if not self.current_session:
+            return
+        prof = self.current_session.profile
+        cp = prof.craft
+        cid = self._selected_craft_city_id
+        city_state = self._state_by_city.get(cid)
+        if city_state is None and self._current_state and str((self._current_state.get("city") or {}).get("id") or "") == cid:
+            city_state = self._current_state
+        city_state = city_state or {}
+        res_map = city_state.get("resources") or {}
+        if res_map:
+            self.lbl_craft_res.config(
+                text=(
+                    f"Lương {int(res_map.get('grain', 0)):,} | Gỗ {int(res_map.get('wood', 0)):,} | "
+                    f"Đá {int(res_map.get('stone', 0)):,} | KL {int(res_map.get('iron', 0)):,} | "
+                    f"Vàng {int(res_map.get('gold', 0)):,}"
+                )
+            )
+        else:
+            self.lbl_craft_res.config(text="")
+
+        rem_by_cmd = {
+            str(j.get("command") or ""): j.get("remaining_s")
+            for j in (city_state.get("craft_jobs") or [])
+            if j.get("command")
+        }
+        self._craft_ws_commands.clear()
+        self.craft_ws_tree.delete(*self.craft_ws_tree.get_children(""))
+        for w in city_state.get("workshops") or []:
+            copy_num = int(w.get("copy") or 1)
+            job = w.get("active_job")
+            iid = f"ws:{w['type']}:{copy_num}"
+            if w.get("blocked_reason"):
+                st_txt = f"🔒 {w['blocked_reason']}"
+            elif job:
+                cmd = str(job.get("command") or "")
+                if cmd:
+                    self._craft_ws_commands[iid] = cmd
+                rem_s = rem_by_cmd.get(cmd)
+                rem_part = f" (còn {int(round(float(rem_s)))}s)" if rem_s is not None else ""
+                st_txt = f"🔥 Đang chế {int(job.get('amount') or 0):,} × {job.get('label') or job.get('item')}{rem_part}"
+            else:
+                st_txt = "✅ Rảnh"
+            copy_lbl = f"Lô #{copy_num}" if copy_num >= 101 else f"#{copy_num}"
+            self.craft_ws_tree.insert(
+                "",
+                "end",
+                iid=iid,
+                text=str(w.get("label") or w["type"]),
+                values=(
+                    copy_lbl,
+                    f"Lv.{int(w.get('level') or 0)}",
+                    f"{int(w.get('max_batch') or 0):,}",
+                    f"+{int(w.get('speed_bonus') or 0)}%",
+                    st_txt,
+                ),
+            )
+
+        self.craft_tree.delete(*self.craft_tree.get_children(""))
+        if not cid:
+            return
+        ccfg = cp.cities.get(cid)
+        if ccfg is None:
+            known = {c["id"]: c["title"] for c in self._known_cities()}
+            if cid not in known:
+                return
+            ccfg = CraftCityConfig(enabled=False, name=known[cid], plans=merge_city_craft_plans([]))
+            cp.cities[cid] = ccfg
+        ccfg.plans = merge_city_craft_plans(ccfg.plans)
+        self.var_craft_city_enabled.set(bool(ccfg.enabled))
+
+        gear_st_map = {str(g.get("id") or ""): g for g in (city_state.get("gear_status") or [])}
+        for ws_type, items in group_craft_plans_by_workshop(ccfg.plans):
+            grp_iid = f"craftgrp:{ws_type}"
+            self.craft_tree.insert(
+                "",
+                "end",
+                iid=grp_iid,
+                text=f"🏭 {WORKSHOP_LABELS.get(ws_type, ws_type)}",
+                open=True,
+                tags=("group",),
+            )
+            for p in items:
+                spec = GEAR_CATALOG.get(p.gear_id) or {}
+                tier_lbl = "Lõi" if spec.get("type") == "core" else GEAR_TIER_ROMAN[max(0, int(spec.get("tier") or 1) - 1)]
+                st = gear_st_map.get(p.gear_id)
+                stock = int(st.get("stock") or 0) if st else 0
+                crafting = int(st.get("crafting") or 0) if st else 0
+                unlocked = bool(st.get("unlocked")) if st else False
+                if st:
+                    unlock_txt = (
+                        "✅ Đã mở"
+                        if unlocked
+                        else f"🔒 Xưởng Lv.{st['required']}"
+                        + (f" · KK Lv.{st['research_required']}" if st.get("research_required") else "")
+                    )
+                else:
+                    unlock_txt = "—"
+                tgt_txt = "0 (liên tục)" if p.target_count == 0 else f"{p.target_count:,}"
+                tag = ()
+                if p.target_count > 0 and (stock + crafting) >= p.target_count:
+                    tag = ("done",)
+                elif st and not unlocked:
+                    tag = ("locked",)
+                self.craft_tree.insert(
+                    grp_iid,
+                    "end",
+                    iid=f"gear:{p.gear_id}",
+                    text=f"{p.label} ({tier_lbl})",
+                    values=(unlock_txt, f"{stock:,}", f"{crafting:,}", tgt_txt, "☑" if p.enabled else "☐"),
+                    tags=tag,
+                )
+
+    def _on_craft_city_changed(self) -> None:
+        if self._syncing_ui or not self.current_session:
+            return
+        self._save_ui_to_profile()
+        cid = self.cb_craft_city.get_key().strip()
+        if cid:
+            self._selected_craft_city_id = cid
+            self._render_craft_views()
+            if self.current_session.logged_in and not self.current_session.session_expired:
+                self._sync_craft_async(cid)
+
+    def _on_craft_city_enabled_toggle(self) -> None:
+        if self._syncing_ui or not self.current_session or not self._selected_craft_city_id:
+            return
+        ccfg = self.current_session.profile.craft.cities.get(self._selected_craft_city_id)
+        if ccfg is not None:
+            ccfg.enabled = bool(self.var_craft_city_enabled.get())
+            self._schedule_auto_save()
+
+    def _on_craft_tree_click(self, event) -> None:
+        if not self.current_session or not self._selected_craft_city_id:
+            return
+        iid = self.craft_tree.identify_row(event.y)
+        col = self.craft_tree.identify_column(event.x)
+        if not iid or not iid.startswith("gear:"):
+            return
+        gid = iid[5:]
+        ccfg = self.current_session.profile.craft.cities.get(self._selected_craft_city_id)
+        if ccfg is None:
+            return
+        plan = next((p for p in ccfg.plans if p.gear_id == gid), None)
+        if plan is None:
+            return
+        if col == "#5":
+            plan.enabled = not plan.enabled
+            self.current_session.save_profile()
+            self._render_craft_views()
+        else:
+            self.var_craft_target.set(str(plan.target_count))
+
+    def _apply_craft_target_selected(self) -> None:
+        if not self.current_session or not self._selected_craft_city_id:
+            return
+        sel = self.craft_tree.selection()
+        if not sel or not sel[0].startswith("gear:"):
+            return
+        gid = sel[0][5:]
+        try:
+            val = max(0, int(self.var_craft_target.get().strip() or "0"))
+        except ValueError:
+            messagebox.showwarning("Giá trị không hợp lệ", "Mục tiêu phải là số nguyên >= 0 (0 = chế liên tục).")
+            return
+        ccfg = self.current_session.profile.craft.cities.get(self._selected_craft_city_id)
+        if ccfg is None:
+            return
+        plan = next((p for p in ccfg.plans if p.gear_id == gid), None)
+        if plan is None:
+            return
+        plan.target_count = val
+        self.current_session.save_profile()
+        self._render_craft_views()
+
+    def _move_craft_selected(self, delta: int) -> None:
+        if not self.current_session or not self._selected_craft_city_id:
+            return
+        sel = self.craft_tree.selection()
+        if not sel or not sel[0].startswith("gear:"):
+            return
+        gid = sel[0][5:]
+        ws_key = (GEAR_CATALOG.get(gid) or {}).get("workshop", "")
+        if ws_key not in WORKSHOP_CATALOG:
+            return
+        ccfg = self.current_session.profile.craft.cities.get(self._selected_craft_city_id)
+        if ccfg is None:
+            return
+        idxs = [i for i, p in enumerate(ccfg.plans) if p.workshop == ws_key]
+        pos = next((k for k, i in enumerate(idxs) if ccfg.plans[i].gear_id == gid), -1)
+        tgt = pos + delta
+        if pos < 0 or tgt < 0 or tgt >= len(idxs):
+            return
+        i_a, i_b = idxs[pos], idxs[tgt]
+        ccfg.plans[i_a], ccfg.plans[i_b] = ccfg.plans[i_b], ccfg.plans[i_a]
+        self.current_session.save_profile()
+        self._render_craft_views()
+        self.craft_tree.selection_set(f"gear:{gid}")
+
+    def _sync_craft_async(self, city_id: str = "") -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+
+        def _work() -> None:
+            try:
+                res = sess.sync_city_craft(city_id=city_id or None)
+
+                def _ok() -> None:
+                    if self.current_session is not sess:
+                        return
+                    self._selected_craft_city_id = res["city_id"]
+                    self._current_state = res["state"]
+                    self._state_by_city[res["city_id"]] = res["state"]
+                    self._sync_profile_to_ui()
+
+                self.after(0, _ok)
+            except GatewayError as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi tải xưởng quân giới", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_craft_manual_selected(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        sel = self.craft_tree.selection()
+        if not sel or not sel[0].startswith("gear:"):
+            messagebox.showwarning("Chưa chọn quân giới", "Hãy chọn một loại quân giới trong bảng trước.")
+            return
+        gid = sel[0][5:]
+        try:
+            qty = int(self.var_craft_manual_qty.get().strip() or "0")
+        except ValueError:
+            messagebox.showwarning("Số lượng không hợp lệ", "Vui lòng nhập số lượng nguyên > 0.")
+            return
+        if qty <= 0:
+            messagebox.showwarning("Số lượng không hợp lệ", "Số lượng chế tạo phải > 0.")
+            return
+        cid = self._selected_craft_city_id
+
+        def _work() -> None:
+            try:
+                res = sess.manual_craft_gear(gid, qty, city_id=cid or None)
+
+                def _ok() -> None:
+                    if self.current_session is not sess:
+                        return
+                    self._current_state = res["state"]
+                    if res["state"].get("city", {}).get("id"):
+                        self._state_by_city[res["state"]["city"]["id"]] = res["state"]
+                    self._render_craft_views()
+                    self._render_logs_now()
+                    messagebox.showinfo(
+                        "Chế tạo quân giới",
+                        f"Đã gửi lệnh chế {res['crafted']['quantity']:,} × {res['crafted']['label']}.",
+                    )
+
+                self.after(0, _ok)
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi chế tạo", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_craft_cancel_selected(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        sel = self.craft_ws_tree.selection()
+        if not sel:
+            messagebox.showwarning("Chưa chọn xưởng", "Hãy chọn một xưởng đang chế tạo cần hủy.")
+            return
+        cmd = self._craft_ws_commands.get(sel[0], "")
+        if not cmd:
+            messagebox.showinfo("Không có mẻ chế", "Xưởng đã chọn hiện không có mẻ chế tạo nào để hủy.")
+            return
+        if not messagebox.askyesno(
+            "Xác nhận hủy chế tạo",
+            "Bạn chắc chắn muốn hủy mẻ chế tạo này?\nTài nguyên đã tiêu hao sẽ KHÔNG được hoàn trả.",
+        ):
+            return
+        cid = self._selected_craft_city_id
+
+        def _work() -> None:
+            try:
+                res = sess.manual_cancel_craft(cmd, city_id=cid or None)
+
+                def _ok() -> None:
+                    if self.current_session is not sess:
+                        return
+                    self._current_state = res["state"]
+                    if res["state"].get("city", {}).get("id"):
+                        self._state_by_city[res["state"]["city"]["id"]] = res["state"]
+                    self._render_craft_views()
+                    self._render_logs_now()
+
+                self.after(0, _ok)
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi hủy chế tạo", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
     def _update_toggle_buttons(self) -> None:
         if not self.current_session:
             return
-        tasks = self.current_session.engine.snapshot_statuses(["building", "research", "thaophat", "battle", "arena"])
+        tasks = self.current_session.engine.snapshot_statuses(
+            ["building", "research", "craft", "thaophat", "battle", "arena"]
+        )
         mapping = (
             ("building", self.btn_tgl_bld, "Xây dựng"),
             ("research", self.btn_tgl_res, "Nghiên cứu"),
+            ("craft", self.btn_tgl_craft, "Quân giới"),
             ("thaophat", self.btn_tgl_tp, "Thảo phạt"),
             ("battle", self.btn_tgl_battle, "Giám sát"),
             ("arena", self.btn_tgl_arena, "Lôi đài"),

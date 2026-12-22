@@ -105,5 +105,19 @@ Cấu hình phân bổ tối đa 10.000 quân cho 4 binh chủng, 3 ô **Quân g
 _Avoid_: Arena lineup, đội hình tạm
 
 **Quân giới**:
-Trang bị chiến đấu gắn cho từng binh chủng trong **Biên chế Lôi Đài** (*Kim Lân Trọng Giáp*, *Bộ Binh Khí Kim Long*, *Xích Thố*, *Lõi Công thành xa*), gồm 1 ô Chính đúng chủng loại và 2 ô Phụ tùy chọn.
+Trang bị chiến đấu gắn cho từng binh chủng (gồm 5 bậc Giáp, 5 bậc Vũ khí, 5 bậc Chiến mã và *Lõi Công thành xa*), được chế tạo tại **Xưởng Quân giới** để cấp cho quân đội (riêng **Biên chế Lôi Đài** dùng bản bậc 5 miễn phí với 1 ô Chính đúng chủng loại và 2 ô Phụ tùy chọn).
 _Avoid_: Gear, item, equipment
+
+## Quân giới & Chế tạo
+
+**Xưởng Quân giới**:
+Ba nhóm công trình chuyên chế tạo **Quân giới** trong **Thành trì** (*Xưởng Khôi Giáp*, *Xưởng Vũ Khí*, *Xưởng Mã xa*), bao gồm cả xưởng chính và xưởng xây trên lô đất phụ ở thành cấp 3.
+_Avoid_: Workshop, factory, lò rèn
+
+**Quy hoạch Quân giới**:
+Danh sách các loại **Quân giới** kèm định mức chế tạo theo từng **Thành trì** để công cụ tự động điều phối **Xưởng Quân giới** (đặt `0` để chế liên tục hoặc đặt mục tiêu tồn kho cụ thể).
+_Avoid_: Craft list, queue đồ, auto rèn
+
+**Dự trữ Tài nguyên**:
+Ngưỡng tài nguyên tối thiểu giữ lại trong **Thành trì** mà tác vụ **Quy hoạch Quân giới** không được tiêu thụ nhằm tránh làm cạn tài nguyên của xây dựng, nghiên cứu và chiến sự.
+_Avoid_: Buffer, floor tài nguyên

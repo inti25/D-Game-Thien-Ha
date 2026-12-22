@@ -26,14 +26,29 @@ from .auth import (
 from .arena import ArenaTask
 from .battle import BattleMonitorTask, BattleTacticsConfig
 from .browser_login import login_via_browser
-from .catalog import BUILDING_LABELS, CAMPAIGN_CATALOG, DEFAULT_BASE_URL, TARGET_MODES, TECH_LABELS
+from .catalog import (
+    BUILDING_LABELS,
+    CAMPAIGN_CATALOG,
+    DEFAULT_BASE_URL,
+    GEAR_CATALOG,
+    TARGET_MODES,
+    TECH_LABELS,
+    WORKSHOP_LABELS,
+)
 from .engine import AutomationEngine
 from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from .military import provision_squads, train_army_morale
 from .paths import browser_profile_dir
-from .profile import BuildingCityConfig, BuildingPlan, ProfileStore, TechPlan
+from .profile import BuildingCityConfig, BuildingPlan, CraftPlan, ProfileStore, TechPlan
 from .session_store import SessionCookieStore
 from .tasks.building import BuildingTask
+from .tasks.craft import (
+    CraftTask,
+    build_craft_tasks,
+    cancel_craft_job,
+    collect_city_gear_state,
+    start_craft_order,
+)
 from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
 
@@ -346,6 +361,21 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     for cid, meta in CAMPAIGN_CATALOG.items():
         info = camps.get(cid) or {}
         print(f"  - {meta['title']} ({cid}): cleared={info.get('cleared', 0)}, unlocked={info.get('unlocked', False)}")
+    gear_info = collect_city_gear_state(state)
+    print("\nXưởng Quân giới:")
+    for w in gear_info["workshops"]:
+        st = "bị khóa" if w["blocked_reason"] else ("đang chế" if w["active_job"] else "rảnh")
+        print(f"  - {WORKSHOP_LABELS.get(w['type'], w['type'])} #{w['copy']}: Lv.{w['level']} ({st})")
+    if gear_info["jobs"]:
+        print("Mẻ đang chế:")
+        for j in gear_info["jobs"]:
+            print(f"  - {j['workshop_label']} #{j['copy']}: {j['amount']:,} x {j['label']} (còn {j['remaining_s']}s, cmd={j['command']})")
+    non_zero_stock = [(gid, cnt) for gid, cnt in gear_info["stock_by_gear"].items() if cnt > 0]
+    if non_zero_stock:
+        print("Tồn kho Quân giới:")
+        for gid, cnt in non_zero_stock:
+            lbl = (GEAR_CATALOG.get(gid) or {}).get("label", gid)
+            print(f"  - {lbl} ({gid}): {cnt:,}")
     return 0
 
 
@@ -398,6 +428,90 @@ def _cmd_research(args: argparse.Namespace) -> int:
     task = ResearchTask(gw, city_id, plans, even_research=rp.even_research, use_queue=rp.use_queue, notify=print)
     engine.start("research", task, interval=args.interval or rp.interval_seconds)
     return _run_loop(engine, "Nghiên cứu")
+
+
+def _cmd_craft(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    cp = profile.craft
+
+    if args.cancel:
+        city_id = args.city_id or cfg.get("city_id") or ""
+        cancel_craft_job(gw, city_id, args.cancel)
+        print(f"Đã hủy mẻ chế tạo (cmd={args.cancel}).")
+        return 0
+
+    if args.craft_now is not None:
+        if not args.gear or "," in str(args.gear):
+            raise ValueError("Khi dùng --craft-now hãy truyền đúng 1 mã quân giới qua --gear.")
+        gid = str(args.gear).strip()
+        city_id = args.city_id or cfg.get("city_id") or ""
+        state = gw.get_state(city_id=city_id or None)
+        crafted = start_craft_order(gw, city_id, state, gid, int(args.craft_now), reserve=None)
+        print(
+            f"Đã chế tạo {crafted['quantity']:,} × {crafted['label']} "
+            f"({crafted['workshop_label']} #{crafted['copy']} Lv.{crafted['level']})."
+        )
+        return 0
+
+    even_craft = True if args.even else (False if args.no_even else cp.even_craft)
+    keep_monitoring = (
+        True if args.keep_monitoring else (False if args.no_keep_monitoring else cp.keep_monitoring)
+    )
+    min_batch = args.min_batch if args.min_batch is not None else cp.min_batch_size
+    max_batch = args.max_batch if args.max_batch is not None else cp.max_batch_size
+    if 0 < max_batch < min_batch:
+        max_batch = min_batch
+    reserve = cp.reserve_map()
+
+    tasks: list[CraftTask] = []
+    if args.gear:
+        city_id = args.city_id or cfg.get("city_id") or ""
+        if not city_id:
+            state = gw.get_state()
+            city_id = str((state.get("city") or {}).get("id") or "")
+        gear_ids = [g.strip() for g in str(args.gear).split(",") if g.strip()]
+        invalid = [g for g in gear_ids if g not in GEAR_CATALOG]
+        if invalid:
+            raise ValueError(f"Quân giới không hợp lệ: {', '.join(invalid)}")
+        target = int(args.target or 0)
+        plans = [CraftPlan(gear_id=gid, target_count=target, enabled=True) for gid in gear_ids]
+        tasks.append(
+            CraftTask(
+                gw,
+                city_id,
+                plans,
+                even_craft=even_craft,
+                keep_monitoring=keep_monitoring,
+                min_batch_size=min_batch,
+                max_batch_size=max_batch,
+                reserve=reserve,
+                notify=print,
+            )
+        )
+    else:
+        city_filter = args.city_id or cfg.get("city_id") or ""
+        tasks = build_craft_tasks(
+            gw,
+            cp,
+            city_filter=city_filter,
+            notify=print,
+            even_craft_override=even_craft,
+            keep_monitoring_override=keep_monitoring,
+            min_batch_override=min_batch,
+            max_batch_override=max_batch,
+        )
+    if not tasks:
+        raise ValueError("Chưa có quy hoạch quân giới nào được bật. Hãy cấu hình hồ sơ hoặc truyền --gear.")
+
+    if args.once:
+        for t in tasks:
+            print(f"[{t.city_id}] Kết quả:", t.run_step())
+        return 0
+    engine = AutomationEngine(log_cb=lambda _t, m: print(m, flush=True))
+    engine.start("craft", tasks if len(tasks) > 1 else tasks[0], interval=args.interval or cp.interval_seconds)
+    return _run_loop(engine, "Chế tạo Quân giới")
 
 
 def _cmd_prepare_armies(args: argparse.Namespace) -> int:
@@ -560,6 +674,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             interval=rp.interval_seconds,
         )
 
+    cp = profile.craft
+    if cp.cities:
+        c_tasks = build_craft_tasks(gw, cp)
+        if c_tasks:
+            engine.start("craft", c_tasks if len(c_tasks) > 1 else c_tasks[0], interval=cp.interval_seconds)
+
     tp = profile.thao_phat
     bp_tactics = profile.battle
     engine.start(
@@ -628,6 +748,21 @@ def build_parser() -> argparse.ArgumentParser:
     _add_auth_args(p_res)
     p_res.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_res.set_defaults(func=_cmd_research)
+
+    p_craft = sub.add_parser("craft", help="Chạy tự động Chế tạo Quân giới")
+    _add_auth_args(p_craft)
+    p_craft.add_argument("--gear", default=None, help="Mã quân giới (cách nhau bằng dấu phẩy, vd gear:armor:1,gear:weapon:1)")
+    p_craft.add_argument("--target", type=int, default=0, help="Mục tiêu tồn kho khi dùng --gear (0 = liên tục)")
+    p_craft.add_argument("--craft-now", type=int, default=None, help="Chế tạo thủ công ngay 1 mẻ với số lượng chỉ định")
+    p_craft.add_argument("--cancel", default=None, help="Hủy mẻ chế tạo đang chạy theo mã lệnh command")
+    p_craft.add_argument("--even", action="store_true", help="Chế đều (ưu tiên món tồn kho thấp hơn)")
+    p_craft.add_argument("--no-even", action="store_true", help="Tắt chế đều (ưu tiên theo thứ tự danh sách)")
+    p_craft.add_argument("--keep-monitoring", action="store_true", help="Duy trì theo dõi và bù kho khi tụt dưới mục tiêu")
+    p_craft.add_argument("--no-keep-monitoring", action="store_true", help="Tự dừng khi đạt mục tiêu")
+    p_craft.add_argument("--min-batch", type=int, default=None, help="Cỡ mẻ tối thiểu")
+    p_craft.add_argument("--max-batch", type=int, default=None, help="Cỡ mẻ tối đa (0 = tối đa theo xưởng)")
+    p_craft.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_craft.set_defaults(func=_cmd_craft)
 
     p_pa = sub.add_parser("prepare-armies", help="Biên chế quân đội (tướng, mưu sĩ, quân số) và luyện sĩ khí")
     _add_auth_args(p_pa)

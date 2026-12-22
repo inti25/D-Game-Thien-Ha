@@ -4,6 +4,9 @@ const state = {
   catalogs: {
     buildings: {},
     technologies: {},
+    workshops: {},
+    gears: {},
+    gear_order: [],
     campaigns: {},
     stage_modes: {},
     formations: {},
@@ -38,6 +41,7 @@ const state = {
   currentState: null,
   stateByCity: {},
   selectedBldCityId: "",
+  selectedCraftCityId: "",
   expandedBldGroups: new Set(),
   selectedBldKey: "", // "group:<type>" | "plan:<type>:<copy>"
   selectedBattleRunId: "",
@@ -241,7 +245,7 @@ function currentAccount() {
 
 function runningTaskLabels(acc) {
   if (!acc?.tasks) return "";
-  const active = ["building", "research", "thaophat", "battle", "arena"]
+  const active = ["building", "research", "craft", "thaophat", "battle", "arena"]
     .filter((tid) => acc.tasks[tid]?.running)
     .map((tid) => taskLabel(tid));
   return active.length ? `Đang chạy: ${active.join(", ")}` : "";
@@ -265,6 +269,53 @@ function ensureAll21TechPlans(plans) {
     out.push({ subject: subj, target_level: 10, enabled: false });
   }
   return out;
+}
+
+function ensureAll16CraftPlans(plans) {
+  const gears = state.catalogs.gears || {};
+  const order = (state.catalogs.gear_order && state.catalogs.gear_order.length)
+    ? state.catalogs.gear_order
+    : Object.keys(gears);
+  const out = [];
+  const seen = new Set();
+  for (const p of plans || []) {
+    const gid = p?.gear_id || p?.id || "";
+    if (!gid || !gears[gid] || seen.has(gid)) continue;
+    seen.add(gid);
+    out.push({
+      gear_id: gid,
+      target_count: Math.max(0, Math.floor(Number(p.target_count || 0))),
+      enabled: !!p.enabled,
+    });
+  }
+  for (const gid of order) {
+    if (!gears[gid] || seen.has(gid)) continue;
+    seen.add(gid);
+    out.push({ gear_id: gid, target_count: 0, enabled: false });
+  }
+  return out;
+}
+
+function ensureCraftProfile(profile) {
+  if (!profile) return;
+  if (!profile.craft || typeof profile.craft !== "object") {
+    profile.craft = {
+      even_craft: false,
+      keep_monitoring: false,
+      min_batch_size: 10,
+      max_batch_size: 0,
+      reserve_grain: 0,
+      reserve_wood: 0,
+      reserve_stone: 0,
+      reserve_iron: 0,
+      reserve_gold: 0,
+      interval_seconds: 20,
+      cities: {},
+    };
+  }
+  if (!profile.craft.cities || typeof profile.craft.cities !== "object") {
+    profile.craft.cities = {};
+  }
 }
 
 function renderSidebar() {
@@ -503,6 +554,7 @@ function updateRunningButtonsOnly() {
   };
   setToggle("btn-tgl-bld", !!tasks.building?.running, "Xây dựng");
   setToggle("btn-tgl-res", !!tasks.research?.running, "Nghiên cứu");
+  setToggle("btn-tgl-craft", !!tasks.craft?.running, "Quân giới");
   setToggle("btn-tgl-tp", !!tasks.thaophat?.running, "Thảo phạt");
   setToggle("btn-tgl-battle", !!tasks.battle?.running, "Giám sát");
   setToggle("btn-tgl-arena", !!tasks.arena?.running, "Lôi đài");
@@ -555,9 +607,13 @@ async function loadAccounts({ keepSelection = true } = {}) {
     const { profile } = await api(`/api/accounts/${encKey(state.currentKey)}/profile`);
     state.profile = profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    ensureCraftProfile(state.profile);
     state.profileRevision += 1;
     if (!state.selectedBldCityId || state.selectedBldCityId === "main") {
       state.selectedBldCityId = Object.keys(state.profile.building.cities || {}).find((k) => k !== "main") || "";
+    }
+    if (!state.selectedCraftCityId) {
+      state.selectedCraftCityId = Object.keys(state.profile.craft.cities || {})[0] || state.selectedBldCityId || "";
     }
     showDashboardView();
   } else {
@@ -582,6 +638,7 @@ async function selectAccount(key) {
   state.currentState = null;
   state.stateByCity = {};
   state.selectedBldCityId = "";
+  state.selectedCraftCityId = "";
   state.expandedBldGroups.clear();
   state.selectedBldKey = "";
   renderSidebar();
@@ -596,13 +653,19 @@ async function selectAccount(key) {
     if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
     state.profile = profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    ensureCraftProfile(state.profile);
     state.profileRevision += 1;
     state.selectedBldCityId = Object.keys(state.profile.building.cities || {}).find((k) => k !== "main") || "";
+    state.selectedCraftCityId = Object.keys(state.profile.craft.cities || {})[0] || state.selectedBldCityId || "";
     if (!acc.session_expired) {
       await syncBuildings(state.selectedBldCityId, { silent: true, skipRender: true, reqKey: key, reqSeq });
       if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
       await syncTechnologies({ silent: true, skipRender: true, reqKey: key, reqSeq });
       if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
+      if (state.activeTab === "craft") {
+        await syncCraft(state.selectedCraftCityId, { silent: true, skipRender: true, reqKey: key, reqSeq });
+        if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
+      }
     }
     showDashboardView();
   } catch (err) {
@@ -631,6 +694,7 @@ async function syncBuildings(cityId = "", { silent = false, skipRender = false, 
     }
     state.profile = res.profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    ensureCraftProfile(state.profile);
     state.profileRevision += 1;
     state.selectedBldCityId = res.city_id;
     state.currentState = res.state;
@@ -664,6 +728,7 @@ async function syncTechnologies({ silent = false, skipRender = false, reqKey = n
     }
     state.profile = res.profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    ensureCraftProfile(state.profile);
     state.profileRevision += 1;
     state.currentState = res.state;
     if (res.state?.city?.id) state.stateByCity[res.state.city.id] = res.state;
@@ -673,6 +738,40 @@ async function syncTechnologies({ silent = false, skipRender = false, reqKey = n
     unmarkSelfProfileEcho();
     if (!silent && state.currentKey === targetKey && state.selectSeq === expectedSeq) {
       showToast(`Lỗi tải khoa kỹ: ${err.message}`, "error");
+    }
+  }
+}
+
+async function syncCraft(cityId = "", { silent = false, skipRender = false, reqKey = null, reqSeq = null } = {}) {
+  const targetKey = reqKey || state.currentKey;
+  const expectedSeq = reqSeq ?? state.selectSeq;
+  if (!targetKey) return;
+  if (!skipRender && (!reqKey || reqKey === state.currentKey) && (state.saveTimer || state.profileSaveInFlight)) {
+    await saveProfileNow({ silent: true }).catch(() => {});
+  }
+  markSelfProfileEcho();
+  try {
+    const res = await api(`/api/accounts/${encKey(targetKey)}/sync/craft`, {
+      method: "POST",
+      body: JSON.stringify({ city_id: cityId || "" }),
+    });
+    if (state.currentKey !== targetKey || state.selectSeq !== expectedSeq || state.addingNew) {
+      unmarkSelfProfileEcho();
+      return;
+    }
+    state.profile = res.profile;
+    state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    ensureCraftProfile(state.profile);
+    state.profileRevision += 1;
+    state.selectedCraftCityId = res.city_id;
+    state.currentState = res.state;
+    state.stateByCity[res.city_id] = res.state;
+    if (!silent) showToast(`Đã tải xưởng & kho quân giới cho ${res.state.city.title}.`, "success");
+    if (!skipRender) renderActiveTab();
+  } catch (err) {
+    unmarkSelfProfileEcho();
+    if (!silent && state.currentKey === targetKey && state.selectSeq === expectedSeq) {
+      showToast(`Lỗi tải xưởng quân giới: ${err.message}`, "error");
     }
   }
 }
@@ -1221,7 +1320,420 @@ function renderInternalTab(root) {
 }
 
 // ---------------------------------------------------------------------------
-// TAB 2: THẢO PHẠT
+// TAB 2: QUÂN GIỚI (CHẾ TẠO ĐA THÀNH)
+// ---------------------------------------------------------------------------
+const TIER_ROMAN = ["I", "II", "III", "IV", "V"];
+
+function formatDurationShort(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}g ${m}p ${rem}s`;
+  if (m > 0) return `${m}p ${rem}s`;
+  return `${rem}s`;
+}
+
+function getCraftCityList() {
+  const map = new Map();
+  for (const c of getKnownCities()) {
+    map.set(String(c.id), c);
+  }
+  for (const [cid, cfg] of Object.entries(state.profile?.craft?.cities || {})) {
+    if (!map.has(cid)) {
+      map.set(cid, { id: cid, title: cfg.name || cid, level: 0, main: false });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function renderCraftTab(root) {
+  ensureCraftProfile(state.profile);
+  const cp = state.profile.craft;
+  const cities = getCraftCityList();
+  if (!state.selectedCraftCityId && cities.length) {
+    state.selectedCraftCityId = cities[0].id;
+  }
+  const activeCityId = state.selectedCraftCityId || (cities[0]?.id || "");
+  if (activeCityId && !cp.cities[activeCityId]) {
+    const meta = cities.find((c) => c.id === activeCityId);
+    cp.cities[activeCityId] = { enabled: false, name: meta?.title || activeCityId, plans: ensureAll16CraftPlans([]) };
+  }
+  const cityCfg = activeCityId ? cp.cities[activeCityId] : null;
+  if (cityCfg) {
+    cityCfg.plans = ensureAll16CraftPlans(cityCfg.plans);
+  }
+
+  let cityState = (activeCityId && state.stateByCity[activeCityId]) || null;
+  if (!cityState && state.currentState && String(state.currentState.city?.id || "") === activeCityId) {
+    cityState = state.currentState;
+  }
+  const workshops = cityState?.workshops || [];
+  const craftJobs = cityState?.craft_jobs || [];
+  const gearStatusMap = Object.fromEntries((cityState?.gear_status || []).map((g) => [g.id, g]));
+  const resources = cityState?.resources || {};
+  const workshopLabels = state.catalogs.workshops || {
+    armory: "Xưởng Khôi Giáp",
+    weapons: "Xưởng Vũ Khí",
+    stables: "Xưởng Mã xa",
+  };
+  const gearsMeta = state.catalogs.gears || {};
+  const idleByWorkshop = {};
+  for (const w of workshops) {
+    if (w.idle) idleByWorkshop[w.type] = (idleByWorkshop[w.type] || 0) + 1;
+  }
+
+  const cityOpts = cities.length
+    ? cities
+        .map((c) => {
+          const cfg = cp.cities[c.id];
+          const mark = cfg?.enabled ? "☑ " : "☐ ";
+          return `<option value="${esc(c.id)}" ${c.id === activeCityId ? "selected" : ""}>${esc(mark + c.title + (c.level ? ` (Lv.${c.level})` : ""))}</option>`;
+        })
+        .join("")
+    : `<option value="">Chưa có thành trì</option>`;
+
+  const activeJobsHtml = craftJobs.length
+    ? craftJobs
+        .map((j) => {
+          const remTxt = j.remaining_s != null ? formatDurationShort(j.remaining_s) : "—";
+          const copyNum = Number(j.copy || 1);
+          const copyLbl = copyNum >= 101 ? `Lô phụ #${copyNum}` : `#${copyNum}`;
+          return `<tr>
+            <td>${esc(j.workshop_label || j.workshop)} (${copyLbl})</td>
+            <td><strong>${esc(j.label || j.item)}</strong></td>
+            <td>${Number(j.amount || 0).toLocaleString("vi-VN")}</td>
+            <td>${esc(remTxt)}</td>
+            <td><button class="btn-danger btn-sm btn-craft-cancel" type="button" data-cmd="${esc(j.command || "")}">✖ Hủy</button></td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="hint" style="text-align:center;">Hiện chưa có mẻ nào đang chế tạo.</td></tr>`;
+
+  const workshopsHtml = workshops.length
+    ? workshops
+        .map((w) => {
+          let stHtml = `<span class="craft-badge-ok">Rảnh</span>`;
+          if (w.blocked_reason) stHtml = `<span class="craft-badge-lock">${esc(w.blocked_reason)}</span>`;
+          else if (w.active_job) stHtml = `<span style="color:#38bdf8;">Đang chế: ${Number(w.active_job.amount || 0).toLocaleString("vi-VN")} × ${esc(w.active_job.label || w.active_job.item)}</span>`;
+          const kindLbl = w.copy >= 101 ? `Lô phụ #${w.copy}` : `#${w.copy}`;
+          return `<tr>
+            <td><strong>${esc(w.label || w.type)}</strong> (${kindLbl})</td>
+            <td>Lv.${Number(w.level || 0)}</td>
+            <td>${Number(w.max_batch || 0).toLocaleString("vi-VN")}</td>
+            <td>+${Number(w.speed_bonus || 0)}%</td>
+            <td>${stHtml}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="hint" style="text-align:center;">Chưa có dữ liệu xưởng — bấm "Tải xưởng &amp; kho".</td></tr>`;
+
+  // Nhóm 16 kế hoạch theo 3 loại xưởng
+  const groupKeys = ["armory", "weapons", "stables"];
+  const groupedPlans = Object.fromEntries(groupKeys.map((k) => [k, []]));
+  for (const p of cityCfg?.plans || []) {
+    const ws = gearsMeta[p.gear_id]?.workshop || "";
+    if (groupedPlans[ws]) groupedPlans[ws].push(p);
+  }
+
+  let planRowsHtml = "";
+  for (const wsKey of groupKeys) {
+    const wsTitle = workshopLabels[wsKey] || wsKey;
+    const wsIdleCnt = idleByWorkshop[wsKey] || 0;
+    const list = groupedPlans[wsKey] || [];
+    planRowsHtml += `<tr class="group-row">
+      <td colspan="7"><strong>${esc(wsTitle)}</strong> <span class="hint">· Xưởng rảnh: ${wsIdleCnt}</span></td>
+    </tr>`;
+    list.forEach((plan, idxInGroup) => {
+      const meta = gearsMeta[plan.gear_id] || {};
+      const st = gearStatusMap[plan.gear_id] || null;
+      const tierStr = meta.type === "core" ? "Lõi" : (TIER_ROMAN[(meta.tier || 1) - 1] || String(meta.tier || 1));
+      const stock = st ? Number(st.stock || 0) : 0;
+      const crafting = st ? Number(st.crafting || 0) : 0;
+      const unlocked = st ? !!st.unlocked : false;
+      const reqText = st
+        ? (unlocked
+            ? `<span class="craft-badge-ok">Đã mở</span>`
+            : `<span class="craft-badge-lock">Xưởng Lv.${st.required}${st.research_required ? ` · KK Lv.${st.research_required}` : ""}</span>`)
+        : `<span class="hint">—</span>`;
+      const targetNum = Number(plan.target_count || 0);
+      const isDone = targetNum > 0 && stock + crafting >= targetNum;
+      const defaultQty = st && st.max_affordable > 0 ? Math.min(st.max_affordable, Math.max(1, cp.min_batch_size || 10)) : 1;
+      const canManual = st ? !!st.can_craft_now : false;
+      planRowsHtml += `<tr class="${isDone ? "row-done" : ""}" data-gear="${esc(plan.gear_id)}">
+        <td style="text-align:center;"><input type="checkbox" class="craft-chk" data-gear="${esc(plan.gear_id)}" ${plan.enabled ? "checked" : ""}></td>
+        <td><strong>${esc(meta.label || plan.gear_id)}</strong> <span class="hint">(${esc(tierStr)})</span></td>
+        <td>${reqText}</td>
+        <td>${stock.toLocaleString("vi-VN")}</td>
+        <td>${crafting.toLocaleString("vi-VN")}</td>
+        <td>
+          <input type="number" class="craft-target" data-gear="${esc(plan.gear_id)}" min="0" step="10" value="${targetNum}" style="width:92px;" title="0 = chế liên tục">
+        </td>
+        <td>
+          <button class="btn-sm craft-up" type="button" data-ws="${esc(wsKey)}" data-gear="${esc(plan.gear_id)}" ${idxInGroup === 0 ? "disabled" : ""}>▲</button>
+          <button class="btn-sm craft-down" type="button" data-ws="${esc(wsKey)}" data-gear="${esc(plan.gear_id)}" ${idxInGroup >= list.length - 1 ? "disabled" : ""}>▼</button>
+          <span class="craft-manual-wrap">
+            <input type="number" class="craft-manual-qty" data-gear="${esc(plan.gear_id)}" min="1" value="${defaultQty}" style="width:68px;">
+            <button class="btn-primary btn-sm btn-craft-now" type="button" data-gear="${esc(plan.gear_id)}" ${canManual ? "" : "disabled"}>⚒️ Chế</button>
+          </span>
+        </td>
+      </tr>`;
+    });
+  }
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-title">
+        <span>⚒️ Điều khiển Tự động Chế tạo Quân giới</span>
+        <button id="btn-tgl-craft" class="btn-success btn-sm" type="button">▶️ Bắt đầu Quân giới</button>
+      </div>
+      <div class="form-row">
+        <label>Chu kỳ (s): <input id="craft-interval" type="number" min="3" max="3600" value="${Number(cp.interval_seconds || 20)}" style="width:72px;"></label>
+        <label><input id="craft-even" type="checkbox" ${cp.even_craft ? "checked" : ""}> Chế đều (ưu tiên tồn thấp)</label>
+        <label><input id="craft-keep-mon" type="checkbox" ${cp.keep_monitoring ? "checked" : ""}> Duy trì tồn kho (tự bù khi tụt)</label>
+        <label>Mẻ tối thiểu: <input id="craft-min-batch" type="number" min="1" max="100000" value="${Number(cp.min_batch_size || 10)}" style="width:76px;"></label>
+        <label>Mẻ tối đa (0=max): <input id="craft-max-batch" type="number" min="0" max="1000000" value="${Number(cp.max_batch_size || 0)}" style="width:86px;"></label>
+      </div>
+      <div class="hint" style="margin-bottom:4px;">🛡️ Dự trữ Tài nguyên tối thiểu (tác vụ tự động không được tiêu dưới mức này):</div>
+      <div class="craft-reserve-grid">
+        <label>Lương thực <input id="craft-rsv-grain" type="number" min="0" value="${Number(cp.reserve_grain || 0)}"></label>
+        <label>Gỗ <input id="craft-rsv-wood" type="number" min="0" value="${Number(cp.reserve_wood || 0)}"></label>
+        <label>Đá <input id="craft-rsv-stone" type="number" min="0" value="${Number(cp.reserve_stone || 0)}"></label>
+        <label>Kim loại <input id="craft-rsv-iron" type="number" min="0" value="${Number(cp.reserve_iron || 0)}"></label>
+        <label>Vàng <input id="craft-rsv-gold" type="number" min="0" value="${Number(cp.reserve_gold || 0)}"></label>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>🏰 Thành trì &amp; Đồng bộ Xưởng</span>
+        <button id="btn-craft-sync" class="btn-primary btn-sm" type="button">🔄 Tải xưởng &amp; kho</button>
+      </div>
+      <div class="form-row">
+        <label>Chọn thành: <select id="craft-city-select">${cityOpts}</select></label>
+        ${cityCfg ? `<label><input id="craft-city-enabled" type="checkbox" ${cityCfg.enabled ? "checked" : ""}> Bật chế tạo ở thành này</label>` : ""}
+        <span class="hint">
+          Tài nguyên: Lương ${Number(resources.grain || 0).toLocaleString("vi-VN")} ·
+          Gỗ ${Number(resources.wood || 0).toLocaleString("vi-VN")} ·
+          Đá ${Number(resources.stone || 0).toLocaleString("vi-VN")} ·
+          KL ${Number(resources.iron || 0).toLocaleString("vi-VN")} ·
+          Vàng ${Number(resources.gold || 0).toLocaleString("vi-VN")}
+        </span>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>🔥 Mẻ đang chế tạo</span><span class="hint">Hủy không hoàn tài nguyên</span></div>
+        <div class="table-wrap" style="max-height:220px;">
+          <table>
+            <thead><tr><th>Xưởng</th><th>Quân giới</th><th>SL</th><th>Còn lại</th><th>Thao tác</th></tr></thead>
+            <tbody>${activeJobsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>🏭 Danh sách Xưởng trong thành</span><span class="hint">${workshops.length} xưởng</span></div>
+        <div class="table-wrap" style="max-height:220px;">
+          <table>
+            <thead><tr><th>Xưởng</th><th>Cấp</th><th>Max/mẻ</th><th>Tốc độ</th><th>Trạng thái</th></tr></thead>
+            <tbody>${workshopsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>📋 Quy hoạch Quân giới (16 loại)</span>
+        <span class="hint">Mục tiêu <code>0</code> = chế liên tục · <code>&gt; 0</code> = mục tiêu tồn kho</span>
+      </div>
+      <div class="table-wrap" style="max-height:520px;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:42px;text-align:center;">Bật</th>
+              <th>Quân giới</th>
+              <th>Mở khóa</th>
+              <th>Tồn kho</th>
+              <th>Đang chế</th>
+              <th>Mục tiêu</th>
+              <th>Ưu tiên &amp; Chế ngay</th>
+            </tr>
+          </thead>
+          <tbody>${planRowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  // Gắn sự kiện điều khiển
+  $("btn-tgl-craft").onclick = () => toggleTask("craft");
+  $("btn-craft-sync").onclick = () => syncCraft(activeCityId);
+  $("craft-city-select").onchange = async (e) => {
+    state.selectedCraftCityId = e.target.value;
+    await syncCraft(state.selectedCraftCityId, { silent: true });
+  };
+  const getCp = () => {
+    ensureCraftProfile(state.profile);
+    return state.profile.craft;
+  };
+  const getCityCfg = () => {
+    const liveCp = getCp();
+    return activeCityId ? liveCp.cities[activeCityId] : null;
+  };
+  if ($("craft-city-enabled")) {
+    $("craft-city-enabled").onchange = (e) => {
+      const cfg = getCityCfg();
+      if (!cfg) return;
+      cfg.enabled = e.target.checked;
+      scheduleProfileSave();
+    };
+  }
+  const bindNum = (id, key, minV, maxV = null) => {
+    const el = $(id);
+    if (!el) return;
+    el.onchange = () => {
+      const raw = Number(el.value);
+      let v = Number.isFinite(raw) ? Math.floor(raw) : minV;
+      if (v < minV) v = minV;
+      if (maxV !== null && v > maxV) v = maxV;
+      const liveCp = getCp();
+      liveCp[key] = v;
+      if (key === "min_batch_size" && liveCp.max_batch_size > 0 && liveCp.max_batch_size < v) {
+        liveCp.max_batch_size = v;
+        if ($("craft-max-batch")) $("craft-max-batch").value = String(v);
+      } else if (key === "max_batch_size" && v > 0 && v < liveCp.min_batch_size) {
+        v = liveCp.min_batch_size;
+        liveCp.max_batch_size = v;
+      }
+      el.value = String(v);
+      scheduleProfileSave();
+    };
+  };
+  bindNum("craft-interval", "interval_seconds", 3, 3600);
+  bindNum("craft-min-batch", "min_batch_size", 1, 100000);
+  bindNum("craft-max-batch", "max_batch_size", 0, 1000000);
+  bindNum("craft-rsv-grain", "reserve_grain", 0);
+  bindNum("craft-rsv-wood", "reserve_wood", 0);
+  bindNum("craft-rsv-stone", "reserve_stone", 0);
+  bindNum("craft-rsv-iron", "reserve_iron", 0);
+  bindNum("craft-rsv-gold", "reserve_gold", 0);
+  $("craft-even").onchange = (e) => { getCp().even_craft = e.target.checked; scheduleProfileSave(); };
+  $("craft-keep-mon").onchange = (e) => { getCp().keep_monitoring = e.target.checked; scheduleProfileSave(); };
+
+  root.querySelectorAll(".craft-chk").forEach((chk) => {
+    chk.onchange = () => {
+      const cfg = getCityCfg();
+      if (!cfg) return;
+      const p = cfg.plans.find((it) => it.gear_id === chk.dataset.gear);
+      if (p) p.enabled = chk.checked;
+      scheduleProfileSave();
+    };
+  });
+  root.querySelectorAll(".craft-target").forEach((inp) => {
+    inp.onchange = () => {
+      const cfg = getCityCfg();
+      if (!cfg) return;
+      const val = Math.max(0, Math.floor(Number(inp.value || 0)));
+      inp.value = String(val);
+      const p = cfg.plans.find((it) => it.gear_id === inp.dataset.gear);
+      if (p) p.target_count = val;
+      scheduleProfileSave();
+      const row = inp.closest("tr");
+      const st = gearStatusMap[inp.dataset.gear];
+      if (row && st) {
+        row.classList.toggle("row-done", val > 0 && (st.stock + st.crafting) >= val);
+      }
+    };
+  });
+  const moveCraftPlan = (wsKey, gearId, delta) => {
+    const cfg = getCityCfg();
+    if (!cfg) return;
+    const sameWsIdxs = [];
+    cfg.plans.forEach((p, idx) => {
+      if ((gearsMeta[p.gear_id]?.workshop || "") === wsKey) sameWsIdxs.push(idx);
+    });
+    const pos = sameWsIdxs.findIndex((i) => cfg.plans[i].gear_id === gearId);
+    const tgtPos = pos + delta;
+    if (pos < 0 || tgtPos < 0 || tgtPos >= sameWsIdxs.length) return;
+    const iA = sameWsIdxs[pos];
+    const iB = sameWsIdxs[tgtPos];
+    const tmp = cfg.plans[iA];
+    cfg.plans[iA] = cfg.plans[iB];
+    cfg.plans[iB] = tmp;
+    scheduleProfileSave();
+    renderCraftTab(root);
+  };
+  root.querySelectorAll(".craft-up").forEach((btn) => {
+    btn.onclick = () => moveCraftPlan(btn.dataset.ws, btn.dataset.gear, -1);
+  });
+  root.querySelectorAll(".craft-down").forEach((btn) => {
+    btn.onclick = () => moveCraftPlan(btn.dataset.ws, btn.dataset.gear, 1);
+  });
+  root.querySelectorAll(".btn-craft-now").forEach((btn) => {
+    btn.onclick = async () => {
+      const gid = btn.dataset.gear;
+      const qtyInp = root.querySelector(`.craft-manual-qty[data-gear="${CSS.escape(gid)}"]`);
+      const rawQty = Number(qtyInp?.value);
+      if (!Number.isFinite(rawQty) || Math.floor(rawQty) < 1) {
+        showToast("Số lượng chế tạo phải là số nguyên >= 1.", "error");
+        return;
+      }
+      const qty = Math.floor(rawQty);
+      const reqKey = state.currentKey;
+      const reqSeq = state.selectSeq;
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/accounts/${encKey(reqKey)}/craft/start`, {
+          method: "POST",
+          body: JSON.stringify({ gear_id: gid, quantity: qty, city_id: activeCityId }),
+        });
+        if (state.currentKey !== reqKey || state.selectSeq !== reqSeq || state.addingNew) return;
+        state.currentState = res.state;
+        if (res.state?.city?.id) state.stateByCity[res.state.city.id] = res.state;
+        showToast(`Đã chế tạo ${Number(res.crafted.quantity).toLocaleString("vi-VN")} × ${res.crafted.label}.`, "success");
+        if (state.activeTab === "craft") renderCraftTab(root);
+      } catch (err) {
+        if (state.currentKey === reqKey && state.selectSeq === reqSeq) {
+          showToast(`Lỗi chế tạo: ${err.message}`, "error");
+          btn.disabled = false;
+        }
+      }
+    };
+  });
+  root.querySelectorAll(".btn-craft-cancel").forEach((btn) => {
+    btn.onclick = async () => {
+      const cmd = btn.dataset.cmd;
+      if (!cmd) return;
+      if (!window.confirm("Bạn chắc chắn muốn hủy mẻ chế tạo này? Tài nguyên đã tiêu hao sẽ KHÔNG được hoàn trả.")) return;
+      const reqKey = state.currentKey;
+      const reqSeq = state.selectSeq;
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/accounts/${encKey(reqKey)}/craft/cancel`, {
+          method: "POST",
+          body: JSON.stringify({ command: cmd, city_id: activeCityId }),
+        });
+        if (state.currentKey !== reqKey || state.selectSeq !== reqSeq || state.addingNew) return;
+        state.currentState = res.state;
+        if (res.state?.city?.id) state.stateByCity[res.state.city.id] = res.state;
+        showToast("Đã hủy mẻ chế tạo.", "success");
+        if (state.activeTab === "craft") renderCraftTab(root);
+      } catch (err) {
+        if (state.currentKey === reqKey && state.selectSeq === reqSeq) {
+          showToast(`Lỗi hủy chế tạo: ${err.message}`, "error");
+          btn.disabled = false;
+        }
+      }
+    };
+  });
+
+  updateRunningButtonsOnly();
+}
+
+// ---------------------------------------------------------------------------
+// TAB 3: THẢO PHẠT
 // ---------------------------------------------------------------------------
 function renderThaoPhatTab(root) {
   const tp = state.profile?.thao_phat;
@@ -2155,6 +2667,7 @@ function renderActiveTab() {
   const root = $("tab-content");
   if (!root || !state.profile) return;
   if (state.activeTab === "internal") renderInternalTab(root);
+  else if (state.activeTab === "craft") renderCraftTab(root);
   else if (state.activeTab === "thaophat") renderThaoPhatTab(root);
   else if (state.activeTab === "battle") renderBattleTab(root);
   else if (state.activeTab === "arena") renderArenaTab(root);
@@ -2504,6 +3017,14 @@ function bindEvents() {
     btn.onclick = () => {
       state.activeTab = btn.dataset.tab;
       renderActiveTab();
+      if (
+        state.activeTab === "craft" &&
+        currentAccount()?.logged_in &&
+        !currentAccount()?.session_expired &&
+        !(state.selectedCraftCityId && state.stateByCity[state.selectedCraftCityId]?.workshops)
+      ) {
+        syncCraft(state.selectedCraftCityId, { silent: true });
+      }
     };
   });
 }
@@ -2604,6 +3125,7 @@ async function handleWsEvent(msg) {
       state.pendingSelfProfileExpiresAt = 0;
       state.profile = payload;
       state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+      ensureCraftProfile(state.profile);
       state.profileRevision += 1;
       syncSessionHeaderControls();
       if (!isEditingInTabContent()) {
@@ -2621,7 +3143,7 @@ async function handleWsEvent(msg) {
       if (
         !inSelfSyncWindow &&
         !isEditingInTabContent() &&
-        (state.activeTab === "internal" || state.activeTab === "thaophat" || state.activeTab === "overview")
+        (state.activeTab === "internal" || state.activeTab === "craft" || state.activeTab === "thaophat" || state.activeTab === "overview")
       ) {
         renderActiveTab();
       }

@@ -14,6 +14,7 @@ from dthienha.catalog import (
     CAMPAIGN_LABELS,
     CIVIC_AID_LABELS,
     FORMATIONS,
+    GEAR_LABELS,
     LOG_CHANNEL_LABELS,
     SPEED_BUILD_MODES,
     STAGE_MODES,
@@ -21,6 +22,7 @@ from dthienha.catalog import (
     TASK_LABELS,
     TECH_LABELS,
     TRAIN_MORALE_GOALS,
+    WORKSHOP_LABELS,
 )
 from dthienha.gui import LabelMapping
 from dthienha.profile import (
@@ -59,7 +61,7 @@ def test_profile_store_roundtrip(tmp_path):
 
 def test_cli_parser_subcommands():
     parser = cli.build_parser()
-    for cmd in ("login", "inspect", "build", "research", "thao-phat", "battle", "arena", "run", "web"):
+    for cmd in ("login", "inspect", "build", "research", "craft", "thao-phat", "battle", "arena", "run", "web"):
         args = parser.parse_args([cmd])
         assert args.command == cmd
     args_bl = parser.parse_args(["inspect", "--browser-login"])
@@ -126,6 +128,8 @@ def test_gui_label_mapping_roundtrip_all_catalogs():
         TRAIN_MORALE_GOALS,
         TASK_LABELS,
         LOG_CHANNEL_LABELS,
+        WORKSHOP_LABELS,
+        GEAR_LABELS,
     ):
         lm = LabelMapping(mapping)
         for key, label in mapping.items():
@@ -142,6 +146,9 @@ def test_web_api_accounts_catalogs_and_profile(tmp_path):
     expected_groups = {
         "buildings",
         "technologies",
+        "workshops",
+        "gears",
+        "gear_order",
         "campaigns",
         "stage_modes",
         "formations",
@@ -154,6 +161,9 @@ def test_web_api_accounts_catalogs_and_profile(tmp_path):
         "log_channels",
     }
     assert expected_groups.issubset(set(cats.keys()))
+    assert cats["tasks"]["craft"] == "Quân giới"
+    assert cats["log_channels"]["craft"] == "Quân giới"
+    assert len(cats["gear_order"]) == 16
     assert cats["buildings"]["court"] == "Quan Phủ"
     assert cats["stage_modes"]["repeat_cleared"] == "Đánh lại ải đã qua"
     assert cats["civic_aids"]["alms"] == "Phát chẩn"
@@ -784,6 +794,125 @@ def test_web_api_arena_lifecycle_and_profile(tmp_path):
     w = client.post(f"/api/accounts/{enc}/arena/withdraw", json={})
     assert w.status_code == 200
     assert w.json()["arena"]["registered"] is False
+
+
+def test_web_craft_sync_manual_start_cancel_and_task(tmp_path):
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
+    client = TestClient(app)
+    mgr = app.state.manager
+    sess = mgr.upsert_account("crafter", "S1")
+    sess.logged_in = True
+    enc = quote(sess.key, safe="")
+
+    class _FakeCraftGW:
+        def __init__(self):
+            self.calls = []
+            self.jobs = []
+
+        def get_state(self, city_id=None, full_sync=False):
+            return {
+                "world": {"clock": {"now": 1_000_000}},
+                "city": {
+                    "id": "c1",
+                    "title": "Hứa Xương",
+                    "level": 3,
+                    "main": True,
+                    "buildings": [
+                        {"type": "armory", "copy": 1, "level": 16},
+                        {"type": "stables", "copy": 1, "level": 10},
+                    ],
+                    "quarter": {"plots": []},
+                    "works": [],
+                    "queued": [],
+                },
+                "colonies": {"main": {"id": "c1", "title": "Hứa Xương", "level": 3}, "cities": []},
+                "resources": {"grain": 50_000, "wood": 50_000, "stone": 50_000, "iron": 50_000, "gold": 50_000},
+                "services": {
+                    "technology": {"armorForge": 16},
+                    "military": {
+                        "jobs": list(self.jobs),
+                        "workshops": {
+                            "armory": [{"id": "gear:armor:1", "type": "armor", "tier": 1, "count": 200}],
+                            "stables": [{"id": "gear:core:1", "type": "core", "tier": 1, "count": 5}],
+                        },
+                    },
+                },
+            }
+
+        def district_action(self, action, target="", option="", city_id=None, command=None):
+            self.calls.append((action, target, option, city_id))
+            if action == "craft":
+                self.jobs = [
+                    {
+                        "workshop": target,
+                        "copy": 1,
+                        "item": "gear:core:1" if target == "stables" else "gear:armor:1",
+                        "label": "Lõi Công thành xa" if target == "stables" else "Bì Giáp",
+                        "amount": 5,
+                        "due": 1_060_000,
+                        "command": "craft-cmd-1",
+                    }
+                ]
+            elif action == "cancel-military":
+                self.jobs = []
+            return {"ok": True}
+
+    gw = _FakeCraftGW()
+    sess.gateway = gw
+
+    sync_res = client.post(f"/api/accounts/{enc}/sync/craft", json={"city_id": "c1"})
+    assert sync_res.status_code == 200
+    body = sync_res.json()
+    assert body["city_id"] == "c1"
+    assert len(body["profile"]["craft"]["cities"]["c1"]["plans"]) == 16
+    assert body["state"]["gear_stock"]["gear:armor:1"] == 200
+    assert len(body["state"]["workshops"]) == 2
+    g_map = {g["id"]: g for g in body["state"]["gear_status"]}
+    assert g_map["gear:armor:1"]["can_craft_now"] is True
+    assert g_map["gear:armor:5"]["can_craft_now"] is False
+
+    # Kiểm tra các cờ CLI mới
+    parser = cli.build_parser()
+    parsed = parser.parse_args(["craft", "--gear", "gear:core:1", "--craft-now", "5", "--no-even", "--no-keep-monitoring"])
+    assert parsed.craft_now == 5
+    assert parsed.no_even is True
+    assert parsed.no_keep_monitoring is True
+    parsed_cancel = parser.parse_args(["craft", "--cancel", "cmd-1"])
+    assert parsed_cancel.cancel == "cmd-1"
+
+    start_res = client.post(
+        f"/api/accounts/{enc}/craft/start",
+        json={"gear_id": "gear:core:1", "quantity": 5, "city_id": "c1"},
+    )
+    assert start_res.status_code == 200
+    assert start_res.json()["crafted"]["quantity"] == 5
+    assert gw.calls[-1] == ("craft", "stables", "core~1~5~1", "c1")
+    assert len(start_res.json()["state"]["craft_jobs"]) == 1
+
+    cancel_res = client.post(
+        f"/api/accounts/{enc}/craft/cancel",
+        json={"command": "craft-cmd-1", "city_id": "c1"},
+    )
+    assert cancel_res.status_code == 200
+    assert gw.calls[-1] == ("cancel-military", "craft-cmd-1", "craft", "c1")
+    assert cancel_res.json()["state"]["craft_jobs"] == []
+
+    # Bật 1 kế hoạch và khởi chạy tác vụ nền craft
+    prof = client.get(f"/api/accounts/{enc}/profile").json()["profile"]
+    prof["craft"]["cities"]["c1"]["enabled"] = True
+    prof["craft"]["cities"]["c1"]["plans"][0]["enabled"] = True
+    prof["craft"]["cities"]["c1"]["plans"][0]["target_count"] = 250
+    assert client.put(f"/api/accounts/{enc}/profile", json=prof).status_code == 200
+
+    t_start = client.post(f"/api/accounts/{enc}/tasks/start", json={"task_id": "craft"})
+    assert t_start.status_code == 200
+    assert t_start.json()["started"] is True
+    deadline = time.time() + 3.0
+    while time.time() < deadline and not any(c[0] == "craft" and c[1] == "armory" for c in gw.calls):
+        time.sleep(0.05)
+    client.post(f"/api/accounts/{enc}/tasks/stop", json={"task_id": "craft"})
+    assert any(c[0] == "craft" and c[1] == "armory" for c in gw.calls)
+
 
 
 

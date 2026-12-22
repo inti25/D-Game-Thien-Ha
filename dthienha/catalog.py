@@ -385,20 +385,266 @@ ARENA_LIVE_STATUS_LABELS: dict[str, str] = {
 TASK_LABELS: dict[str, str] = {
     "building": "Xây dựng",
     "research": "Nghiên cứu",
+    "craft": "Quân giới",
     "thaophat": "Thảo phạt",
     "battle": "Chiến trường",
     "arena": "Lôi đài",
+}
+
+RESOURCE_LABELS: dict[str, str] = {
+    "grain": "Lương",
+    "wood": "Gỗ",
+    "stone": "Đá",
+    "iron": "KL",
+    "gold": "Vàng",
 }
 
 LOG_CHANNEL_LABELS: dict[str, str] = {
     "": "Tất cả kênh",
     "building": "Xây dựng",
     "research": "Nghiên cứu",
+    "craft": "Quân giới",
     "thaophat": "Thảo phạt",
     "battle": "Chiến trường",
     "arena": "Lôi đài",
     "system": "Hệ thống",
 }
+
+
+# ---------------------------------------------------------------------------
+# Xưởng Quân giới & 16 loại Quân giới (khớp bundle play.dgamethienha.xyz)
+# ---------------------------------------------------------------------------
+
+WORKSHOP_CATALOG: dict[str, dict[str, Any]] = {
+    "armory": {"label": "Xưởng Khôi Giáp", "gear_types": ("armor",)},
+    "weapons": {"label": "Xưởng Vũ Khí", "gear_types": ("weapon",)},
+    "stables": {"label": "Xưởng Mã xa", "gear_types": ("mount", "core")},
+}
+WORKSHOP_LABELS: dict[str, str] = {k: v["label"] for k, v in WORKSHOP_CATALOG.items()}
+
+GEAR_TYPE_TO_WORKSHOP: dict[str, str] = {
+    "armor": "armory",
+    "weapon": "weapons",
+    "mount": "stables",
+    "core": "stables",
+}
+
+GEAR_FORGE_TECH: dict[str, str] = {
+    "armor": "armorForge",
+    "weapon": "weaponForge",
+    "mount": "mountForge",
+    "core": "",
+}
+
+GEAR_TIER_ROMAN: tuple[str, ...] = ("I", "II", "III", "IV", "V")
+
+
+def _js_round(value: float) -> int:
+    """Làm tròn kiểu JavaScript Math.round() cho số không âm (tránh banker's rounding)."""
+    if value >= 0:
+        return int(math.floor(value + 0.5))
+    return -int(math.floor(-value + 0.5))
+
+
+def _build_gear_catalog() -> dict[str, dict[str, Any]]:
+    base_costs: dict[str, dict[str, int]] = {
+        "armor": {"wood": 7, "stone": 5, "iron": 12, "gold": 2},
+        "weapon": {"wood": 10, "stone": 5, "iron": 16, "gold": 2},
+        "mount": {"grain": 30, "wood": 10, "stone": 3, "iron": 3, "gold": 2},
+    }
+    names: dict[str, tuple[str, ...]] = {
+        "armor": (
+            "Bì Giáp",
+            "Huyền Thiết Giáp",
+            "Long Lân Giáp",
+            "Ô Kim Sơn Văn Giáp",
+            "Kim Lân Trọng Giáp",
+        ),
+        "weapon": (
+            "Bộ Binh Khí Tinh Thiết",
+            "Bộ Binh Khí Bạch Ngân",
+            "Bộ Binh Khí Xích Diễm",
+            "Bộ Binh Khí Bích Ngọc",
+            "Bộ Binh Khí Kim Long",
+        ),
+        "mount": (
+            "Chiến Mã",
+            "Hãn Huyết Mã",
+            "Ô Chuy",
+            "Bạch Long Mã",
+            "Xích Thố",
+        ),
+    }
+    required_levels = (1, 8, 16, 24, 32)
+    catalog: dict[str, dict[str, Any]] = {}
+    for gtype in ("armor", "weapon", "mount"):
+        workshop = GEAR_TYPE_TO_WORKSHOP[gtype]
+        bcost = base_costs[gtype]
+        for idx, label in enumerate(names[gtype]):
+            tier = idx + 1
+            factor = 1.8 ** idx
+            gid = f"gear:{gtype}:{tier}"
+            catalog[gid] = {
+                "id": gid,
+                "type": gtype,
+                "tier": tier,
+                "workshop": workshop,
+                "label": label,
+                "required": required_levels[idx],
+                "research_required": idx * 8,
+                "batch_seconds": _js_round(30 * factor),
+                "cost": {k: _js_round(v * factor) for k, v in bcost.items() if v > 0},
+            }
+    catalog[ARENA_CORE_GEAR_ID] = {
+        "id": ARENA_CORE_GEAR_ID,
+        "type": "core",
+        "tier": 1,
+        "workshop": "stables",
+        "label": "Lõi Công thành xa",
+        "required": 1,
+        "research_required": 0,
+        "batch_seconds": 300,
+        "cost": {"grain": 100, "wood": 100, "stone": 100, "iron": 100, "gold": 100},
+    }
+    return catalog
+
+
+GEAR_CATALOG: dict[str, dict[str, Any]] = _build_gear_catalog()
+GEAR_LABELS: dict[str, str] = {gid: g["label"] for gid, g in GEAR_CATALOG.items()}
+GEAR_ORDER: tuple[str, ...] = tuple(GEAR_CATALOG.keys())
+
+
+def workshop_max_batch(workshop_level: int) -> int:
+    """Số lượng tối đa mỗi mẻ chế tạo theo cấp xưởng (hàm Ll trong bundle)."""
+    return 1000 * max(0, int(workshop_level or 0))
+
+
+def workshop_speed_bonus(workshop_level: int) -> int:
+    """Phần trăm tăng tốc chế tạo theo cấp xưởng (hàm Is trong bundle)."""
+    return 10 * max(0, int(workshop_level or 0) - 1)
+
+
+def forge_tech_level_for_gear(tech_map: Optional[dict[str, Any]], gear_type: str) -> int:
+    """Đọc cấp khoa kỹ chế tạo tương ứng loại quân giới (hàm Es trong bundle)."""
+    gtype = str(gear_type or "")
+    if gtype == "core":
+        return 0
+    tmap = tech_map if isinstance(tech_map, dict) else {}
+    tech_key = GEAR_FORGE_TECH.get(gtype, f"{gtype}Forge")
+    raw = tmap.get(tech_key)
+    if raw is None:
+        raw = tmap.get("forge", 0)
+    try:
+        lv = int(raw or 0)
+    except (TypeError, ValueError):
+        lv = 0
+    return max(0, min(MAX_TECH_LEVEL, lv))
+
+
+def is_gear_unlocked(gear_id: str, workshop_level: int, forge_tech_level: int) -> bool:
+    """Kiểm tra điều kiện mở khóa chế tạo theo cấp xưởng & khoa kỹ (hàm qh trong bundle)."""
+    spec = GEAR_CATALOG.get(str(gear_id or ""))
+    if not spec:
+        return False
+    return int(workshop_level or 0) >= int(spec["required"]) and int(forge_tech_level or 0) >= int(
+        spec["research_required"]
+    )
+
+
+def calc_craft_quote(
+    gear_id: str,
+    quantity: int,
+    workshop_level: int,
+    forge_tech_level: int = 0,
+    *,
+    cost_override: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Tính chi phí và thời gian chế tạo (hàm Ih trong bundle)."""
+    spec = GEAR_CATALOG.get(str(gear_id or ""))
+    if not spec:
+        raise ValueError(f"Quân giới không hợp lệ: {gear_id}")
+    qty = max(0, int(quantity))
+    discount_pct = (
+        100
+        if spec["type"] == "core"
+        else 100 - 2 * max(0, min(MAX_TECH_LEVEL, int(forge_tech_level or 0)))
+    )
+    base_cost = cost_override if isinstance(cost_override, dict) and cost_override else spec["cost"]
+    unit_cost: dict[str, int] = {}
+    for k, v in base_cost.items():
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if fv > 0:
+            unit_cost[str(k)] = math.ceil(fv * discount_pct / 100.0)
+    total_cost = {k: v * qty for k, v in unit_cost.items()}
+    unit_ms = math.ceil(int(spec["batch_seconds"]) * 100000 / (100 + workshop_speed_bonus(workshop_level)))
+    return {
+        "cost": total_cost,
+        "unit_cost": unit_cost,
+        "duration_ms": qty * unit_ms,
+        "unit_ms": unit_ms,
+    }
+
+
+def calc_craft_max_affordable(
+    gear_id: str,
+    workshop_level: int,
+    forge_tech_level: int,
+    resources: Optional[dict[str, Any]],
+    reserve: Optional[dict[str, Any]] = None,
+    *,
+    cost_override: Optional[dict[str, Any]] = None,
+) -> int:
+    """Tính số lượng tối đa có thể chế với tài nguyên khả dụng (đã trừ dự trữ) & sức chứa xưởng."""
+    cap = workshop_max_batch(workshop_level)
+    if cap <= 0:
+        return 0
+    quote = calc_craft_quote(
+        gear_id,
+        1,
+        workshop_level,
+        forge_tech_level,
+        cost_override=cost_override,
+    )
+    res_map = resources if isinstance(resources, dict) else {}
+    rsv_map = reserve if isinstance(reserve, dict) else {}
+    max_qty = cap
+    for k, unit_amt in quote["unit_cost"].items():
+        if unit_amt <= 0:
+            continue
+        try:
+            have = float(res_map.get(k) or 0)
+        except (TypeError, ValueError):
+            have = 0.0
+        try:
+            keep = max(0, int(rsv_map.get(k) or 0))
+        except (TypeError, ValueError):
+            keep = 0
+        avail = max(0.0, have - keep)
+        max_qty = min(max_qty, int(avail // unit_amt))
+    return max(0, max_qty)
+
+
+def format_craft_option(
+    gear_type: str,
+    tier: int,
+    quantity: int,
+    copy_num: int,
+    *,
+    version: Optional[int] = None,
+    instance: Optional[str] = None,
+) -> str:
+    """Tạo chuỗi option gửi `POST /api/city/district` (`action='craft'`)."""
+    copy_i = int(copy_num)
+    base = f"{str(gear_type)}~{int(tier)}~{int(quantity)}~{copy_i}"
+    if copy_i >= 101:
+        inst = str(instance or "").strip()
+        if version is None or not inst:
+            raise ValueError("Xưởng lô đất phụ (copy >= 101) cần version và instance.")
+        return f"{base}~{int(version)}~{inst}"
+    return base
 
 
 def calc_civic_aid(aid_id: str, city_id: str, people_cap: int, anger: float) -> Optional[dict[str, Any]]:

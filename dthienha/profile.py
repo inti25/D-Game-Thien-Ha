@@ -17,9 +17,12 @@ from .catalog import (
     ARENA_TACTICS,
     ARENA_TROOP_KINDS,
     BUILDING_LABELS,
+    GEAR_CATALOG,
+    GEAR_ORDER,
     MAX_CAMPAIGN_STAGE,
     MAX_TECH_LEVEL,
     TECH_LABELS,
+    WORKSHOP_CATALOG,
 )
 from .paths import atomic_write_text, profile_path
 
@@ -643,12 +646,191 @@ class SessionProfile:
 
 
 @dataclass
+class CraftPlan:
+    gear_id: str
+    target_count: int = 0  # 0 = chế liên tục, > 0 = mục tiêu tồn kho
+    enabled: bool = False
+
+    def __post_init__(self) -> None:
+        self.gear_id = str(self.gear_id or "").strip()
+        self.target_count = _to_int(self.target_count, 0, min_val=0)
+        self.enabled = bool(self.enabled)
+
+    @property
+    def spec(self) -> dict[str, Any]:
+        return GEAR_CATALOG.get(self.gear_id, {})
+
+    @property
+    def label(self) -> str:
+        return str(self.spec.get("label") or self.gear_id)
+
+    @property
+    def workshop(self) -> str:
+        return str(self.spec.get("workshop") or "")
+
+    @property
+    def gear_type(self) -> str:
+        return str(self.spec.get("type") or "")
+
+    @property
+    def tier(self) -> int:
+        return int(self.spec.get("tier") or 1)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CraftPlan":
+        return cls(
+            gear_id=str(data.get("gear_id") or data.get("id") or ""),
+            target_count=data.get("target_count", 0),
+            enabled=bool(data.get("enabled", False)),
+        )
+
+
+@dataclass
+class CraftCityConfig:
+    enabled: bool = True
+    name: str = ""
+    plans: list[CraftPlan] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "name": self.name,
+            "plans": [p.to_dict() for p in self.plans],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CraftCityConfig":
+        raw_plans = data.get("plans") or []
+        plans = [
+            CraftPlan.from_dict(p)
+            for p in raw_plans
+            if isinstance(p, dict) and (p.get("gear_id") or p.get("id"))
+        ]
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            name=str(data.get("name") or ""),
+            plans=plans,
+        )
+
+
+def merge_city_craft_plans(existing_plans: list[CraftPlan]) -> list[CraftPlan]:
+    """Hợp nhất bảo toàn quy hoạch quân giới để luôn đủ toàn bộ 16 loại."""
+    merged: list[CraftPlan] = []
+    seen: set[str] = set()
+    for p in existing_plans or []:
+        gid = str(p.gear_id or "").strip()
+        if not gid or gid not in GEAR_CATALOG or gid in seen:
+            continue
+        seen.add(gid)
+        merged.append(CraftPlan(gear_id=gid, target_count=p.target_count, enabled=p.enabled))
+
+    for gid in GEAR_ORDER:
+        if gid in seen:
+            continue
+        seen.add(gid)
+        merged.append(CraftPlan(gear_id=gid, target_count=0, enabled=False))
+    return merged
+
+
+def group_craft_plans_by_workshop(plans: list[CraftPlan]) -> list[tuple[str, list[CraftPlan]]]:
+    """Gom nhóm quy hoạch quân giới theo 3 xưởng (Giáp, Vũ khí, Mã xa), giữ nguyên thứ tự trong từng nhóm."""
+    buckets: dict[str, list[CraftPlan]] = {ws: [] for ws in WORKSHOP_CATALOG}
+    for p in plans or []:
+        ws = p.workshop
+        if ws in buckets:
+            buckets[ws].append(p)
+    return [(ws, buckets[ws]) for ws in WORKSHOP_CATALOG]
+
+
+@dataclass
+class CraftProfile:
+    even_craft: bool = False
+    keep_monitoring: bool = False
+    min_batch_size: int = 10
+    max_batch_size: int = 0  # 0 = tối đa theo sức chứa xưởng
+    reserve_grain: int = 0
+    reserve_wood: int = 0
+    reserve_stone: int = 0
+    reserve_iron: int = 0
+    reserve_gold: int = 0
+    interval_seconds: float = 20.0
+    cities: dict[str, CraftCityConfig] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.even_craft = bool(self.even_craft)
+        self.keep_monitoring = bool(self.keep_monitoring)
+        self.min_batch_size = _to_int(self.min_batch_size, 10, min_val=1, max_val=100000)
+        self.max_batch_size = _to_int(self.max_batch_size, 0, min_val=0, max_val=1000000)
+        if 0 < self.max_batch_size < self.min_batch_size:
+            self.max_batch_size = self.min_batch_size
+        self.reserve_grain = _to_int(self.reserve_grain, 0, min_val=0)
+        self.reserve_wood = _to_int(self.reserve_wood, 0, min_val=0)
+        self.reserve_stone = _to_int(self.reserve_stone, 0, min_val=0)
+        self.reserve_iron = _to_int(self.reserve_iron, 0, min_val=0)
+        self.reserve_gold = _to_int(self.reserve_gold, 0, min_val=0)
+        self.interval_seconds = _to_float(self.interval_seconds, 20.0, min_val=3.0, max_val=3600.0)
+
+    def reserve_map(self) -> dict[str, int]:
+        return {
+            "grain": self.reserve_grain,
+            "wood": self.reserve_wood,
+            "stone": self.reserve_stone,
+            "iron": self.reserve_iron,
+            "gold": self.reserve_gold,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "even_craft": self.even_craft,
+            "keep_monitoring": self.keep_monitoring,
+            "min_batch_size": self.min_batch_size,
+            "max_batch_size": self.max_batch_size,
+            "reserve_grain": self.reserve_grain,
+            "reserve_wood": self.reserve_wood,
+            "reserve_stone": self.reserve_stone,
+            "reserve_iron": self.reserve_iron,
+            "reserve_gold": self.reserve_gold,
+            "interval_seconds": self.interval_seconds,
+            "cities": {cid: cfg.to_dict() for cid, cfg in self.cities.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "CraftProfile":
+        if not isinstance(data, dict):
+            return cls()
+        cities: dict[str, CraftCityConfig] = {}
+        raw_cities = data.get("cities")
+        if isinstance(raw_cities, dict):
+            for cid, cdata in raw_cities.items():
+                if not isinstance(cdata, dict):
+                    continue
+                cities[str(cid)] = CraftCityConfig.from_dict(cdata)
+        return cls(
+            even_craft=bool(data.get("even_craft", False)),
+            keep_monitoring=bool(data.get("keep_monitoring", False)),
+            min_batch_size=_to_int(data.get("min_batch_size"), 10, min_val=1, max_val=100000),
+            max_batch_size=_to_int(data.get("max_batch_size"), 0, min_val=0, max_val=1000000),
+            reserve_grain=_to_int(data.get("reserve_grain"), 0, min_val=0),
+            reserve_wood=_to_int(data.get("reserve_wood"), 0, min_val=0),
+            reserve_stone=_to_int(data.get("reserve_stone"), 0, min_val=0),
+            reserve_iron=_to_int(data.get("reserve_iron"), 0, min_val=0),
+            reserve_gold=_to_int(data.get("reserve_gold"), 0, min_val=0),
+            interval_seconds=_to_float(data.get("interval_seconds"), 20.0, min_val=3.0, max_val=3600.0),
+            cities=cities,
+        )
+
+
+@dataclass
 class Profile:
     version: int = PROFILE_SCHEMA_VERSION
     username: str = ""
     server_id: str = "S1"
     building: BuildingProfile = field(default_factory=BuildingProfile)
     research: ResearchProfile = field(default_factory=ResearchProfile)
+    craft: CraftProfile = field(default_factory=CraftProfile)
     thao_phat: ThaoPhatProfile = field(default_factory=ThaoPhatProfile)
     battle: BattleProfile = field(default_factory=BattleProfile)
     arena: ArenaProfile = field(default_factory=ArenaProfile)
@@ -661,6 +843,7 @@ class Profile:
             "server_id": self.server_id,
             "building": self.building.to_dict(),
             "research": self.research.to_dict(),
+            "craft": self.craft.to_dict(),
             "thao_phat": self.thao_phat.to_dict(),
             "battle": self.battle.to_dict(),
             "arena": self.arena.to_dict(),
@@ -678,6 +861,7 @@ class Profile:
             server_id=str(data.get("server_id") or server_id),
             building=BuildingProfile.from_dict(data.get("building")),
             research=ResearchProfile.from_dict(data.get("research")),
+            craft=CraftProfile.from_dict(data.get("craft")),
             thao_phat=ThaoPhatProfile.from_dict(tp_raw),
             battle=BattleProfile.from_dict(data.get("battle"), fallback_thao_phat=tp_raw if isinstance(tp_raw, dict) else None),
             arena=ArenaProfile.from_dict(data.get("arena")),

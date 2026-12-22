@@ -23,7 +23,14 @@ class TaskStatus:
 
 
 _COMPLETED_CODES = frozenset(
-    {"all_completed", "all_buildings_completed", "all_tech_completed", "max_runs_reached", "arena_eliminated"}
+    {
+        "all_completed",
+        "all_buildings_completed",
+        "all_tech_completed",
+        "all_craft_completed",
+        "max_runs_reached",
+        "arena_eliminated",
+    }
 )
 
 
