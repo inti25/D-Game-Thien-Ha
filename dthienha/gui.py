@@ -541,6 +541,7 @@ class DThienHaApp(tk.Tk):
         self.var_tp_stage = tk.IntVar(value=1)
         self.var_tp_retreat = tk.StringVar()
         self.var_tp_max_runs = tk.IntVar(value=0)
+        self.var_tp_min_morale = tk.IntVar(value=20)
         self.var_tp_train = tk.BooleanVar(value=False)
         self.var_tp_interval = tk.IntVar(value=10)
 
@@ -581,6 +582,8 @@ class DThienHaApp(tk.Tk):
 
         act = tk.Frame(f_cfg, bg=CARD)
         act.pack(fill="x", padx=8, pady=(2, 6))
+        tk.Label(act, text="Sĩ khí tối thiểu:", bg=CARD, fg=MUTED).pack(side="left")
+        ttk.Spinbox(act, from_=20, to=100, textvariable=self.var_tp_min_morale, width=5, command=self._schedule_auto_save).pack(side="left", padx=(4, 10))
         ttk.Checkbutton(act, text="Tự luyện sĩ khí:", variable=self.var_tp_train, command=self._schedule_auto_save).pack(side="left")
         self.cb_tp_train_goal = _LabeledCombobox(act, TRAIN_MORALE_GOALS, initial_key="60", width=18, on_change=self._schedule_auto_save)
         self.cb_tp_train_goal.widget.pack(side="left", padx=6)
@@ -589,9 +592,11 @@ class DThienHaApp(tk.Tk):
 
         self.btn_tgl_tp = ttk.Button(act, text="▶️ Bắt đầu Thảo phạt", style="Success.TButton", command=lambda: self._toggle_task("thaophat"))
         self.btn_tgl_tp.pack(side="right", padx=4)
+        self.btn_tp_train_now = ttk.Button(act, text="🏋️ Luyện sĩ khí", style="Action.TButton", command=self._on_manual_train_morale)
+        self.btn_tp_train_now.pack(side="right", padx=4)
         ttk.Button(act, text="🔄 Tải quân", style="Primary.TButton", command=self._on_refresh_all).pack(side="right", padx=4)
 
-        f_armies = ttk.LabelFrame(tab, text="🛡️ Đội quân xuất kích (không tick đội nào = tự dùng toàn bộ đội sẵn sàng)", style="Card.TLabelframe")
+        f_armies = ttk.LabelFrame(tab, text="🛡️ Đội quân xuất kích (bắt buộc tick chọn — toàn bộ đội đã tick phải đạt Sĩ khí tối thiểu)", style="Card.TLabelframe")
         f_armies.pack(fill="x", padx=8, pady=4)
         self.army_tree = ttk.Treeview(f_armies, columns=("sel", "units", "morale", "status"), show="tree headings", height=6)
         self.army_tree.heading("#0", text="Tướng")
@@ -1017,6 +1022,7 @@ class DThienHaApp(tk.Tk):
             self.cb_tp_plan.set_key(tp.use_advisor_plan)
             self.var_tp_retreat.set("" if tp.retreat_below is None else str(tp.retreat_below))
             self.var_tp_max_runs.set(tp.max_runs)
+            self.var_tp_min_morale.set(tp.min_morale)
             self.var_tp_train.set(tp.auto_train_morale)
             self.cb_tp_train_goal.set_key(str(tp.train_morale_goal))
             self.var_tp_interval.set(int(tp.interval_seconds))
@@ -1068,6 +1074,7 @@ class DThienHaApp(tk.Tk):
         raw_ret = self.var_tp_retreat.get().strip()
         tp.retreat_below = None if not raw_ret else _clamp_level(raw_ret, 0, lo=0, hi=90)
         tp.max_runs = max(0, int(self.var_tp_max_runs.get() or 0))
+        tp.min_morale = max(20, min(100, int(self.var_tp_min_morale.get() or 20)))
         tp.auto_train_morale = self.var_tp_train.get()
         tp.train_morale_goal = int(self.cb_tp_train_goal.get_key() or 0)
         tp.interval_seconds = max(2.0, float(self.var_tp_interval.get() or 10))
@@ -1500,6 +1507,43 @@ class DThienHaApp(tk.Tk):
                 self.after(0, _ok)
             except GatewayError as exc:
                 self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi tải khoa kỹ", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_manual_train_morale(self) -> None:
+        self._save_ui_to_profile()
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        if not sess.profile.thao_phat.army_ids:
+            messagebox.showwarning("Chưa chọn đội quân", "Chưa chọn đội quân nào — hãy tick ít nhất 1 đội trong danh sách.")
+            return
+        self.btn_tp_train_now.configure(state="disabled")
+
+        def _work() -> None:
+            try:
+                res = sess.manual_train_morale()
+
+                def _ok() -> None:
+                    self.btn_tp_train_now.configure(state="normal")
+                    if self.current_session is not sess:
+                        return
+                    self._current_state = res["state"]
+                    self._render_overview_and_armies()
+                    self._render_logs_now()
+                    started = res.get("started") or []
+                    if started:
+                        messagebox.showinfo("Luyện sĩ khí", f"Đã bắt đầu luyện sĩ khí cho {len(started)} đội.")
+                    else:
+                        messagebox.showinfo("Luyện sĩ khí", "Không có đội nào được gửi luyện (xem nhật ký Thảo Phạt).")
+
+                self.after(0, _ok)
+            except (ValueError, GatewayError) as exc:
+                def _err(m=str(exc)) -> None:
+                    self.btn_tp_train_now.configure(state="normal")
+                    messagebox.showerror("Lỗi luyện sĩ khí", m)
+
+                self.after(0, _err)
 
         threading.Thread(target=_work, daemon=True).start()
 

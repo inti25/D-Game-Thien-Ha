@@ -52,6 +52,14 @@ _Avoid_: Ghi đè danh sách, reset profile
 Một tuyến ải PvE theo chương (*Sơn tặc*, *Đổng Trác*, *Quan Độ*) mà đội quân được cử đi đánh liên tục theo chế độ tiến ải, đánh lại ải đã qua hoặc cố định ải.
 _Avoid_: Farm map, dungeon, mission ID
 
+**Sĩ khí tối thiểu**:
+Ngưỡng sĩ khí tối thiểu (từ 20 đến 100) mà toàn bộ đội quân được chọn phải đạt trước khi xuất quân đi **Chiến dịch Thảo phạt**.
+_Avoid_: min_morale, sàn sĩ khí, ngưỡng luyện
+
+**Mục tiêu Luyện Sĩ khí**:
+Gói mức sĩ khí đích tại Binh Trường (*1 lượt*, *60*, *80*, *100*) được chọn khi gửi lệnh huấn luyện sĩ khí cho đội quân.
+_Avoid_: train_goal, mốc xuất quân
+
 **Trận hình**:
 Sơ đồ dàn quân có quan hệ khắc chế vòng tròn (*Trùy hình*, *Câu hình*, *Cơ hình*, *Hạc Dực*, *Ngư Lân*), hoặc chọn *Từng đội* theo mặc định của từng đạo quân.
 _Avoid_: Đội hình thô, formation code

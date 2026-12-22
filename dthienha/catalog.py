@@ -395,6 +395,20 @@ def effective_train_goal(barracks_level: int, current_morale: int, desired_goal:
     return goal
 
 
+def resolve_auto_train_goal(train_morale_goal: int, min_morale: int) -> int:
+    """Chọn gói luyện hợp lệ cho auto-train để không kẹt khi `train_morale_goal < min_morale`."""
+    goal = int(train_morale_goal or 0)
+    if goal == 0:
+        return 0
+    floor = max(20, min(100, int(min_morale)))
+    if goal >= floor:
+        return goal
+    for milestone in (60, 80, 100):
+        if milestone >= floor:
+            return milestone
+    return 100
+
+
 def calc_train_morale(
     barracks_level: int,
     people: int,

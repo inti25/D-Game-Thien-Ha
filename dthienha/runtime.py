@@ -44,6 +44,7 @@ from .catalog import (
     DEFAULT_BASE_URL,
     FORMATIONS,
     LOG_CHANNEL_LABELS,
+    MAX_CAMPAIGN_ARMIES,
     SPEED_BUILD_MODES,
     STAGE_MODES,
     TACTICS,
@@ -55,6 +56,7 @@ from .catalog import (
 from .engine import AutomationEngine
 from .gateway import DThienHaGateway, GatewayError
 from .logger import setup_logger
+from .military import train_army_morale
 from .paths import browser_profile_dir
 from .profile import (
     BuildingCityConfig,
@@ -613,6 +615,73 @@ class AccountSession:
             notify=lambda m: self._append_log("thaophat", m),
         )
         return self.engine.start("thaophat", task_tp, interval=tp.interval_seconds)
+
+    def manual_train_morale(
+        self,
+        *,
+        army_ids: Optional[list[str]] = None,
+        train_morale_goal: Optional[int] = None,
+        city_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Gửi lệnh luyện sĩ khí thủ công cho các đội đã chọn theo đúng `train_morale_goal`."""
+        raw_ids = army_ids if army_ids is not None else self.profile.thao_phat.army_ids
+        seen: set[str] = set()
+        selected_ids: list[str] = []
+        for aid in raw_ids or []:
+            s = str(aid).strip()
+            if s and s not in seen:
+                seen.add(s)
+                selected_ids.append(s)
+        selected_ids = selected_ids[:MAX_CAMPAIGN_ARMIES]
+        if not selected_ids:
+            raise ValueError("Chưa chọn đội quân nào — hãy tick ít nhất 1 đội trong danh sách.")
+
+        goal = int(self.profile.thao_phat.train_morale_goal if train_morale_goal is None else train_morale_goal)
+        if goal not in (0, 60, 80, 100):
+            raise ValueError("Mục tiêu luyện sĩ khí không hợp lệ (chọn 0, 60, 80 hoặc 100).")
+
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip()
+        state = self.fetch_state(city_id=cid or None)
+        started: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+
+        for aid in selected_ids:
+            res = train_army_morale(self.gateway, cid, state, aid, target_morale=goal)
+            if res.get("started"):
+                started.append(res)
+                goal_lbl = f"gói {res['goal']}" if res.get("goal") else "1 lượt"
+                self._append_log(
+                    "thaophat",
+                    f"🏋️ Luyện sĩ khí thủ công đội {res.get('officer') or aid} "
+                    f"({res['morale_before']} → {goal_lbl}, {res['grain']} Lương).",
+                )
+                state = self.fetch_state(city_id=cid or None)
+            else:
+                skipped.append({"army_id": aid, **res})
+
+        if not started:
+            reason_map = {
+                "no_slot": "hết suất trống Binh Trường",
+                "army_not_found": "không tìm thấy đội",
+                "wounded": "đội bị thương",
+                "training": "đang luyện",
+                "already_at_goal": "đã đạt mục tiêu",
+                "low_grain": "thiếu Lương",
+                "no_officer": "chưa có tướng",
+                "no_troops": "không có quân",
+            }
+            details = ", ".join(
+                f"{item['army_id']}: {reason_map.get(str(item.get('reason')), str(item.get('reason')))}"
+                for item in skipped
+            )
+            self._append_log("thaophat", f"Không thể luyện sĩ khí thủ công ({details or 'không rõ lý do'}).")
+
+        return {
+            "started": started,
+            "skipped": skipped,
+            "goal": goal,
+            "state": self.summarize_state(city_id=cid or None),
+        }
 
     def inspect_battles(self, run_id: Optional[str] = None) -> dict[str, Any]:
         """Đọc danh sách các trận đang diễn ra & snapshot chi tiết của trận được chọn."""

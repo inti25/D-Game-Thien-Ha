@@ -378,8 +378,8 @@ def _cmd_thao_phat(args: argparse.Namespace) -> int:
     city_id = args.city_id or cfg.get("city_id") or tp.city_id
     army_ids = [a.strip() for a in args.army_ids.split(",") if a.strip()] if args.army_ids else tp.army_ids
     train_goal = args.train_morale if args.train_morale is not None else tp.train_morale_goal
-    auto_train = (args.train_morale is not None and args.train_morale > 0) or tp.auto_train_morale
-    min_morale = args.min_morale if args.min_morale is not None else (train_goal if auto_train else tp.min_morale)
+    auto_train = (args.train_morale is not None) or tp.auto_train_morale
+    min_morale = args.min_morale if args.min_morale is not None else tp.min_morale
     task = ThaoPhatTask(
         gw,
         city_id,
@@ -392,7 +392,7 @@ def _cmd_thao_phat(args: argparse.Namespace) -> int:
         retreat_below=args.retreat_below if args.retreat_below is not None else bp.retreat_below,
         min_morale=min_morale,
         auto_train_morale=auto_train,
-        train_morale_goal=train_goal if train_goal in (0, 60, 80, 100) else 100,
+        train_morale_goal=train_goal if train_goal in (0, 60, 80, 100) else 60,
         auto_counter_formation=False if args.no_counter_formation else bp.auto_counter_formation,
         use_advisor_plan=args.advisor_plan if args.advisor_plan is not None else bp.use_advisor_plan,
         target_mode=args.target_mode or bp.target_mode,
@@ -452,6 +452,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             auto_counter_formation=bp_tactics.auto_counter_formation,
             use_advisor_plan=bp_tactics.use_advisor_plan,
             target_mode=bp_tactics.target_mode,
+            min_morale=tp.min_morale,
             auto_train_morale=tp.auto_train_morale,
             train_morale_goal=tp.train_morale_goal,
             max_runs=tp.max_runs,

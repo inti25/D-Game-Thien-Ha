@@ -90,6 +90,7 @@ def test_thao_phat_launches_campaign():
         "c1",
         camp_id="grass-bandits",
         stage_mode="auto_next",
+        army_ids=["a1"],
         formation="truy",
         tactic="assault",
         retreat_below=20,
@@ -127,7 +128,15 @@ def test_thao_phat_trains_morale_before_launch():
         },
     }
     gw = _FakeGateway(state)
-    task = ThaoPhatTask(gw, "c1", auto_train_morale=True, train_morale_goal=60, notify=lambda _: None)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        army_ids=["a1"],
+        min_morale=60,
+        auto_train_morale=True,
+        train_morale_goal=60,
+        notify=lambda _: None,
+    )
     assert task.run_step() == "training_morale"
     assert gw.district_calls[0][:3] == ("train-army", "a1", "1~60~1~2")
 
@@ -201,7 +210,7 @@ def test_thao_phat_auto_reads_battle_formation_and_tactic():
     assert (fmt, tac) == ("ngu-lan", "assault")
 
 
-def test_thao_phat_waits_for_morale_100_before_launching():
+def test_thao_phat_waits_while_training_below_min_morale():
     state = {
         "world": {"clock": {"now": 1000}},
         "resources": {"grain": 50000},
@@ -214,9 +223,10 @@ def test_thao_phat_waits_for_morale_100_before_launching():
                         "id": "a1",
                         "officerTitle": "Mạnh đạt",
                         "status": "training",
+                        "stationed": True,
                         "units": 2000,
                         "people": 2000,
-                        "morale": 60,
+                        "morale": 55,
                         "trainingUntil": 120000,
                         "load": 2000,
                         "capacity": 8000,
@@ -232,12 +242,198 @@ def test_thao_phat_waits_for_morale_100_before_launching():
         gw,
         "c1",
         camp_id="grass-bandits",
+        army_ids=["a1"],
+        min_morale=60,
         auto_train_morale=True,
         train_morale_goal=100,
         notify=lambda _: None,
     )
     assert task.run_step() == "waiting_morale"
     assert not any(c[0] == "launch-campaign" for c in gw.district_calls)
+
+
+def test_thao_phat_requires_selected_armies():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 50000},
+        "city": {"id": "c1", "buildings": [{"type": "barracks", "copy": 1, "level": 10}]},
+        "services": {
+            "military": {
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Triệu Vân",
+                        "status": "idle",
+                        "units": 500,
+                        "morale": 100,
+                        "combatReady": True,
+                    }
+                ]
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 1}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(gw, "c1", camp_id="grass-bandits", army_ids=[], auto_train_morale=True, notify=lambda _: None)
+    assert task.run_step() == "no_army_selected"
+    assert gw.district_calls == []
+
+
+def test_thao_phat_launches_once_min_morale_reached_even_while_training_to_100():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 50000},
+        "city": {"id": "c1", "buildings": [{"type": "barracks", "copy": 1, "level": 21}]},
+        "services": {
+            "military": {
+                "jobs": [{"workshop": "barracks", "copy": 1, "army": "a1", "due": 120000}],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Mạnh đạt",
+                        "status": "training",
+                        "stationed": True,
+                        "units": 2000,
+                        "people": 2000,
+                        "morale": 65,
+                        "trainingUntil": 120000,
+                        "load": 2000,
+                        "capacity": 8000,
+                        "combatReady": True,
+                    }
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 18}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        camp_id="grass-bandits",
+        army_ids=["a1"],
+        min_morale=60,
+        auto_train_morale=True,
+        train_morale_goal=100,
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "launched"
+    assert gw.district_calls[0][0] == "launch-campaign"
+    assert json.loads(gw.district_calls[0][2])[0] == ["a1"]
+
+
+def test_thao_phat_requires_all_selected_armies_to_meet_min_morale():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 50000},
+        "city": {"id": "c1", "buildings": [{"type": "barracks", "copy": 1, "level": 1}]},
+        "services": {
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Quan Vũ",
+                        "status": "idle",
+                        "units": 100,
+                        "people": 100,
+                        "morale": 85,
+                        "combatReady": True,
+                    },
+                    {
+                        "id": "a2",
+                        "officerTitle": "Trương Phi",
+                        "status": "idle",
+                        "units": 100,
+                        "people": 100,
+                        "morale": 40,
+                        "quickTraining": 0,
+                        "combatReady": True,
+                    },
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 2}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task_no_train = ThaoPhatTask(
+        gw,
+        "c1",
+        camp_id="grass-bandits",
+        army_ids=["a1", "a2"],
+        min_morale=60,
+        auto_train_morale=False,
+        notify=lambda _: None,
+    )
+    assert task_no_train.run_step() == "no_ready_army"
+    assert not any(c[0] == "launch-campaign" for c in gw.district_calls)
+
+    task_auto = ThaoPhatTask(
+        gw,
+        "c1",
+        camp_id="grass-bandits",
+        army_ids=["a1", "a2"],
+        min_morale=60,
+        auto_train_morale=True,
+        train_morale_goal=100,
+        notify=lambda _: None,
+    )
+    assert task_auto.run_step() == "training_morale"
+    assert len(gw.district_calls) == 1
+    assert gw.district_calls[0][:2] == ("train-army", "a2")
+
+
+def test_thao_phat_auto_bumps_train_goal_when_below_min_morale():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 50000},
+        "city": {"id": "c1", "buildings": [{"type": "barracks", "copy": 1, "level": 1}]},
+        "services": {
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Lưu Bị",
+                        "status": "idle",
+                        "units": 100,
+                        "people": 100,
+                        "morale": 65,
+                        "quickTraining": 0,
+                        "combatReady": True,
+                    }
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 1}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        camp_id="grass-bandits",
+        army_ids=["a1"],
+        min_morale=80,
+        auto_train_morale=True,
+        train_morale_goal=60,
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "training_morale"
+    assert gw.district_calls[0][:3] == ("train-army", "a1", "1~80~1~0")
+
+    gw_one = _FakeGateway(state)
+    task_one = ThaoPhatTask(
+        gw_one,
+        "c1",
+        camp_id="grass-bandits",
+        army_ids=["a1"],
+        min_morale=80,
+        auto_train_morale=True,
+        train_morale_goal=0,
+        notify=lambda _: None,
+    )
+    assert task_one.run_step() == "training_morale"
+    assert gw_one.district_calls[0][:3] == ("train-army", "a1", "1~0~1~0")
 
 
 def test_thao_phat_dynamic_counter_formation_and_advisor_plan():

@@ -152,3 +152,38 @@ def test_train_army_morale_uses_effective_goal():
     assert out["started"] is True
     assert out["goal"] == 100
     assert gw.calls[0][:3] == ("train-army", "a1", "1~100~21~0")
+
+
+def test_train_army_morale_one_round_goal_zero():
+    state = {
+        "resources": {"grain": 50000},
+        "city": {"id": "c1", "buildings": [{"type": "barracks", "copy": 1, "level": 21}]},
+        "services": {
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Mạnh đạt",
+                        "status": "idle",
+                        "units": 2000,
+                        "people": 2000,
+                        "morale": 75,
+                        "quickTraining": 0,
+                    }
+                ],
+            }
+        },
+    }
+    gw = _FakeGateway(state)
+    out = train_army_morale(gw, "c1", state, "a1", target_morale=0)
+    assert out["started"] is True
+    assert out["goal"] == 0
+    assert gw.calls[0][:3] == ("train-army", "a1", "1~0~21~0")
+
+    state["services"]["military"]["armies"][0]["morale"] = 100
+    gw2 = _FakeGateway(state)
+    out2 = train_army_morale(gw2, "c1", state, "a1", target_morale=0)
+    assert out2["started"] is False
+    assert out2["reason"] == "already_at_goal"
+    assert gw2.calls == []

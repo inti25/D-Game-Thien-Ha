@@ -59,6 +59,12 @@ class ManualFormationRequest(BaseModel):
     formation: str
 
 
+class ManualTrainMoraleRequest(BaseModel):
+    army_ids: Optional[list[str]] = None
+    train_morale_goal: Optional[int] = None
+    city_id: Optional[str] = None
+
+
 def create_app(base_dir: Optional[Path] = None) -> FastAPI:
     manager = WorkspaceManager(base_dir=base_dir)
 
@@ -261,6 +267,20 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         ch = (req.channel if req is not None else "").strip() or None
         sess.clear_logs(channel=ch)
         return {"ok": True}
+
+    @app.post("/api/accounts/{key}/thaophat/train-morale")
+    def train_thaophat_morale(key: str, req: Optional[ManualTrainMoraleRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_train_morale(
+                army_ids=req.army_ids if req is not None else None,
+                train_morale_goal=req.train_morale_goal if req is not None else None,
+                city_id=req.city_id if req is not None else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
     @app.get("/api/accounts/{key}/battles")
     def get_battles(key: str, run_id: Optional[str] = Query(default=None)) -> dict[str, Any]:

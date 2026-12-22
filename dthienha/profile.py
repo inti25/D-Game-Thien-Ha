@@ -333,6 +333,7 @@ class ThaoPhatProfile:
             self.retreat_below = _to_int(self.retreat_below, 0, min_val=0, max_val=90)
         if self.train_morale_goal not in (0, 60, 80, 100):
             self.train_morale_goal = 60
+        self.min_morale = _to_int(self.min_morale, 20, min_val=20, max_val=100)
         self.recruit_target_count = _to_int(self.recruit_target_count, 0, min_val=0)
         self.max_runs = _to_int(self.max_runs, 0, min_val=0)
         self.interval_seconds = _to_float(self.interval_seconds, 10.0, min_val=2.0, max_val=600.0)

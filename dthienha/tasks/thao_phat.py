@@ -9,8 +9,10 @@ Khớp chính xác logic trong `play-ANGR2TOV.js`:
   `POST /api/missions/campaign/order` (tối đa 1 lần / đội / hiệp).
 - Chuẩn bị trước khi xuất quân:
   - Tự chiêu binh (`recruit-troops`) nếu bật `auto_recruit`.
-  - Tự luyện sĩ khí song song (`train-army`) cho mọi đội chưa đạt `effective_min_morale`
-    và CHỜ đủ sĩ khí mới xuất quân (không xuất quân sớm khi đang luyện).
+  - Bắt buộc chọn tường minh danh sách đội quân (`army_ids`); tất cả đội đã chọn
+    phải sẵn sàng và đạt `min_morale` trước khi xuất quân.
+  - Tự luyện sĩ khí song song (`train-army`) cho các đội đã chọn chưa đạt `min_morale`
+    (khi đã đạt `min_morale`, kể cả đang luyện dở trong thành, vẫn xuất quân ngay).
 - Xuất quân (`launch-campaign`): option JSON `[army_ids, formation, tactic, stage_level]`
   hoặc `[army_ids, formation, tactic, stage_level, null, retreat_below]`.
 """
@@ -34,6 +36,7 @@ from ..catalog import (
     barracks_training_slots,
     calc_train_morale,
     effective_train_goal,
+    resolve_auto_train_goal,
 )
 from ..gateway import DThienHaGateway, GatewayError
 from .base import format_duration_s, is_army_combat_ready, now_ms_from_state
@@ -119,7 +122,14 @@ class ThaoPhatTask:
         self.camp_id = camp_id if camp_id in CAMPAIGN_CATALOG else "grass-bandits"
         self.stage_mode = stage_mode if stage_mode in ("auto_next", "repeat_cleared", "fixed") else "auto_next"
         self.stage_level = max(1, int(stage_level))
-        self.army_ids = [str(a) for a in (army_ids or []) if str(a)]
+        seen_aids: set[str] = set()
+        clean_aids: list[str] = []
+        for a in (army_ids or []):
+            s = str(a).strip()
+            if s and s not in seen_aids:
+                seen_aids.add(s)
+                clean_aids.append(s)
+        self.army_ids = clean_aids
         self.formation = formation or "auto"
         self.tactic = tactic or "auto"
         self.plan = plan or ""
@@ -167,8 +177,6 @@ class ThaoPhatTask:
 
     @property
     def effective_min_morale(self) -> int:
-        if self.auto_train_morale and self.train_morale_goal > 0:
-            return max(self.min_morale, self.train_morale_goal)
         return self.min_morale
 
     def _select_stage(self, missions: dict) -> Optional[int]:
@@ -196,27 +204,39 @@ class ThaoPhatTask:
             return self.stage_level
         return max(allowed)
 
-    def _target_armies_raw(self, state: dict) -> list[dict]:
+    def _resolve_selected_armies(self, state: dict) -> tuple[list[dict], list[str]]:
         armies = ((state.get("services") or {}).get("military") or {}).get("armies") or []
-        valid = [a for a in armies if isinstance(a, dict) and a.get("officerTitle") and int(a.get("units") or 0) > 0]
-        if self.army_ids:
-            wanted = set(self.army_ids)
-            valid = [a for a in valid if str(a.get("id") or "") in wanted]
-        return valid[:MAX_CAMPAIGN_ARMIES]
+        by_id = {str(a.get("id") or ""): a for a in armies if isinstance(a, dict)}
+        found: list[dict] = []
+        missing: list[str] = []
+        for aid in self.army_ids[:MAX_CAMPAIGN_ARMIES]:
+            if aid in by_id:
+                found.append(by_id[aid])
+            else:
+                missing.append(aid)
+        return found, missing
+
+    def _evaluate_launch_readiness(self, state: dict) -> tuple[list[dict], list[str]]:
+        if not self.army_ids:
+            return [], ["Chưa chọn đội quân xuất kích — hãy tick ít nhất 1 đội trong danh sách."]
+        found, missing = self._resolve_selected_armies(state)
+        reasons: list[str] = []
+        for mid in missing:
+            reasons.append(f"không tìm thấy đội {mid}")
+        for a in found:
+            name = str(a.get("officerTitle") or a.get("id") or "?")
+            morale_f = float(a.get("morale") or 0)
+            if morale_f < self.min_morale:
+                reasons.append(f"{name} (sĩ khí {int(round(morale_f))}/{self.min_morale})")
+            elif not is_army_combat_ready(a):
+                reasons.append(f"{name} ({a.get('status') or 'chưa sẵn sàng'})")
+        if reasons:
+            return [], reasons
+        return found, []
 
     def _select_armies(self, state: dict) -> list[dict]:
-        armies = ((state.get("services") or {}).get("military") or {}).get("armies") or []
-        min_m = self.effective_min_morale
-        ready = [
-            a for a in armies
-            if isinstance(a, dict)
-            and is_army_combat_ready(a)
-            and float(a.get("morale") or 0) >= min_m
-        ]
-        if self.army_ids:
-            wanted = set(self.army_ids)
-            ready = [a for a in ready if str(a.get("id") or "") in wanted]
-        return ready[:MAX_CAMPAIGN_ARMIES]
+        ready, _ = self._evaluate_launch_readiness(state)
+        return ready
 
     def _maybe_recruit(self, state: dict) -> bool:
         if not self.auto_recruit or not self.recruit_unit_id or self.recruit_target_count <= 0:
@@ -257,17 +277,18 @@ class ThaoPhatTask:
             return False
 
     def _check_and_train_morale(self, state: dict, now_ms: int) -> Optional[str]:
-        """Kiểm tra & khởi chạy luyện sĩ khí song song. Trả mã trạng thái nếu phải chờ trước khi xuất quân."""
-        if not self.auto_train_morale:
+        """Kiểm tra & khởi chạy luyện sĩ khí song song cho các đội đã chọn dưới `min_morale`."""
+        if not self.auto_train_morale or not self.army_ids:
             return None
 
         city = state.get("city") or {}
         military = ((state.get("services") or {}).get("military")) or {}
-        target_armies = self._target_armies_raw(state)
+        target_armies, _missing = self._resolve_selected_armies(state)
         if not target_armies:
             return None
 
-        target_goal = self.effective_min_morale
+        min_m = self.min_morale
+        desired_goal = resolve_auto_train_goal(self.train_morale_goal, min_m)
         jobs = list(military.get("jobs") or [])
         grain = float(((state.get("resources") or {}).get("grain")) or 0)
         slots_info = barracks_training_slots(city.get("buildings") or [], jobs)
@@ -280,10 +301,14 @@ class ThaoPhatTask:
 
         for army in target_armies:
             aid = str(army.get("id") or "")
-            morale = int(round(float(army.get("morale") or 0)))
+            morale_f = float(army.get("morale") or 0)
+            morale = int(round(morale_f))
             status = str(army.get("status") or "")
+            if morale_f >= min_m or morale >= 100:
+                continue
+
+            still_low = True
             if status == "training":
-                still_low = True
                 due = army.get("trainingUntil")
                 if due is None:
                     job = next((j for j in jobs if str(j.get("army") or "") == aid), None)
@@ -292,11 +317,7 @@ class ThaoPhatTask:
                     training_dues.append(int(due))
                 continue
 
-            if morale >= target_goal or morale >= 100:
-                continue
-
-            still_low = True
-            if army.get("wounded") or status != "idle":
+            if army.get("wounded") or status != "idle" or not army.get("officerTitle") or int(army.get("units") or 0) <= 0:
                 continue
 
             if free_slots <= 0 or nxt_slot is None:
@@ -305,13 +326,14 @@ class ThaoPhatTask:
             people = int(army.get("people") or army.get("units") or 0)
             if people <= 0:
                 continue
-            goal = effective_train_goal(nxt_slot["level"], morale, self.train_morale_goal)
+            goal = effective_train_goal(nxt_slot["level"], morale, desired_goal)
             quick_rem = int(army.get("quickTraining") or 0)
             calc = calc_train_morale(nxt_slot["level"], people, morale, goal, quick_rem)
             if calc["rounds"] <= 0 or grain < calc["grain"]:
                 continue
 
             option = f"{nxt_slot['school']}~{goal}~{nxt_slot['level']}~{calc['quick']}"
+            goal_lbl = f"gói {goal}" if goal > 0 else "1 lượt"
             try:
                 self.gateway.district_action(
                     "train-army",
@@ -320,7 +342,7 @@ class ThaoPhatTask:
                     city_id=self.city_id or str(city.get("id") or ""),
                 )
                 self.notify(
-                    f"Luyện sĩ khí đội {army.get('officerTitle')} ({morale} → mục tiêu {target_goal}, {calc['grain']} Lương)."
+                    f"Luyện sĩ khí đội {army.get('officerTitle')} ({morale} → {goal_lbl}, tối thiểu {min_m}, {calc['grain']} Lương)."
                 )
                 started_any = True
                 grain -= calc["grain"]
@@ -345,7 +367,7 @@ class ThaoPhatTask:
                 soonest = min(training_dues)
                 rem_s = max(2.0, (soonest - now_ms) / 1000.0)
                 self._next_wait_s = min(rem_s + 1.0, 60.0)
-                self.notify(f"Đang chờ luyện sĩ khí đạt {target_goal} (sớm nhất còn {format_duration_s(rem_s)}).")
+                self.notify(f"Đang chờ luyện sĩ khí đạt tối thiểu {min_m} (sớm nhất còn {format_duration_s(rem_s)}).")
             else:
                 self._next_wait_s = 15.0
             return "waiting_morale"
@@ -448,6 +470,11 @@ class ThaoPhatTask:
             self._next_wait_s = 3.0
             return "recruited"
 
+        if not self.army_ids:
+            self.notify("Chưa chọn đội quân xuất kích — hãy tick ít nhất 1 đội trong danh sách.")
+            self._next_wait_s = 25.0
+            return "no_army_selected"
+
         train_status = self._check_and_train_morale(state, now_ms)
         if train_status is not None:
             return train_status
@@ -458,10 +485,12 @@ class ThaoPhatTask:
             self._next_wait_s = 60.0
             return "camp_locked"
 
-        ready_armies = self._select_armies(state)
-        if not ready_armies:
+        ready_armies, not_ready_reasons = self._evaluate_launch_readiness(state)
+        if not_ready_reasons:
             self.notify(
-                f"Chưa có đội quân sẵn sàng xuất chinh (cần tướng, quân số > 0, sĩ khí >= {self.effective_min_morale})."
+                f"Chưa thể xuất quân (cần toàn bộ đội đã chọn sẵn sàng & sĩ khí >= {self.min_morale}): "
+                + ", ".join(not_ready_reasons)
+                + "."
             )
             self._next_wait_s = 25.0
             return "no_ready_army"

@@ -106,14 +106,15 @@ def train_army_morale(
         return {"started": False, "reason": "no_officer"}
 
     morale = int(round(float(army.get("morale") or 0)))
-    if morale >= int(target_morale) or morale >= 100:
+    target_m = int(target_morale or 0)
+    if morale >= 100 or (target_m > 0 and morale >= target_m):
         return {"started": False, "reason": "already_at_goal", "morale": morale}
 
     people = int(army.get("people") or army.get("units") or 0)
     if people <= 0:
         return {"started": False, "reason": "no_troops"}
 
-    goal = effective_train_goal(nxt["level"], morale, int(target_morale))
+    goal = effective_train_goal(nxt["level"], morale, target_m)
     quick_rem = int(army.get("quickTraining") or 0)
     calc = calc_train_morale(nxt["level"], people, morale, goal, quick_rem)
     if calc["rounds"] <= 0:

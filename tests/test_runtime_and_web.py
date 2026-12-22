@@ -601,4 +601,92 @@ def test_sync_city_buildings_removes_and_migrates_legacy_main_placeholder(tmp_pa
     assert any(p.type == "homes" and p.copy == 1 and p.target_level == 15 and p.enabled for p in c1_cfg.plans)
 
 
+def test_web_api_manual_train_morale_and_min_morale_profile(tmp_path):
+    app = create_app(base_dir=tmp_path)
+    client = TestClient(app)
+
+    acc = client.post("/api/accounts", json={"username": "quilia", "server_id": "S1"}).json()["account"]
+    key = acc["key"]
+    enc = quote(key, safe="")
+    sess = app.state.manager.get_session(key)
+    sess.logged_in = True
+
+    calls = []
+
+    class _FakeGateway:
+        def get_state(self, city_id=None, full_sync=False):
+            return {
+                "world": {"clock": {"now": 1000}},
+                "resources": {"grain": 50000},
+                "city": {
+                    "id": "c1",
+                    "title": "Lạc Dương",
+                    "level": 5,
+                    "main": True,
+                    "buildings": [{"type": "barracks", "copy": 1, "level": 1}],
+                },
+                "services": {
+                    "technology": {},
+                    "learned": {},
+                    "research": [],
+                    "military": {
+                        "jobs": [],
+                        "armies": [
+                            {
+                                "id": "a1",
+                                "officerTitle": "Quan Vũ",
+                                "status": "idle",
+                                "units": 100,
+                                "people": 100,
+                                "morale": 75,
+                                "quickTraining": 0,
+                                "combatReady": True,
+                            }
+                        ],
+                    },
+                    "missions": {"camps": {}},
+                },
+            }
+
+        def district_action(self, action, target="", option="", **kwargs):
+            calls.append((action, target, option))
+            return {"ok": True}
+
+    sess.gateway = _FakeGateway()
+
+    # Profile round-trip for min_morale
+    prof = client.get(f"/api/accounts/{enc}/profile").json()["profile"]
+    prof["thao_phat"]["min_morale"] = 60
+    prof["thao_phat"]["train_morale_goal"] = 100
+    saved = client.put(f"/api/accounts/{enc}/profile", json=prof)
+    assert saved.status_code == 200
+    assert saved.json()["profile"]["thao_phat"]["min_morale"] == 60
+    assert client.get(f"/api/accounts/{enc}/profile").json()["profile"]["thao_phat"]["min_morale"] == 60
+
+    # Empty army_ids returns 400
+    bad = client.post(f"/api/accounts/{enc}/thaophat/train-morale", json={"army_ids": []})
+    assert bad.status_code == 400
+    assert calls == []
+
+    # Manual train sends train-army toward 100 even when morale=75 >= min_morale=60
+    ok_100 = client.post(
+        f"/api/accounts/{enc}/thaophat/train-morale",
+        json={"army_ids": ["a1"], "train_morale_goal": 100},
+    )
+    assert ok_100.status_code == 200
+    assert len(ok_100.json()["started"]) == 1
+    assert calls[-1] == ("train-army", "a1", "1~100~1~0")
+    logs = client.get(f"/api/accounts/{enc}/logs?channel=thaophat").json()["logs"]
+    assert any("Quan Vũ" in l["message"] for l in logs)
+
+    # Manual train with goal=0 sends 1-round training
+    ok_one = client.post(
+        f"/api/accounts/{enc}/thaophat/train-morale",
+        json={"army_ids": ["a1"], "train_morale_goal": 0},
+    )
+    assert ok_one.status_code == 200
+    assert len(ok_one.json()["started"]) == 1
+    assert calls[-1] == ("train-army", "a1", "1~0~1~0")
+
+
 

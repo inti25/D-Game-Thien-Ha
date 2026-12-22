@@ -873,6 +873,7 @@ function renderThaoPhatTab(root) {
         <span>⚔️ Cấu hình Thảo Phạt</span>
         <div class="form-row" style="margin:0;">
           <button id="btn-tp-refresh" type="button" class="btn-primary btn-sm">🔄 Tải quân</button>
+          <button id="btn-tp-train-now" type="button" class="btn-sm">🏋️ Luyện sĩ khí</button>
           <button id="btn-tgl-tp" type="button" class="btn-success btn-sm">▶️ Bắt đầu Thảo phạt</button>
         </div>
       </div>
@@ -882,6 +883,7 @@ function renderThaoPhatTab(root) {
         <label>Chế độ ải <select id="tp-stage-mode">${optsHtml(state.catalogs.stage_modes, tp.stage_mode)}</select></label>
         <label>Số ải <input id="tp-stage" class="num-sm" type="number" min="1" max="500" value="${tp.stage_level || 1}"></label>
         <label>Giới hạn lượt <input id="tp-max-runs" class="num-sm" type="number" min="0" value="${tp.max_runs ?? 0}"></label>
+        <label>Sĩ khí tối thiểu <input id="tp-min-morale" class="num-sm" type="number" min="20" max="100" value="${tp.min_morale ?? 20}"></label>
         <label><input id="tp-train" type="checkbox" ${tp.auto_train_morale ? "checked" : ""}> Tự luyện sĩ khí</label>
         <label>Mục tiêu sĩ khí <select id="tp-train-goal">${optsHtml(state.catalogs.train_morale_goals, String(tp.train_morale_goal ?? 60))}</select></label>
         <label>Chu kỳ <input id="tp-interval" class="num-sm" type="number" min="2" value="${tp.interval_seconds ?? 10}">s</label>
@@ -896,7 +898,7 @@ function renderThaoPhatTab(root) {
     <div class="card">
       <div class="card-title">
         <span>🛡️ Đội quân xuất kích</span>
-        <span class="hint" style="margin:0;">(Không tick đội nào = tự dùng toàn bộ đội sẵn sàng)</span>
+        <span class="hint" style="margin:0;">(Bắt buộc tick chọn các đội quân xuất kích — toàn bộ đội đã tick phải đạt Sĩ khí tối thiểu)</span>
       </div>
       <div class="table-wrap" style="max-height:240px;">
         <table>
@@ -936,13 +938,14 @@ function renderThaoPhatTab(root) {
     tp.stage_mode = $("tp-stage-mode").value;
     tp.stage_level = Math.max(1, Math.min(500, Number($("tp-stage").value || 1)));
     tp.max_runs = Math.max(0, Number($("tp-max-runs").value || 0));
+    tp.min_morale = Math.max(20, Math.min(100, Number($("tp-min-morale").value || 20)));
     tp.auto_train_morale = $("tp-train").checked;
     tp.train_morale_goal = Number($("tp-train-goal").value || 0);
     tp.interval_seconds = Math.max(2, Number($("tp-interval").value || 10));
     tp.army_ids = Array.from(root.querySelectorAll(".tp-army-chk:checked")).map((c) => c.value);
     scheduleProfileSave();
   };
-  ["tp-city", "tp-camp", "tp-stage-mode", "tp-stage", "tp-max-runs", "tp-train", "tp-train-goal", "tp-interval"].forEach(
+  ["tp-city", "tp-camp", "tp-stage-mode", "tp-stage", "tp-max-runs", "tp-min-morale", "tp-train", "tp-train-goal", "tp-interval"].forEach(
     (id) => ($(id).onchange = syncTp),
   );
   root.querySelectorAll(".tp-army-chk").forEach((c) => (c.onchange = syncTp));
@@ -952,6 +955,38 @@ function renderThaoPhatTab(root) {
   };
   $("btn-tgl-tp").onclick = () => toggleTask("thaophat");
   $("btn-tp-refresh").onclick = () => refreshActiveState();
+  $("btn-tp-train-now").onclick = async () => {
+    syncTp();
+    if (!tp.army_ids || !tp.army_ids.length) {
+      showToast("Chưa chọn đội quân nào — hãy tick ít nhất 1 đội trong danh sách.", "error");
+      return;
+    }
+    const btn = $("btn-tp-train-now");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/thaophat/train-morale`, {
+        method: "POST",
+        body: JSON.stringify({
+          army_ids: tp.army_ids,
+          train_morale_goal: tp.train_morale_goal,
+          city_id: tp.city_id,
+        }),
+      });
+      if (res.state) {
+        state.currentState = res.state;
+        if (res.state.city?.id) state.stateByCity[res.state.city.id] = res.state;
+      }
+      if (res.started && res.started.length) {
+        showToast(`Đã bắt đầu luyện sĩ khí cho ${res.started.length} đội.`, "success");
+      } else {
+        showToast("Không có đội nào được gửi luyện (xem nhật ký Thảo Phạt).", "info");
+      }
+      renderActiveTab();
+    } catch (err) {
+      showToast(`Không luyện sĩ khí được: ${err.message}`, "error");
+      if (btn) btn.disabled = false;
+    }
+  };
   $("btn-clr-tp").onclick = async () => {
     await api(`/api/accounts/${encKey(state.currentKey)}/logs/clear`, {
       method: "POST",
