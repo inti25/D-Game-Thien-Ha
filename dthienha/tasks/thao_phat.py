@@ -92,7 +92,7 @@ def _army_troops(army: dict) -> int:
     if army.get("troops") is not None:
         return int(army.get("troops") or 0)
     total = 0
-    for g in army.get("groups") or []:
+    for g in (army.get("lines") or army.get("groups") or []):
         total += int(g.get("count") or 0)
     return total
 

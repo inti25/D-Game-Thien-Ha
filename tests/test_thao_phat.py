@@ -262,8 +262,8 @@ def test_thao_phat_dynamic_counter_formation_and_advisor_plan():
                     "tactic": "assault",
                     "advisor": {"hp": 1200},
                 },
-                {"id": "foe-strong", "side": "foe", "status": "ready", "units": 900, "formation": "truy"},
-                {"id": "foe-weak", "side": "foe", "status": "ready", "units": 200, "formation": "hac-duc"},
+                {"id": "foe-strong", "side": "foe", "status": "ready", "lines": [{"count": 500}, {"count": 400}], "formation": "truy"},
+                {"id": "foe-weak", "side": "foe", "status": "ready", "lines": [{"count": 200}], "formation": "hac-duc"},
             ],
         },
     }
