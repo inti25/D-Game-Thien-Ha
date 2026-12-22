@@ -57,6 +57,11 @@ const state = {
   wsPingTimer: null,
   pendingSelfProfileUpdates: 0,
   pendingSelfProfileExpiresAt: 0,
+  profileRevision: 0,
+  profileSaveInFlight: false,
+  profileSaveQueued: false,
+  profileSaveQueuedSilent: true,
+  profileSavePromise: null,
   pollTimer: null,
   auth: {
     auth_enabled: true,
@@ -379,38 +384,112 @@ function showDashboardView() {
 
 function scheduleProfileSave() {
   if (!state.currentKey || !state.profile) return;
-  const saveKey = state.currentKey;
-  const snapshot = state.profile;
+  state.profileRevision += 1;
   clearTimeout(state.saveTimer);
-  state.saveTimer = setTimeout(async () => {
-    try {
-      await saveProfileNow({ silent: true, targetKey: saveKey, profileSnapshot: snapshot });
-    } catch (err) {
+  state.saveTimer = setTimeout(() => {
+    state.saveTimer = null;
+    saveProfileNow({ silent: true }).catch((err) => {
       showToast(`Lỗi lưu cấu hình: ${err.message}`, "error");
-    }
+    });
   }, 300);
 }
 
 async function saveProfileNow({ silent = false, targetKey = null, profileSnapshot = null } = {}) {
+  // Foreign or explicit snapshot path (used when flushing a previous account on switch)
+  if (profileSnapshot !== null || (targetKey && targetKey !== state.currentKey)) {
+    const key = targetKey || state.currentKey;
+    const isCurrent = key === state.currentKey;
+    if (isCurrent) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    const payload = profileSnapshot || (isCurrent ? state.profile : null);
+    if (!key || !payload) return;
+    if (isCurrent) markSelfProfileEcho();
+    try {
+      const res = await api(`/api/accounts/${encKey(key)}/profile`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      if (isCurrent && state.currentKey === key) {
+        if (state.pendingSelfProfileUpdates > 0) {
+          state.pendingSelfProfileExpiresAt = Date.now() + 5000;
+        }
+        if (!state.saveTimer && !state.profileSaveInFlight && !state.profileSaveQueued) {
+          state.profile = res.profile;
+          state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+          state.profileRevision += 1;
+        }
+      }
+      if (!silent) showToast("Đã lưu cấu hình.", "success");
+    } catch (err) {
+      if (isCurrent) unmarkSelfProfileEcho();
+      throw err;
+    }
+    return;
+  }
+
+  // Active-account serialized drain path
   clearTimeout(state.saveTimer);
   state.saveTimer = null;
-  const key = targetKey || state.currentKey;
-  const payload = profileSnapshot || state.profile;
-  if (!key || !payload) return;
-  markSelfProfileEcho();
-  try {
-    const res = await api(`/api/accounts/${encKey(key)}/profile`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-    if (state.currentKey === key) {
-      state.profile = res.profile;
-    }
-    if (!silent) showToast("Đã lưu cấu hình.", "success");
-  } catch (err) {
-    unmarkSelfProfileEcho();
-    throw err;
+  if (!state.currentKey || !state.profile) return;
+  if (state.profileSaveInFlight) {
+    state.profileSaveQueued = true;
+    state.profileSaveQueuedSilent = state.profileSaveQueuedSilent && silent;
+    return state.profileSavePromise;
   }
+
+  state.profileSaveInFlight = true;
+  state.profileSavePromise = (async () => {
+    let firstPass = true;
+    try {
+      while (true) {
+        const runSilent = firstPass ? silent : state.profileSaveQueuedSilent;
+        firstPass = false;
+        state.profileSaveQueued = false;
+        state.profileSaveQueuedSilent = true;
+
+        const key = state.currentKey;
+        const payload = state.profile;
+        const sentRevision = state.profileRevision;
+        if (!key || !payload) break;
+
+        const bodyText = JSON.stringify(payload);
+        markSelfProfileEcho();
+        try {
+          const res = await api(`/api/accounts/${encKey(key)}/profile`, {
+            method: "PUT",
+            body: bodyText,
+          });
+          if (state.pendingSelfProfileUpdates > 0) {
+            state.pendingSelfProfileExpiresAt = Date.now() + 5000;
+          }
+          if (
+            state.currentKey === key &&
+            !state.addingNew &&
+            state.profileRevision === sentRevision &&
+            !state.saveTimer &&
+            !state.profileSaveQueued
+          ) {
+            state.profile = res.profile;
+            state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+          }
+          if (!runSilent) showToast("Đã lưu cấu hình.", "success");
+        } catch (err) {
+          unmarkSelfProfileEcho();
+          throw err;
+        }
+
+        if (!(state.profileSaveQueued && state.currentKey === key && state.profile)) {
+          break;
+        }
+      }
+    } finally {
+      state.profileSaveInFlight = false;
+      state.profileSavePromise = null;
+    }
+  })();
+  return state.profileSavePromise;
 }
 
 function updateRunningButtonsOnly() {
@@ -476,6 +555,7 @@ async function loadAccounts({ keepSelection = true } = {}) {
     const { profile } = await api(`/api/accounts/${encKey(state.currentKey)}/profile`);
     state.profile = profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    state.profileRevision += 1;
     if (!state.selectedBldCityId || state.selectedBldCityId === "main") {
       state.selectedBldCityId = Object.keys(state.profile.building.cities || {}).find((k) => k !== "main") || "";
     }
@@ -486,7 +566,7 @@ async function loadAccounts({ keepSelection = true } = {}) {
 }
 
 async function selectAccount(key) {
-  if (state.saveTimer && state.currentKey && state.profile) {
+  if ((state.saveTimer || state.profileSaveQueued) && state.currentKey && state.profile) {
     const prevKey = state.currentKey;
     const prevProfile = state.profile;
     await saveProfileNow({ silent: true, targetKey: prevKey, profileSnapshot: prevProfile }).catch(() => {});
@@ -496,6 +576,9 @@ async function selectAccount(key) {
   state.addingNew = false;
   state.currentKey = key;
   state.profile = null;
+  state.profileRevision += 1;
+  state.profileSaveQueued = false;
+  state.profileSaveQueuedSilent = true;
   state.currentState = null;
   state.stateByCity = {};
   state.selectedBldCityId = "";
@@ -513,6 +596,7 @@ async function selectAccount(key) {
     if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
     state.profile = profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    state.profileRevision += 1;
     state.selectedBldCityId = Object.keys(state.profile.building.cities || {}).find((k) => k !== "main") || "";
     if (!acc.session_expired) {
       await syncBuildings(state.selectedBldCityId, { silent: true, skipRender: true, reqKey: key, reqSeq });
@@ -532,6 +616,9 @@ async function syncBuildings(cityId = "", { silent = false, skipRender = false, 
   const targetKey = reqKey || state.currentKey;
   const expectedSeq = reqSeq ?? state.selectSeq;
   if (!targetKey) return;
+  if (!skipRender && (!reqKey || reqKey === state.currentKey) && (state.saveTimer || state.profileSaveInFlight)) {
+    await saveProfileNow({ silent: true }).catch(() => {});
+  }
   markSelfProfileEcho();
   try {
     const res = await api(`/api/accounts/${encKey(targetKey)}/sync/buildings`, {
@@ -544,6 +631,7 @@ async function syncBuildings(cityId = "", { silent = false, skipRender = false, 
     }
     state.profile = res.profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    state.profileRevision += 1;
     state.selectedBldCityId = res.city_id;
     state.currentState = res.state;
     state.stateByCity[res.city_id] = res.state;
@@ -561,6 +649,9 @@ async function syncTechnologies({ silent = false, skipRender = false, reqKey = n
   const targetKey = reqKey || state.currentKey;
   const expectedSeq = reqSeq ?? state.selectSeq;
   if (!targetKey) return;
+  if (!skipRender && (!reqKey || reqKey === state.currentKey) && (state.saveTimer || state.profileSaveInFlight)) {
+    await saveProfileNow({ silent: true }).catch(() => {});
+  }
   markSelfProfileEcho();
   try {
     const res = await api(`/api/accounts/${encKey(targetKey)}/sync/technologies`, {
@@ -573,6 +664,7 @@ async function syncTechnologies({ silent = false, skipRender = false, reqKey = n
     }
     state.profile = res.profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    state.profileRevision += 1;
     state.currentState = res.state;
     if (res.state?.city?.id) state.stateByCity[res.state.city.id] = res.state;
     if (!silent) showToast("Đã tải dữ liệu 21 khoa kỹ.", "success");
@@ -645,6 +737,9 @@ function movePlanWithinGroup(plans, btype, copy, delta) {
 function renderInternalTab(root) {
   const prof = state.profile;
   if (!prof) return;
+  const prevCityScroll = root.querySelector("#city-table-wrap")?.scrollTop;
+  const prevBldScroll = root.querySelector("#bld-table-wrap")?.scrollTop;
+  const prevResScroll = root.querySelector("#res-table-wrap")?.scrollTop;
   const bp = prof.building;
   const rp = prof.research;
   rp.plans = ensureAll21TechPlans(rp.plans);
@@ -661,6 +756,18 @@ function renderInternalTab(root) {
   const plans = curCfg.plans || [];
   const bldLevels = state.stateByCity[curCid]?.building_levels || state.currentState?.building_levels || {};
   const techLevels = state.currentState?.tech_levels || {};
+
+  const getBp = () => state.profile?.building;
+  const getRp = () => state.profile?.research;
+  const getCurCfg = () => {
+    const b = getBp();
+    if (!b || !curCid) return null;
+    b.cities = b.cities || {};
+    if (!b.cities[curCid]) {
+      b.cities[curCid] = { enabled: false, name: curCityObj?.title || curCid, plans: [] };
+    }
+    return b.cities[curCid];
+  };
 
   const groups = groupPlansByType(plans);
   let bldRowsHtml = "";
@@ -753,7 +860,7 @@ function renderInternalTab(root) {
 
         <div class="card">
           <div class="card-title">🏰 Danh sách Thành trì</div>
-          <div class="table-wrap" style="max-height:380px;">
+          <div id="city-table-wrap" class="table-wrap" style="max-height:380px;">
             <table>
               <thead><tr><th>Thành</th><th class="center">Xây</th><th class="center">NC</th></tr></thead>
               <tbody>
@@ -802,7 +909,7 @@ function renderInternalTab(root) {
             <button id="btn-bld-up" type="button" class="btn-sm" title="Ưu tiên cao hơn">↑</button>
             <button id="btn-bld-down" type="button" class="btn-sm" title="Ưu tiên thấp hơn">↓</button>
           </div>
-          <div class="table-wrap" style="max-height:300px;">
+          <div id="bld-table-wrap" class="table-wrap" style="max-height:300px;">
             <table>
               <thead><tr><th class="center">Chạy</th><th>Công trình</th><th class="center">Ô (#)</th><th class="center">Cấp HT</th><th class="center">Cấp MT</th></tr></thead>
               <tbody>${bldRowsHtml || `<tr><td colspan="5" class="hint" style="text-align:center;">Bấm "Tải công trình" để nạp danh sách công trình thực tế của thành.</td></tr>`}</tbody>
@@ -824,7 +931,7 @@ function renderInternalTab(root) {
             <label>Cấp MT <input id="res-batch-lvl" class="num-sm" type="number" min="1" max="35" value="10"></label>
             <button id="btn-res-set-all" type="button" class="btn-sm">🌟 Đặt tất cả</button>
           </div>
-          <div class="table-wrap" style="max-height:310px;">
+          <div id="res-table-wrap" class="table-wrap" style="max-height:310px;">
             <table>
               <thead><tr><th class="center">Chạy</th><th>Khoa kỹ</th><th class="center">Cấp HT</th><th class="center">Cấp MT</th><th class="center">Ưu tiên</th></tr></thead>
               <tbody>${techRowsHtml}</tbody>
@@ -834,6 +941,11 @@ function renderInternalTab(root) {
       </div>
     </div>`;
 
+  // Restore table scroll positions after re-render
+  if (prevCityScroll !== undefined && $("city-table-wrap")) $("city-table-wrap").scrollTop = prevCityScroll;
+  if (prevBldScroll !== undefined && $("bld-table-wrap")) $("bld-table-wrap").scrollTop = prevBldScroll;
+  if (prevResScroll !== undefined && $("res-table-wrap")) $("res-table-wrap").scrollTop = prevResScroll;
+
   // Bind controls
   $("btn-tgl-bld").onclick = () => toggleTask("building");
   $("btn-tgl-res").onclick = () => toggleTask("research");
@@ -841,15 +953,20 @@ function renderInternalTab(root) {
   $("btn-sync-res").onclick = () => syncTechnologies();
 
   $("btn-cities-all").onclick = () => {
+    const liveBp = getBp();
+    if (!liveBp) return;
+    liveBp.cities = liveBp.cities || {};
     for (const c of cities) {
-      bp.cities[c.id] = bp.cities[c.id] || { enabled: false, name: c.title, plans: [] };
-      bp.cities[c.id].enabled = true;
+      liveBp.cities[c.id] = liveBp.cities[c.id] || { enabled: false, name: c.title, plans: [] };
+      liveBp.cities[c.id].enabled = true;
     }
     scheduleProfileSave();
     renderInternalTab(root);
   };
   $("btn-cities-none").onclick = () => {
-    for (const cfg of Object.values(bp.cities)) cfg.enabled = false;
+    const liveBp = getBp();
+    if (!liveBp) return;
+    for (const cfg of Object.values(liveBp.cities || {})) cfg.enabled = false;
     scheduleProfileSave();
     renderInternalTab(root);
   };
@@ -870,16 +987,21 @@ function renderInternalTab(root) {
   });
   root.querySelectorAll(".city-bld-chk").forEach((chk) => {
     chk.onchange = () => {
+      const liveBp = getBp();
+      if (!liveBp) return;
       const cid = chk.dataset.cid;
-      bp.cities[cid] = bp.cities[cid] || { enabled: false, name: cid, plans: [] };
-      bp.cities[cid].enabled = chk.checked;
+      liveBp.cities = liveBp.cities || {};
+      liveBp.cities[cid] = liveBp.cities[cid] || { enabled: false, name: cid, plans: [] };
+      liveBp.cities[cid].enabled = chk.checked;
       scheduleProfileSave();
     };
   });
   root.querySelectorAll(".city-nc-rad").forEach((rad) => {
     rad.onchange = () => {
       if (rad.checked) {
-        rp.city_id = rad.dataset.cid;
+        const liveRp = getRp();
+        if (!liveRp) return;
+        liveRp.city_id = rad.dataset.cid;
         scheduleProfileSave();
         syncTechnologies({ silent: true });
       }
@@ -888,14 +1010,16 @@ function renderInternalTab(root) {
 
   // Building options
   const syncBldOpts = () => {
-    bp.even_upgrade = $("bld-even").checked;
-    bp.use_queue = $("bld-queue").checked;
-    bp.auto_speedup = $("bld-speedup").checked;
-    bp.speedup_mode = $("bld-speedup-mode").value;
-    bp.auto_civic_aid = $("bld-civic").checked;
-    bp.civic_aid_id = $("bld-civic-id").value;
-    bp.civic_aid_anger_threshold = Math.max(1, Math.min(100, Number($("bld-anger").value || 20)));
-    bp.interval_seconds = Math.max(3, Number($("bld-interval").value || 20));
+    const liveBp = getBp();
+    if (!liveBp) return;
+    liveBp.even_upgrade = $("bld-even").checked;
+    liveBp.use_queue = $("bld-queue").checked;
+    liveBp.auto_speedup = $("bld-speedup").checked;
+    liveBp.speedup_mode = $("bld-speedup-mode").value;
+    liveBp.auto_civic_aid = $("bld-civic").checked;
+    liveBp.civic_aid_id = $("bld-civic-id").value;
+    liveBp.civic_aid_anger_threshold = Math.max(1, Math.min(100, Number($("bld-anger").value || 20)));
+    liveBp.interval_seconds = Math.max(3, Number($("bld-interval").value || 20));
     scheduleProfileSave();
   };
   ["bld-even", "bld-queue", "bld-speedup", "bld-speedup-mode", "bld-civic", "bld-civic-id", "bld-anger", "bld-interval"].forEach(
@@ -904,37 +1028,49 @@ function renderInternalTab(root) {
 
   // Building batch actions
   $("btn-bld-all").onclick = () => {
-    curCfg.plans.forEach((p) => (p.enabled = true));
+    const cfg = getCurCfg();
+    if (!cfg) return;
+    cfg.plans.forEach((p) => (p.enabled = true));
     scheduleProfileSave();
     renderInternalTab(root);
   };
   $("btn-bld-none").onclick = () => {
-    curCfg.plans.forEach((p) => (p.enabled = false));
+    const cfg = getCurCfg();
+    if (!cfg) return;
+    cfg.plans.forEach((p) => (p.enabled = false));
     scheduleProfileSave();
     renderInternalTab(root);
   };
   $("btn-bld-set-all").onclick = () => {
+    const cfg = getCurCfg();
+    if (!cfg) return;
     const lv = Math.max(1, Math.min(35, Number($("bld-batch-lvl").value || 10)));
-    curCfg.plans.forEach((p) => (p.target_level = lv));
+    cfg.plans.forEach((p) => (p.target_level = lv));
     scheduleProfileSave();
     renderInternalTab(root);
   };
   const moveSelectedBld = (delta) => {
     if (!state.selectedBldKey) return showToast("Hãy chọn một dòng công trình hoặc nhóm để đổi thứ tự.");
+    const cfg = getCurCfg();
+    if (!cfg) return;
+    let nextPlans = cfg.plans;
     if (state.selectedBldKey.startsWith("group:")) {
       const btype = state.selectedBldKey.slice(6);
-      curCfg.plans = moveGroupInPlans(curCfg.plans, btype, delta);
+      nextPlans = moveGroupInPlans(cfg.plans, btype, delta);
     } else if (state.selectedBldKey.startsWith("plan:")) {
       const [, btype, copyStr] = state.selectedBldKey.split(":");
-      const grp = curCfg.plans.filter((p) => p.type === btype);
+      const grp = cfg.plans.filter((p) => p.type === btype);
       if (grp.length === 1) {
-        curCfg.plans = moveGroupInPlans(curCfg.plans, btype, delta);
+        nextPlans = moveGroupInPlans(cfg.plans, btype, delta);
       } else {
-        curCfg.plans = movePlanWithinGroup(curCfg.plans, btype, Number(copyStr), delta);
+        nextPlans = movePlanWithinGroup(cfg.plans, btype, Number(copyStr), delta);
       }
     }
+    if (nextPlans === cfg.plans) return;
+    cfg.plans = nextPlans;
     scheduleProfileSave();
     renderInternalTab(root);
+    root.querySelector(".bld-row.selected, .group-row.selected")?.scrollIntoView({ block: "nearest" });
   };
   $("btn-bld-up").onclick = () => moveSelectedBld(-1);
   $("btn-bld-down").onclick = () => moveSelectedBld(1);
@@ -958,34 +1094,42 @@ function renderInternalTab(root) {
   });
   root.querySelectorAll(".bld-grp-chk").forEach((chk) => {
     chk.onchange = () => {
+      const cfg = getCurCfg();
+      if (!cfg) return;
       const t = chk.dataset.type;
-      curCfg.plans.filter((p) => p.type === t).forEach((p) => (p.enabled = chk.checked));
+      cfg.plans.filter((p) => p.type === t).forEach((p) => (p.enabled = chk.checked));
       scheduleProfileSave();
       renderInternalTab(root);
     };
   });
   root.querySelectorAll(".bld-grp-tgt").forEach((inp) => {
     inp.onchange = () => {
+      const cfg = getCurCfg();
+      if (!cfg) return;
       const lv = Math.max(1, Math.min(35, Number(inp.value || 1)));
       inp.value = String(lv);
       const t = inp.dataset.type;
-      curCfg.plans.filter((p) => p.type === t).forEach((p) => (p.target_level = lv));
+      cfg.plans.filter((p) => p.type === t).forEach((p) => (p.target_level = lv));
       scheduleProfileSave();
       if (state.expandedBldGroups.has(t)) renderInternalTab(root);
     };
   });
   root.querySelectorAll(".bld-chk").forEach((chk) => {
     chk.onchange = () => {
-      const p = curCfg.plans.find((x) => x.type === chk.dataset.type && Number(x.copy) === Number(chk.dataset.copy));
+      const cfg = getCurCfg();
+      if (!cfg) return;
+      const p = cfg.plans.find((x) => x.type === chk.dataset.type && Number(x.copy) === Number(chk.dataset.copy));
       if (p) p.enabled = chk.checked;
       scheduleProfileSave();
     };
   });
   root.querySelectorAll(".bld-tgt").forEach((inp) => {
     inp.onchange = () => {
+      const cfg = getCurCfg();
+      if (!cfg) return;
       const lv = Math.max(1, Math.min(35, Number(inp.value || 1)));
       inp.value = String(lv);
-      const p = curCfg.plans.find((x) => x.type === inp.dataset.type && Number(x.copy) === Number(inp.dataset.copy));
+      const p = cfg.plans.find((x) => x.type === inp.dataset.type && Number(x.copy) === Number(inp.dataset.copy));
       if (p) p.target_level = lv;
       scheduleProfileSave();
       const row = inp.closest("tr");
@@ -996,62 +1140,78 @@ function renderInternalTab(root) {
 
   // Research controls
   const syncResOpts = () => {
-    rp.even_research = $("res-even").checked;
-    rp.use_queue = $("res-queue").checked;
-    rp.interval_seconds = Math.max(3, Number($("res-interval").value || 25));
+    const liveRp = getRp();
+    if (!liveRp) return;
+    liveRp.even_research = $("res-even").checked;
+    liveRp.use_queue = $("res-queue").checked;
+    liveRp.interval_seconds = Math.max(3, Number($("res-interval").value || 25));
     scheduleProfileSave();
   };
   ["res-even", "res-queue", "res-interval"].forEach((id) => ($(id).onchange = syncResOpts));
   $("btn-res-all").onclick = () => {
-    rp.plans.forEach((p) => (p.enabled = true));
+    const liveRp = getRp();
+    if (!liveRp) return;
+    liveRp.plans.forEach((p) => (p.enabled = true));
     scheduleProfileSave();
     renderInternalTab(root);
   };
   $("btn-res-none").onclick = () => {
-    rp.plans.forEach((p) => (p.enabled = false));
+    const liveRp = getRp();
+    if (!liveRp) return;
+    liveRp.plans.forEach((p) => (p.enabled = false));
     scheduleProfileSave();
     renderInternalTab(root);
   };
   $("btn-res-set-all").onclick = () => {
+    const liveRp = getRp();
+    if (!liveRp) return;
     const lv = Math.max(1, Math.min(35, Number($("res-batch-lvl").value || 10)));
-    rp.plans.forEach((p) => (p.target_level = lv));
+    liveRp.plans.forEach((p) => (p.target_level = lv));
     scheduleProfileSave();
     renderInternalTab(root);
   };
   root.querySelectorAll(".res-chk").forEach((chk) => {
     chk.onchange = () => {
-      rp.plans[Number(chk.dataset.idx)].enabled = chk.checked;
+      const liveRp = getRp();
+      if (!liveRp) return;
+      liveRp.plans[Number(chk.dataset.idx)].enabled = chk.checked;
       scheduleProfileSave();
     };
   });
   root.querySelectorAll(".res-tgt").forEach((inp) => {
     inp.onchange = () => {
+      const liveRp = getRp();
+      if (!liveRp) return;
       const idx = Number(inp.dataset.idx);
       const lv = Math.max(1, Math.min(35, Number(inp.value || 1)));
       inp.value = String(lv);
-      rp.plans[idx].target_level = lv;
+      liveRp.plans[idx].target_level = lv;
       scheduleProfileSave();
       const row = inp.closest("tr");
-      const curLv = techLevels[rp.plans[idx].subject];
+      const curLv = techLevels[liveRp.plans[idx].subject];
       if (row && curLv !== undefined) row.classList.toggle("row-done", curLv >= lv);
     };
   });
   root.querySelectorAll(".res-up").forEach((btn) => {
     btn.onclick = () => {
+      const liveRp = getRp();
+      if (!liveRp) return;
       const idx = Number(btn.dataset.idx);
       if (idx <= 0) return;
-      const [item] = rp.plans.splice(idx, 1);
-      rp.plans.splice(idx - 1, 0, item);
+      const [item] = liveRp.plans.splice(idx, 1);
+      liveRp.plans.splice(idx - 1, 0, item);
       scheduleProfileSave();
       renderInternalTab(root);
     };
   });
   root.querySelectorAll(".res-down").forEach((btn) => {
     btn.onclick = () => {
+      const liveRp = getRp();
+      if (!liveRp) return;
       const idx = Number(btn.dataset.idx);
-      if (idx >= rp.plans.length - 1) return;
-      const [item] = rp.plans.splice(idx, 1);
-      rp.plans.splice(idx + 1, 0, item);
+      if (idx >= liveRp.plans.length - 1) return;
+      const [item] = liveRp.plans.splice(idx, 1);
+      liveRp.plans.splice(idx + 1, 0, item);
       scheduleProfileSave();
       renderInternalTab(root);
     };
@@ -1150,17 +1310,20 @@ function renderThaoPhatTab(root) {
       <pre id="log-thaophat" class="log-box">Đang tải nhật ký...</pre>
     </div>`;
 
+  const getTp = () => state.profile?.thao_phat;
   const syncTp = () => {
-    tp.city_id = $("tp-city").value;
-    tp.camp_id = $("tp-camp").value;
-    tp.stage_mode = $("tp-stage-mode").value;
-    tp.stage_level = Math.max(1, Math.min(500, Number($("tp-stage").value || 1)));
-    tp.max_runs = Math.max(0, Number($("tp-max-runs").value || 0));
-    tp.min_morale = Math.max(20, Math.min(100, Number($("tp-min-morale").value || 20)));
-    tp.auto_train_morale = $("tp-train").checked;
-    tp.train_morale_goal = Number($("tp-train-goal").value || 0);
-    tp.interval_seconds = Math.max(2, Number($("tp-interval").value || 10));
-    tp.army_ids = Array.from(root.querySelectorAll(".tp-army-chk:checked")).map((c) => c.value);
+    const liveTp = getTp();
+    if (!liveTp) return;
+    liveTp.city_id = $("tp-city").value;
+    liveTp.camp_id = $("tp-camp").value;
+    liveTp.stage_mode = $("tp-stage-mode").value;
+    liveTp.stage_level = Math.max(1, Math.min(500, Number($("tp-stage").value || 1)));
+    liveTp.max_runs = Math.max(0, Number($("tp-max-runs").value || 0));
+    liveTp.min_morale = Math.max(20, Math.min(100, Number($("tp-min-morale").value || 20)));
+    liveTp.auto_train_morale = $("tp-train").checked;
+    liveTp.train_morale_goal = Number($("tp-train-goal").value || 0);
+    liveTp.interval_seconds = Math.max(2, Number($("tp-interval").value || 10));
+    liveTp.army_ids = Array.from(root.querySelectorAll(".tp-army-chk:checked")).map((c) => c.value);
     scheduleProfileSave();
   };
   ["tp-city", "tp-camp", "tp-stage-mode", "tp-stage", "tp-max-runs", "tp-min-morale", "tp-train", "tp-train-goal", "tp-interval"].forEach(
@@ -1175,7 +1338,8 @@ function renderThaoPhatTab(root) {
   $("btn-tp-refresh").onclick = () => refreshActiveState();
   $("btn-tp-train-now").onclick = async () => {
     syncTp();
-    if (!tp.army_ids || !tp.army_ids.length) {
+    const liveTp = getTp();
+    if (!liveTp?.army_ids || !liveTp.army_ids.length) {
       showToast("Chưa chọn đội quân nào — hãy tick ít nhất 1 đội trong danh sách.", "error");
       return;
     }
@@ -1185,9 +1349,9 @@ function renderThaoPhatTab(root) {
       const res = await api(`/api/accounts/${encKey(state.currentKey)}/thaophat/train-morale`, {
         method: "POST",
         body: JSON.stringify({
-          army_ids: tp.army_ids,
-          train_morale_goal: tp.train_morale_goal,
-          city_id: tp.city_id,
+          army_ids: liveTp.army_ids,
+          train_morale_goal: liveTp.train_morale_goal,
+          city_id: liveTp.city_id,
         }),
       });
       if (res.state) {
@@ -1282,15 +1446,18 @@ function renderBattleTab(root) {
       <pre id="log-battle" class="log-box">Đang tải nhật ký...</pre>
     </div>`;
 
+  const getBt = () => state.profile?.battle;
   const syncBt = () => {
+    const liveBt = getBt();
+    if (!liveBt) return;
     const rawRet = $("bt-retreat").value.trim();
-    bt.target_mode = $("bt-target-mode").value;
-    bt.auto_counter_formation = $("bt-counter").checked;
-    bt.formation = $("bt-formation").value;
-    bt.tactic = $("bt-tactic").value;
-    bt.use_advisor_plan = $("bt-plan").value;
-    bt.retreat_below = rawRet === "" ? null : Math.max(0, Math.min(90, Number(rawRet)));
-    bt.interval_seconds = Math.max(2, Math.min(120, Number($("bt-interval").value || 3)));
+    liveBt.target_mode = $("bt-target-mode").value;
+    liveBt.auto_counter_formation = $("bt-counter").checked;
+    liveBt.formation = $("bt-formation").value;
+    liveBt.tactic = $("bt-tactic").value;
+    liveBt.use_advisor_plan = $("bt-plan").value;
+    liveBt.retreat_below = rawRet === "" ? null : Math.max(0, Math.min(90, Number(rawRet)));
+    liveBt.interval_seconds = Math.max(2, Math.min(120, Number($("bt-interval").value || 3)));
     scheduleProfileSave();
     refreshBattleLive();
   };
@@ -1619,8 +1786,12 @@ function renderArenaTab(root) {
       <pre id="log-arena" class="log-box">Đang tải nhật ký...</pre>
     </div>`;
 
+  const getAp = () => state.profile?.arena;
   const updateTotalBadge = () => {
-    const t = ap.groups.reduce((acc, g) => acc + Math.max(0, Number(g.count || 0)), 0);
+    const liveAp = getAp();
+    if (!liveAp) return;
+    const liveGroups = _arenaEnsureGroups(liveAp);
+    const t = liveGroups.reduce((acc, g) => acc + Math.max(0, Number(g.count || 0)), 0);
     const bad = t <= 0 || t > maxTroops;
     const badge = $("ar-total-badge");
     const warn = $("ar-lineup-warn");
@@ -1635,27 +1806,30 @@ function renderArenaTab(root) {
   };
 
   const syncAp = () => {
-    ap.city_id = $("ar-city").value;
-    ap.auto_register = $("ar-auto-reg").checked;
-    ap.session_filter = $("ar-session").value;
-    ap.interval_seconds = Math.max(2, Math.min(300, Number($("ar-interval").value || 15)));
+    const liveAp = getAp();
+    if (!liveAp) return;
+    const liveGroups = _arenaEnsureGroups(liveAp);
+    liveAp.city_id = $("ar-city").value;
+    liveAp.auto_register = $("ar-auto-reg").checked;
+    liveAp.session_filter = $("ar-session").value;
+    liveAp.interval_seconds = Math.max(2, Math.min(300, Number($("ar-interval").value || 15)));
     const wSel = $("ar-warrior");
-    ap.warrior_id = wSel.value;
-    ap.warrior_name = wSel.selectedOptions[0]?.dataset?.name || (ap.warrior_id ? ap.warrior_name : "");
+    liveAp.warrior_id = wSel.value;
+    liveAp.warrior_name = wSel.selectedOptions[0]?.dataset?.name || (liveAp.warrior_id ? liveAp.warrior_name : "");
     const sSel = $("ar-scholar");
-    ap.scholar_id = sSel.value;
-    ap.scholar_name = sSel.selectedOptions[0]?.dataset?.name || (ap.scholar_id ? ap.scholar_name : "");
-    ap.formation = $("ar-fmt").value;
-    ap.tactic = $("ar-tactic").value;
-    ap.default_plan = $("ar-def-plan").value;
-    ap.use_advisor_plan = $("ar-adv-plan").value;
-    ap.auto_counter_formation = $("ar-counter").checked;
+    liveAp.scholar_id = sSel.value;
+    liveAp.scholar_name = sSel.selectedOptions[0]?.dataset?.name || (liveAp.scholar_id ? liveAp.scholar_name : "");
+    liveAp.formation = $("ar-fmt").value;
+    liveAp.tactic = $("ar-tactic").value;
+    liveAp.default_plan = $("ar-def-plan").value;
+    liveAp.use_advisor_plan = $("ar-adv-plan").value;
+    liveAp.auto_counter_formation = $("ar-counter").checked;
     root.querySelectorAll(".ar-count").forEach((inp) => {
-      const grp = ap.groups.find((g) => g.kind === inp.dataset.kind);
+      const grp = liveGroups.find((g) => g.kind === inp.dataset.kind);
       if (grp) grp.count = Math.max(0, Math.min(maxTroops, Math.floor(Number(inp.value || 0))));
     });
     root.querySelectorAll(".ar-gear").forEach((sel) => {
-      const grp = ap.groups.find((g) => g.kind === sel.dataset.kind);
+      const grp = liveGroups.find((g) => g.kind === sel.dataset.kind);
       if (grp && grp.kind !== "siege") {
         grp.gear[Number(sel.dataset.slot)] = sel.value || null;
       }
@@ -1669,7 +1843,7 @@ function renderArenaTab(root) {
   );
   $("ar-city").onchange = async () => {
     syncAp();
-    await refreshArenaData(ap.city_id);
+    await refreshArenaData(getAp()?.city_id || "");
     renderActiveTab();
   };
   root.querySelectorAll(".ar-count").forEach((inp) => {
@@ -1679,10 +1853,13 @@ function renderArenaTab(root) {
   root.querySelectorAll(".ar-gear").forEach((sel) => (sel.onchange = syncAp));
   root.querySelectorAll(".ar-fill").forEach((btn) => {
     btn.onclick = () => {
+      const liveAp = getAp();
+      if (!liveAp) return;
+      const liveGroups = _arenaEnsureGroups(liveAp);
       const kind = btn.dataset.kind;
-      const grp = ap.groups.find((g) => g.kind === kind);
+      const grp = liveGroups.find((g) => g.kind === kind);
       if (!grp) return;
-      const others = ap.groups.reduce((acc, g) => acc + (g.kind === kind ? 0 : Math.max(0, Number(g.count || 0))), 0);
+      const others = liveGroups.reduce((acc, g) => acc + (g.kind === kind ? 0 : Math.max(0, Number(g.count || 0))), 0);
       grp.count = Math.max(0, maxTroops - others);
       const inp = root.querySelector(`.ar-count[data-kind="${kind}"]`);
       if (inp) inp.value = String(grp.count);
@@ -1691,25 +1868,29 @@ function renderArenaTab(root) {
     };
   });
   $("btn-ar-clear").onclick = () => {
-    ap.groups.forEach((g) => (g.count = 0));
+    const liveAp = getAp();
+    if (!liveAp) return;
+    _arenaEnsureGroups(liveAp).forEach((g) => (g.count = 0));
     root.querySelectorAll(".ar-count").forEach((inp) => (inp.value = "0"));
     updateTotalBadge();
     scheduleProfileSave();
   };
   $("btn-ar-refresh").onclick = async () => {
-    await refreshArenaData(ap.city_id);
+    await refreshArenaData(getAp()?.city_id || "");
     renderActiveTab();
   };
   $("btn-ar-join").onclick = async () => {
     syncAp();
+    const liveAp = getAp();
+    if (!liveAp) return;
     try {
       await saveProfileNow({ silent: true });
       const res = await api(`/api/accounts/${encKey(state.currentKey)}/arena/join`, {
         method: "POST",
         body: JSON.stringify({
-          warrior_id: ap.warrior_id,
-          scholar_id: ap.scholar_id,
-          city_id: ap.city_id,
+          warrior_id: liveAp.warrior_id,
+          scholar_id: liveAp.scholar_id,
+          city_id: liveAp.city_id,
           auto_save_lineup: true,
         }),
       });
@@ -1722,11 +1903,13 @@ function renderArenaTab(root) {
   };
   $("btn-ar-save").onclick = async () => {
     syncAp();
+    const liveAp = getAp();
+    if (!liveAp) return;
     try {
       await saveProfileNow({ silent: true });
       const res = await api(`/api/accounts/${encKey(state.currentKey)}/arena/save`, {
         method: "POST",
-        body: JSON.stringify({ city_id: ap.city_id }),
+        body: JSON.stringify({ city_id: liveAp.city_id }),
       });
       state.arenaData = res.arena || null;
       showToast("Đã lưu biên chế Lôi Đài!", "success");
@@ -1740,7 +1923,7 @@ function renderArenaTab(root) {
     try {
       const res = await api(`/api/accounts/${encKey(state.currentKey)}/arena/withdraw`, {
         method: "POST",
-        body: JSON.stringify({ city_id: ap.city_id }),
+        body: JSON.stringify({ city_id: getAp()?.city_id || "" }),
       });
       state.arenaData = res.arena || null;
       showToast("Đã rút đăng ký Lôi Đài.", "info");
@@ -2155,7 +2338,7 @@ function bindEvents() {
 
   $("btn-mobile-menu").onclick = () => $("sidebar").classList.toggle("open");
   $("btn-add-account").onclick = async () => {
-    if (state.saveTimer && state.currentKey && state.profile) {
+    if ((state.saveTimer || state.profileSaveQueued) && state.currentKey && state.profile) {
       const prevKey = state.currentKey;
       const prevProfile = state.profile;
       await saveProfileNow({ silent: true, targetKey: prevKey, profileSnapshot: prevProfile }).catch(() => {});
@@ -2163,6 +2346,9 @@ function bindEvents() {
     state.selectSeq += 1;
     state.addingNew = true;
     state.profile = null;
+    state.profileRevision += 1;
+    state.profileSaveQueued = false;
+    state.profileSaveQueuedSilent = true;
     state.currentState = null;
     state.stateByCity = {};
     renderSidebar();
@@ -2215,9 +2401,12 @@ function bindEvents() {
     if (!state.currentKey) return;
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
+    state.profileSaveQueued = false;
+    state.profileSaveQueuedSilent = true;
     state.selectSeq += 1;
     await api(`/api/accounts/${encKey(state.currentKey)}/logout`, { method: "POST" });
     state.profile = null;
+    state.profileRevision += 1;
     state.currentState = null;
     state.stateByCity = {};
     showToast("Đã đăng xuất.");
@@ -2238,6 +2427,7 @@ function bindEvents() {
       });
       state.profile = res.profile;
       state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+      state.profileRevision += 1;
       syncSessionHeaderControls();
       renderActiveTab();
       showToast("Đã nạp hồ sơ JSON.", "success");
@@ -2407,10 +2597,14 @@ async function handleWsEvent(msg) {
         unmarkSelfProfileEcho();
         return;
       }
+      if (state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued) {
+        return;
+      }
       state.pendingSelfProfileUpdates = 0;
       state.pendingSelfProfileExpiresAt = 0;
       state.profile = payload;
       state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+      state.profileRevision += 1;
       syncSessionHeaderControls();
       if (!isEditingInTabContent()) {
         renderActiveTab();
