@@ -732,6 +732,8 @@ class DThienHaApp(tk.Tk):
     def _build_tab_overview(self, nb: ttk.Notebook) -> None:
         tab = tk.Frame(nb, bg=BG)
         nb.add(tab, text="🏰 Tổng Quan & Quân Đội")
+        self._tab_overview = tab
+        nb.hide(tab)
 
         f_res = ttk.LabelFrame(tab, text="💰 Tài nguyên & Dân sinh", style="Card.TLabelframe")
         f_res.pack(fill="x", padx=8, pady=(8, 6))

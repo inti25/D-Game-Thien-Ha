@@ -367,7 +367,7 @@ def test_web_api_sync_export_clear_logs_and_no_global_start_all(tmp_path):
     assert "btn-stop-all" not in html
     assert "Nội Chính &amp; Nghiên Cứu" in html
     assert "Thảo Phạt" in html
-    assert "Tổng Quan &amp; Quân Đội" in html
+    assert 'class="tab-btn hidden" data-tab="overview" type="button" hidden' in html
     assert "Nhật ký" in html
 
     acc = client.post("/api/accounts", json={"username": "quilia", "server_id": "S1"}).json()["account"]

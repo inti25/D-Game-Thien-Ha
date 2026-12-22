@@ -18,6 +18,10 @@ Sau khi có phiên đăng nhập, các endpoint gameplay `/api/*` không có CAP
 ```bash
 pip install -e ".[web,dev]"
 ```
+Hoặc
+```bash
+pip install --no-cache-dir -e ".[web]"
+```
 
 ### CLI
 ```bash
@@ -41,9 +45,15 @@ dthienha run
 ```
 
 ### Web Dashboard
+
 ```bash
 dthienha-web --host 127.0.0.1 --port 8080
 ```
+
+```bash
+python DThienHaWeb.py --host 0.0.0.0 --port ${PORT:-8080}
+```
+
 Mở `http://127.0.0.1:8080`.
 
 ### Desktop GUI (Tkinter)

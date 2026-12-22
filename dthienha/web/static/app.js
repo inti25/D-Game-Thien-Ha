@@ -1292,6 +1292,7 @@ async function loadLogsInto(elementId, channel = "") {
 }
 
 function renderActiveTab() {
+  if (state.activeTab === "overview") state.activeTab = "internal";
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
   });
@@ -1300,7 +1301,6 @@ function renderActiveTab() {
   if (state.activeTab === "internal") renderInternalTab(root);
   else if (state.activeTab === "thaophat") renderThaoPhatTab(root);
   else if (state.activeTab === "battle") renderBattleTab(root);
-  else if (state.activeTab === "overview") renderOverviewTab(root);
   else renderLogsTab(root);
 }
 
