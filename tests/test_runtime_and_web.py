@@ -1064,3 +1064,48 @@ def test_web_military_endpoints_and_runtime_prune(tmp_path):
     assert r.status_code == 200
     assert "a1" not in sess.profile.thao_phat.army_ids
     assert "a1" not in sess.profile.thao_phat.squad_targets
+
+    # Verify catalogs include welfare & refill_modes, and apply-shared endpoint works
+    cats = client.get("/api/catalogs").json()
+    assert cats["tasks"]["welfare"] == "Phúc lợi"
+    assert cats["refill_modes"] == {"per_squad": "Theo từng đội", "shared": "Biên chế chung"}
+
+    gw.state["services"]["military"]["recruits"] = [
+        {"id": "infantry", "name": "Bộ binh", "count": 500},
+        {"id": "cavalry", "name": "Kỵ binh", "count": 500},
+        {"id": "archery", "name": "Cung thủ", "count": 500},
+    ]
+    r_sh = client.post(
+        f"/api/accounts/{enc}/thaophat/apply-shared",
+        json={"army_ids": ["a2"], "shared_targets": {"infantry": 100, "cavalry": 50, "archery": 50}},
+    )
+    assert r_sh.status_code == 200
+    assert len(r_sh.json()["refilled"]) == 1
+    assert gw.calls[-1][0] == "save-army"
+    assert gw.calls[-1][1] == "a2"
+
+    # Mixed idle + busy squad: skipped busy squad MUST still be logged in thaophat logs
+    gw.state["services"]["military"]["armies"].append(
+        {
+            "id": "a_busy",
+            "officer": "vo3",
+            "officerTitle": "Triệu Vân",
+            "status": "training",
+            "stationed": True,
+            "units": 20,
+            "load": 20,
+            "capacity": 2000,
+            "morale": 40,
+            "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 20, "gear": [None, None, None]}],
+        }
+    )
+    sess.clear_logs("thaophat")
+    r_mix = client.post(
+        f"/api/accounts/{enc}/thaophat/apply-shared",
+        json={"army_ids": ["a2", "a_busy"], "shared_targets": {"infantry": 200, "cavalry": 50, "archery": 50}},
+    )
+    assert r_mix.status_code == 200
+    assert len(r_mix.json()["refilled"]) == 1
+    tp_logs = " ".join(item["message"] for item in sess.get_logs(channel="thaophat"))
+    assert "Triệu Vân" in tp_logs
+    assert "đang luyện sĩ khí" in tp_logs

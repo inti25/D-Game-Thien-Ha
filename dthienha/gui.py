@@ -31,6 +31,7 @@ from .catalog import (
     GEAR_CATALOG,
     GEAR_TIER_ROMAN,
     LOG_CHANNEL_LABELS,
+    REFILL_MODES,
     RESOURCE_LABELS,
     SPEED_BUILD_MODES,
     STAGE_MODES,
@@ -47,7 +48,7 @@ from .catalog import (
     WORKSHOP_LABELS,
 )
 from .gateway import GatewayError
-from .military import calc_gear_limited_troop_cap, evaluate_transfer
+from .military import calc_gear_limited_troop_cap, evaluate_transfer, resolve_shared_squad_plan
 from .paths import browser_profile_dir, ephemeral_browser_profile_dir
 from .profile import (
     BuildingCityConfig,
@@ -422,9 +423,17 @@ class DThienHaApp(tk.Tk):
         self.btn_tgl_res = ttk.Button(f_ctrl, text="▶️ Bắt đầu Nghiên cứu", style="Success.TButton", command=lambda: self._toggle_task("research"))
         self.btn_tgl_res.pack(fill="x", padx=6, pady=3)
         c_row = tk.Frame(f_ctrl, bg=CARD)
-        c_row.pack(fill="x", padx=6, pady=(3, 6))
+        c_row.pack(fill="x", padx=6, pady=(3, 4))
         ttk.Button(c_row, text="☑ Chọn hết thành", style="Action.TButton", command=lambda: self._set_all_cities_enabled(True)).pack(side="left", fill="x", expand=True, padx=(0, 2))
         ttk.Button(c_row, text="☐ Bỏ hết", style="Action.TButton", command=lambda: self._set_all_cities_enabled(False)).pack(side="left", fill="x", expand=True, padx=(2, 0))
+
+        self.var_wf_stipend = tk.BooleanVar(value=True)
+        self.var_wf_online = tk.BooleanVar(value=True)
+        wf_row = tk.Frame(f_ctrl, bg=CARD)
+        wf_row.pack(fill="x", padx=6, pady=(2, 6))
+        tk.Label(wf_row, text="🎁 Phúc lợi:", bg=CARD, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        ttk.Checkbutton(wf_row, text="Bổng lộc", variable=self.var_wf_stipend, command=self._schedule_auto_save).pack(side="left", padx=(0, 6))
+        ttk.Checkbutton(wf_row, text="Quà Online", variable=self.var_wf_online, command=self._schedule_auto_save).pack(side="left")
 
         f_cities = ttk.LabelFrame(col_l, text="🏰 Danh sách Thành trì", style="Card.TLabelframe")
         f_cities.pack(fill="both", expand=True)
@@ -753,6 +762,9 @@ class DThienHaApp(tk.Tk):
         self.var_tp_auto_recruit = tk.BooleanVar(value=False)
         self.var_tp_rsv_pop = tk.IntVar(value=0)
         self.var_tp_rsv_gold = tk.IntVar(value=0)
+        self.var_tp_shared_inf = tk.IntVar(value=0)
+        self.var_tp_shared_cav = tk.IntVar(value=0)
+        self.var_tp_shared_arc = tk.IntVar(value=0)
 
         grid = tk.Frame(f_cfg, bg=CARD)
         grid.pack(fill="x", padx=8, pady=6)
@@ -815,6 +827,29 @@ class DThienHaApp(tk.Tk):
         ttk.Spinbox(act2, from_=0, to=9999999, textvariable=self.var_tp_rsv_pop, width=8, command=self._schedule_auto_save).pack(side="left")
         tk.Label(act2, text="Dự trữ Vàng:", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
         ttk.Spinbox(act2, from_=0, to=999999999, textvariable=self.var_tp_rsv_gold, width=10, command=self._schedule_auto_save).pack(side="left")
+
+        act3 = tk.Frame(f_cfg, bg=CARD)
+        act3.pack(fill="x", padx=8, pady=(0, 6))
+        tk.Label(act3, text="Chế độ định mức:", bg=CARD, fg=MUTED).pack(side="left")
+        self.cb_tp_refill_mode = _LabeledCombobox(
+            act3,
+            REFILL_MODES,
+            initial_key="per_squad",
+            width=16,
+            on_change=self._on_tp_shared_changed,
+        )
+        self.cb_tp_refill_mode.widget.pack(side="left", padx=(4, 10))
+        for lbl_txt, var_obj in (
+            ("Bộ:", self.var_tp_shared_inf),
+            ("Kỵ:", self.var_tp_shared_cav),
+            ("Cung:", self.var_tp_shared_arc),
+        ):
+            var_obj.trace_add("write", self._on_tp_shared_changed)
+            tk.Label(act3, text=lbl_txt, bg=CARD, fg=MUTED).pack(side="left")
+            sp_sh = ttk.Spinbox(act3, from_=0, to=9999999, textvariable=var_obj, width=8, command=self._on_tp_shared_changed)
+            sp_sh.pack(side="left", padx=(2, 8))
+            sp_sh.bind("<FocusOut>", lambda _e: self._schedule_auto_save())
+        ttk.Button(act3, text="📋 Áp dụng biên chế chung", style="Primary.TButton", command=self._on_apply_shared_tp_targets).pack(side="left")
 
         f_armies = ttk.LabelFrame(tab, text="🛡️ Đội quân & Biên chế Quân đội", style="Card.TLabelframe")
         f_armies.pack(fill="x", padx=8, pady=4)
@@ -1436,7 +1471,15 @@ class DThienHaApp(tk.Tk):
             self.var_tp_auto_recruit.set(tp.auto_recruit)
             self.var_tp_rsv_pop.set(tp.recruit_reserve_pop)
             self.var_tp_rsv_gold.set(tp.recruit_reserve_gold)
+            self.cb_tp_refill_mode.set_key(tp.refill_mode)
+            self.var_tp_shared_inf.set(int((tp.shared_targets or {}).get("infantry") or 0))
+            self.var_tp_shared_cav.set(int((tp.shared_targets or {}).get("cavalry") or 0))
+            self.var_tp_shared_arc.set(int((tp.shared_targets or {}).get("archery") or 0))
             self._selected_army_ids = set(tp.army_ids)
+
+            wf = prof.welfare
+            self.var_wf_stipend.set(bool(wf.auto_stipend))
+            self.var_wf_online.set(bool(wf.auto_online_gift))
 
             bt = prof.battle
             self.cb_bt_target_mode.set_key(bt.target_mode)
@@ -1556,7 +1599,22 @@ class DThienHaApp(tk.Tk):
             tp.recruit_reserve_gold = max(0, int(self.var_tp_rsv_gold.get() or 0))
         except (tk.TclError, ValueError):
             pass
+        tp.refill_mode = self.cb_tp_refill_mode.get_key() or "per_squad"
+        def _safe_int_var(v: tk.IntVar) -> int:
+            try:
+                return max(0, int(v.get() or 0))
+            except (tk.TclError, ValueError):
+                return 0
+        tp.shared_targets = {
+            "infantry": _safe_int_var(self.var_tp_shared_inf),
+            "cavalry": _safe_int_var(self.var_tp_shared_cav),
+            "archery": _safe_int_var(self.var_tp_shared_arc),
+        }
         tp.army_ids = sorted(self._selected_army_ids)
+
+        wf = prof.welfare
+        wf.auto_stipend = bool(self.var_wf_stipend.get())
+        wf.auto_online_gift = bool(self.var_wf_online.get())
 
         bt = prof.battle
         bt.target_mode = self.cb_bt_target_mode.get_key() or "spread"
@@ -1749,7 +1807,10 @@ class DThienHaApp(tk.Tk):
             tp_st = st
         mil = tp_st.get("military") or {}
         tp_armies = tp_st.get("armies") or []
-        targets = self.current_session.profile.thao_phat.squad_targets if self.current_session else {}
+        tp_prof = self.current_session.profile.thao_phat if self.current_session else None
+        targets = tp_prof.squad_targets if tp_prof else {}
+        refill_mode = tp_prof.refill_mode if tp_prof else "per_squad"
+        shared_targets = tp_prof.shared_targets if tp_prof else {}
         if mil:
             res_parts = [f"{r['name']}: {r['count']:,}" for r in (mil.get("recruits") or [])]
             self.lbl_tp_mil_info.config(
@@ -1771,8 +1832,15 @@ class DThienHaApp(tk.Tk):
             cap = int(a.get("capacity") or 0)
             load = int(a.get("load") or a.get("units") or 0)
             unit_txt = f"{a.get('units', 0):,} ({load:,}/{cap:,})" if cap > 0 else f"{a.get('units', 0):,}"
-            tgt = targets.get(aid) or {}
-            tgt_txt = " · ".join(f"{short_map[k]} {tgt[k]:,}" for k in TROOP_ORDER if int(tgt.get(k) or 0) > 0) or "—"
+            if refill_mode == "shared" and aid in self._selected_army_ids and sum(int(v or 0) for v in shared_targets.values()) > 0:
+                sp = resolve_shared_squad_plan(a, shared_targets)
+                eff = sp["effective_target"]
+                tgt_txt = " · ".join(f"{short_map[k]} {eff[k]:,}" for k in ("infantry", "cavalry", "archery") if eff.get(k, 0) > 0) or "—"
+                if sp["scaled_by_capacity"]:
+                    tgt_txt += " (co)"
+            else:
+                tgt = targets.get(aid) or {}
+                tgt_txt = " · ".join(f"{short_map[k]} {tgt[k]:,}" for k in TROOP_ORDER if int(tgt.get(k) or 0) > 0) or "—"
             gear_txt = str(a.get("gear_summary") or "—")
             self.army_tree.insert(
                 "",
@@ -2207,6 +2275,58 @@ class DThienHaApp(tk.Tk):
                 self.after(0, lambda: (self._apply_mil_action_result(sess, res), messagebox.showinfo("San đều Quân", msg)))
             except (ValueError, GatewayError) as exc:
                 self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi san đều quân", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_tp_shared_changed(self, *_args) -> None:
+        if self._syncing_ui:
+            return
+        if self.current_session:
+            tp = self.current_session.profile.thao_phat
+            tp.refill_mode = self.cb_tp_refill_mode.get_key() or "per_squad"
+            def _safe_int(v: tk.IntVar) -> int:
+                try:
+                    return max(0, int(v.get() or 0))
+                except (tk.TclError, ValueError):
+                    return 0
+            tp.shared_targets = {
+                "infantry": _safe_int(self.var_tp_shared_inf),
+                "cavalry": _safe_int(self.var_tp_shared_cav),
+                "archery": _safe_int(self.var_tp_shared_arc),
+            }
+        self._schedule_auto_save()
+        self._render_overview_and_armies()
+
+    def _on_apply_shared_tp_targets(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        self._save_ui_to_profile()
+        tp = sess.profile.thao_phat
+        if not tp.army_ids:
+            messagebox.showwarning("Chưa chọn đội", "Hãy tick chọn ít nhất 1 đội quân trước khi áp dụng biên chế chung.")
+            return
+        if sum(int(v or 0) for v in (tp.shared_targets or {}).values()) <= 0:
+            messagebox.showwarning("Thiếu biên chế", "Hãy nhập ít nhất 1 binh chủng (Bộ / Kỵ / Cung) > 0.")
+            return
+
+        def _work() -> None:
+            try:
+                res = sess.manual_apply_shared_targets(
+                    army_ids=list(tp.army_ids),
+                    shared_targets=dict(tp.shared_targets),
+                )
+                cnt = len(res.get("refilled") or [])
+                unmet = len(res.get("unmet_reasons") or [])
+                if cnt:
+                    msg = f"Đã áp dụng biên chế chung cho {cnt} đội" + (f" ({unmet} mục lưu ý — xem nhật ký)." if unmet else ".")
+                elif unmet:
+                    msg = f"Chưa thể bù thêm ({unmet} mục lưu ý — xem nhật ký)."
+                else:
+                    msg = "Toàn bộ đội đã chọn đã đạt Biên chế chung."
+                self.after(0, lambda: (self._apply_mil_action_result(sess, res), messagebox.showinfo("Biên chế chung", msg)))
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi biên chế chung", m))
 
         threading.Thread(target=_work, daemon=True).start()
 

@@ -955,6 +955,13 @@ function renderInternalTab(root) {
             <button id="btn-cities-all" type="button" class="btn-sm" style="flex:1;">☑ Chọn hết thành</button>
             <button id="btn-cities-none" type="button" class="btn-sm" style="flex:1;">☐ Bỏ hết</button>
           </div>
+          <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
+            <div class="hint" style="margin:0 0 6px;font-weight:600;color:var(--fg);">🎁 Phúc lợi</div>
+            <div class="form-row" style="margin:0;gap:12px;">
+              <label><input id="wf-stipend" type="checkbox" ${(prof.welfare?.auto_stipend !== false) ? "checked" : ""}> Bổng lộc</label>
+              <label><input id="wf-online" type="checkbox" ${(prof.welfare?.auto_online_gift !== false) ? "checked" : ""}> Quà Online</label>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -1050,6 +1057,22 @@ function renderInternalTab(root) {
   $("btn-tgl-res").onclick = () => toggleTask("research");
   $("btn-sync-bld").onclick = () => syncBuildings(curCid);
   $("btn-sync-res").onclick = () => syncTechnologies();
+  const ensureWelfare = () => {
+    state.profile.welfare = state.profile.welfare || { auto_stipend: true, auto_online_gift: true, interval_seconds: 15 };
+    return state.profile.welfare;
+  };
+  if ($("wf-stipend")) {
+    $("wf-stipend").onchange = (e) => {
+      ensureWelfare().auto_stipend = e.target.checked;
+      scheduleProfileSave();
+    };
+  }
+  if ($("wf-online")) {
+    $("wf-online").onchange = (e) => {
+      ensureWelfare().auto_online_gift = e.target.checked;
+      scheduleProfileSave();
+    };
+  }
 
   $("btn-cities-all").onclick = () => {
     const liveBp = getBp();
@@ -1752,6 +1775,61 @@ function formatTroopTarget(targetObj) {
   return parts.length ? parts.join(" · ") : "—";
 }
 
+function scaleSharedCountsJs(weights, maxTotal) {
+  const keys = ["infantry", "cavalry", "archery"];
+  const cap = Math.max(0, Math.floor(Number(maxTotal || 0)));
+  const clean = {};
+  let total = 0;
+  for (const k of keys) {
+    clean[k] = Math.max(0, Math.floor(Number(weights?.[k] || 0)));
+    total += clean[k];
+  }
+  if (cap <= 0 || total <= 0) return { infantry: 0, cavalry: 0, archery: 0 };
+  if (total <= cap) return { ...clean };
+  const raw = {};
+  const floored = {};
+  let sumFloor = 0;
+  for (const k of keys) {
+    raw[k] = (clean[k] * cap) / total;
+    floored[k] = Math.floor(raw[k]);
+    sumFloor += floored[k];
+  }
+  let rem = cap - sumFloor;
+  const order = [...keys].sort((a, b) => {
+    const diff = (raw[b] - floored[b]) - (raw[a] - floored[a]);
+    if (Math.abs(diff) > 1e-12) return diff;
+    if (clean[b] !== clean[a]) return clean[b] - clean[a];
+    return keys.indexOf(a) - keys.indexOf(b);
+  });
+  for (const k of order) {
+    if (rem <= 0) break;
+    if (clean[k] > 0) {
+      floored[k] += 1;
+      rem -= 1;
+    }
+  }
+  return floored;
+}
+
+function formatSharedTargetPreview(army, sharedTargets) {
+  const base = {
+    infantry: Math.max(0, Math.floor(Number(sharedTargets?.infantry || 0))),
+    cavalry: Math.max(0, Math.floor(Number(sharedTargets?.cavalry || 0))),
+    archery: Math.max(0, Math.floor(Number(sharedTargets?.archery || 0))),
+  };
+  const total = base.infantry + base.cavalry + base.archery;
+  if (total <= 0) return "—";
+  const cap = Math.max(0, Math.floor(Number(army?.capacity || 0)));
+  const scaled = cap > 0 && total > cap;
+  const eff = scaled ? scaleSharedCountsJs(base, cap) : base;
+  const shortMap = { infantry: "Bộ", cavalry: "Kỵ", archery: "Cung" };
+  const parts = ["infantry", "cavalry", "archery"]
+    .filter((k) => Number(eff[k] || 0) > 0)
+    .map((k) => `${shortMap[k]} ${fmtNum(eff[k])}`);
+  const txt = parts.length ? parts.join(" · ") : "—";
+  return scaled ? `${txt} (co theo sức chứa)` : txt;
+}
+
 function normalizeGearSigJs(gear) {
   const arr = [gear?.[0] || null, gear?.[1] || null, gear?.[2] || null];
   const subs = [arr[1], arr[2]].sort((a, b) => (a || "").localeCompare(b || ""));
@@ -2349,6 +2427,9 @@ function renderThaoPhatTab(root) {
   const armies = cs?.armies || [];
   const selectedIds = new Set((tp.army_ids || []).map(String));
   const targets = tp.squad_targets || {};
+  const refillMode = tp.refill_mode === "shared" ? "shared" : "per_squad";
+  const shared = tp.shared_targets || { infantry: 0, cavalry: 0, archery: 0 };
+  const refillModesCat = state.catalogs.refill_modes || { per_squad: "Theo từng đội", shared: "Biên chế chung" };
   const bt = state.profile?.battle || {};
   const btModeLbl = state.catalogs.target_modes?.[bt.target_mode || "spread"] || "Phân bổ đồng đều";
   const btCounterLbl = bt.auto_counter_formation !== false ? "Tự khắc chế đội hình" : "Giữ trận mặc định";
@@ -2385,6 +2466,13 @@ function renderThaoPhatTab(root) {
         <label><input id="tp-auto-recruit" type="checkbox" ${tp.auto_recruit ? "checked" : ""}> Tự chiêu binh</label>
         <label>Dự trữ Dân <input id="tp-rsv-pop" class="num-sm" type="number" min="0" value="${tp.recruit_reserve_pop ?? 0}"></label>
         <label>Dự trữ Vàng <input id="tp-rsv-gold" class="num-sm" type="number" min="0" value="${tp.recruit_reserve_gold ?? 0}"></label>
+      </div>
+      <div class="form-row" style="margin-top:2px;">
+        <label>Chế độ định mức <select id="tp-refill-mode">${optsHtml(refillModesCat, refillMode)}</select></label>
+        <label>Bộ <input id="tp-shared-infantry" class="num-sm" type="number" min="0" value="${shared.infantry ?? 0}"></label>
+        <label>Kỵ <input id="tp-shared-cavalry" class="num-sm" type="number" min="0" value="${shared.cavalry ?? 0}"></label>
+        <label>Cung <input id="tp-shared-archery" class="num-sm" type="number" min="0" value="${shared.archery ?? 0}"></label>
+        <button id="btn-tp-apply-shared" type="button" class="btn-primary btn-sm">📋 Áp dụng biên chế chung</button>
       </div>
       <div class="hint" style="margin:4px 0 0;">
         💡 Chiến thuật giao chiến đang dùng chung từ lõi <b>Chiến Trường</b>:
@@ -2443,7 +2531,7 @@ function renderThaoPhatTab(root) {
                         <td class="center"><input type="checkbox" class="tp-army-chk" value="${esc(a.id)}" ${selectedIds.has(String(a.id)) ? "checked" : ""}></td>
                         <td><strong>${esc(a.officerTitle || a.id)}</strong>${advTxt}</td>
                         <td class="num">${fmtNum(a.units)}<br><small class="hint" style="margin:0;">${loadTxt} chỗ</small></td>
-                        <td>${esc(formatTroopTarget(targets[a.id]))}</td>
+                        <td>${esc(refillMode === "shared" && selectedIds.has(String(a.id)) ? formatSharedTargetPreview(a, shared) : formatTroopTarget(targets[a.id]))}</td>
                         <td title="${esc(a.gear_summary || "")}">${esc((a.gear_summary || "—").slice(0, 36))}${(a.gear_summary || "").length > 36 ? "…" : ""}</td>
                         <td class="center">${a.morale}</td>
                         <td>${stTxt}</td>
@@ -2492,6 +2580,12 @@ function renderThaoPhatTab(root) {
     liveTp.auto_recruit = $("tp-auto-recruit").checked;
     liveTp.recruit_reserve_pop = Math.max(0, Math.floor(Number($("tp-rsv-pop").value || 0)));
     liveTp.recruit_reserve_gold = Math.max(0, Math.floor(Number($("tp-rsv-gold").value || 0)));
+    liveTp.refill_mode = $("tp-refill-mode").value === "shared" ? "shared" : "per_squad";
+    liveTp.shared_targets = {
+      infantry: Math.max(0, Math.floor(Number($("tp-shared-infantry").value || 0))),
+      cavalry: Math.max(0, Math.floor(Number($("tp-shared-cavalry").value || 0))),
+      archery: Math.max(0, Math.floor(Number($("tp-shared-archery").value || 0))),
+    };
     const chkNodes = root.querySelectorAll(".tp-army-chk");
     if (includeArmies && chkNodes.length > 0) {
       liveTp.army_ids = Array.from(chkNodes)
@@ -2504,12 +2598,64 @@ function renderThaoPhatTab(root) {
     "tp-camp", "tp-stage-mode", "tp-stage", "tp-max-runs", "tp-min-morale",
     "tp-train", "tp-train-goal", "tp-interval", "tp-auto-refill",
     "tp-allow-partial", "tp-auto-balance", "tp-auto-recruit", "tp-rsv-pop", "tp-rsv-gold",
-  ].forEach((id) => ($(id).onchange = () => syncTp()));
+    "tp-refill-mode", "tp-shared-infantry", "tp-shared-cavalry", "tp-shared-archery",
+  ].forEach((id) => {
+    $(id).onchange = () => {
+      syncTp();
+      if (id === "tp-refill-mode" || id.startsWith("tp-shared-")) renderActiveTab();
+    };
+  });
+  $("btn-tp-apply-shared").onclick = async () => {
+    syncTp();
+    const liveTp = getTp();
+    if (!liveTp?.army_ids?.length) {
+      showToast("Chưa chọn đội quân nào — hãy tick ít nhất 1 đội.", "error");
+      return;
+    }
+    const st = liveTp.shared_targets || {};
+    if ((Number(st.infantry || 0) + Number(st.cavalry || 0) + Number(st.archery || 0)) <= 0) {
+      showToast("Cấu hình Biên chế chung cần ít nhất 1 binh chủng > 0.", "error");
+      return;
+    }
+    const btn = $("btn-tp-apply-shared");
+    if (btn) btn.disabled = true;
+    try {
+      // Đảm bảo auto_recruit / reserve_pop / reserve_gold mới chỉnh được lưu lên server trước khi apply
+      await saveProfileNow({ silent: true });
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/thaophat/apply-shared`, {
+        method: "POST",
+        body: JSON.stringify({
+          army_ids: liveTp.army_ids,
+          city_id: liveTp.city_id,
+          shared_targets: st,
+        }),
+      });
+      applyMilitaryResponseState(res);
+      const cnt = (res.refilled || []).length;
+      const unmet = (res.unmet_reasons || []).length;
+      const msg = cnt
+        ? `Đã áp dụng biên chế chung cho ${cnt} đội${unmet ? ` (${unmet} mục lưu ý — xem nhật ký)` : ""}.`
+        : unmet
+          ? `Chưa thể bù thêm (${unmet} mục lưu ý — xem nhật ký).`
+          : "Toàn bộ đội đã chọn đã đạt Biên chế chung.";
+      showToast(msg, "success");
+      renderActiveTab();
+    } catch (err) {
+      showToast(`Lỗi áp dụng biên chế chung: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
   $("tp-city").onchange = () => {
     syncTp({ includeArmies: false });
     loadMilitaryCityState(getTp()?.city_id || "");
   };
-  root.querySelectorAll(".tp-army-chk").forEach((c) => (c.onchange = syncTp));
+  root.querySelectorAll(".tp-army-chk").forEach((c) => {
+    c.onchange = () => {
+      syncTp();
+      if (getTp()?.refill_mode === "shared") renderActiveTab();
+    };
+  });
   $("btn-go-battle-tab").onclick = () => {
     state.activeTab = "battle";
     renderActiveTab();

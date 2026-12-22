@@ -115,6 +115,10 @@ class ThaoPhatTask:
         auto_refill: bool = False,
         allow_partial_refill: bool = False,
         auto_balance: bool = False,
+        refill_mode: str = "per_squad",
+        refill_mode_getter: Optional[Callable[[], str]] = None,
+        shared_targets: Optional[dict[str, int]] = None,
+        shared_targets_getter: Optional[Callable[[], dict[str, int]]] = None,
         squad_targets: Optional[dict[str, dict[str, int]]] = None,
         squad_targets_getter: Optional[Callable[[], dict[str, dict[str, int]]]] = None,
         auto_recruit: bool = False,
@@ -153,6 +157,10 @@ class ThaoPhatTask:
         self.auto_refill = bool(auto_refill)
         self.allow_partial_refill = bool(allow_partial_refill)
         self.auto_balance = bool(auto_balance)
+        self.refill_mode = str(refill_mode or "per_squad")
+        self._refill_mode_getter = refill_mode_getter
+        self.shared_targets: dict[str, int] = dict(shared_targets or {})
+        self._shared_targets_getter = shared_targets_getter
         self.squad_targets: dict[str, dict[str, int]] = dict(squad_targets or {})
         self._squad_targets_getter = squad_targets_getter
         self.auto_recruit = bool(auto_recruit)
@@ -184,6 +192,16 @@ class ThaoPhatTask:
         if self._squad_targets_getter is not None:
             return self._squad_targets_getter() or {}
         return self.squad_targets
+
+    def _current_refill_mode(self) -> str:
+        if self._refill_mode_getter is not None:
+            return str(self._refill_mode_getter() or "per_squad")
+        return self.refill_mode
+
+    def _current_shared_targets(self) -> dict[str, int]:
+        if self._shared_targets_getter is not None:
+            return self._shared_targets_getter() or {}
+        return self.shared_targets
 
     def reset(self) -> None:
         self.order_guard.clear()
@@ -506,6 +524,8 @@ class ThaoPhatTask:
         # Bước 1: Tự bù quân theo Định mức Biên chế (chạy trước San đều & Luyện sĩ khí)
         if self.auto_refill:
             targets = self._current_squad_targets()
+            refill_mode = self._current_refill_mode()
+            shared_targets = self._current_shared_targets()
             try:
                 refill_res = refill_selected_squads(
                     self.gateway,
@@ -513,6 +533,8 @@ class ThaoPhatTask:
                     state,
                     self.army_ids,
                     targets,
+                    refill_mode=refill_mode,
+                    shared_targets=shared_targets,
                     auto_recruit=self.auto_recruit,
                     reserve_pop=self.recruit_reserve_pop,
                     reserve_gold=self.recruit_reserve_gold,

@@ -43,6 +43,7 @@ class TaskRunnerThread(threading.Thread):
         task: Any,
         interval: float = 15.0,
         jitter: float = 2.0,
+        initial_delay: float = 0.0,
         log_cb: Optional[Callable[[str, str], None]] = None,
         status_cb: Optional[Callable[[str, str], None]] = None,
     ):
@@ -51,6 +52,7 @@ class TaskRunnerThread(threading.Thread):
         self.task = task
         self.interval = max(1.0, float(interval))
         self.jitter = max(0.0, float(jitter))
+        self.initial_delay = max(0.0, float(initial_delay))
         self.log_cb = log_cb or (lambda tid, msg: None)
         self.status_cb = status_cb or (lambda tid, st: None)
         self.stop_event = threading.Event()
@@ -105,10 +107,24 @@ class TaskRunnerThread(threading.Thread):
         wait_sec = hint() if callable(hint) else None
         return str(res), wait_sec
 
+    def _notify_tasks_stopped(self) -> None:
+        items = self.task if isinstance(self.task, (list, tuple)) else (self.task,)
+        for sub in items:
+            hook = getattr(sub, "on_stop", None)
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:
+                    pass
+
     def run(self) -> None:
         self._set_status(TaskStatus.RUNNING)
         self._log(f"Bắt đầu nhiệm vụ '{self.task_id}' (chu kỳ: {self.interval:.1f}s, jitter: ±{self.jitter:.1f}s).")
         try:
+            if self.initial_delay > 0:
+                self._set_status(TaskStatus.WAITING)
+                if self.stop_event.wait(timeout=self.initial_delay):
+                    return
             while not self.stop_event.is_set():
                 self._set_status(TaskStatus.RUNNING)
                 try:
@@ -146,6 +162,7 @@ class TaskRunnerThread(threading.Thread):
                 if self.wait_cycle(wait_for):
                     break
         finally:
+            self._notify_tasks_stopped()
             if self.status not in (TaskStatus.COMPLETED, TaskStatus.SESSION_EXPIRED):
                 self._set_status(TaskStatus.STOPPED)
             self._log(f"Nhiệm vụ '{self.task_id}' đã dừng.")
@@ -177,6 +194,7 @@ class AutomationEngine:
         *,
         interval: float = 15.0,
         jitter: float = 2.0,
+        initial_delay: float = 0.0,
     ) -> bool:
         with self._lock:
             existing = self._runners.get(task_id)
@@ -187,6 +205,7 @@ class AutomationEngine:
                 task=task,
                 interval=interval,
                 jitter=jitter,
+                initial_delay=initial_delay,
                 log_cb=self._log_cb,
                 status_cb=self._on_status,
             )

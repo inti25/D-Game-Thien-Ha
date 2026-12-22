@@ -243,6 +243,12 @@ class SnapshotTargetsRequest(BaseModel):
     army_ids: Optional[list[str]] = None
 
 
+class ApplySharedTargetsRequest(BaseModel):
+    city_id: Optional[str] = None
+    army_ids: Optional[list[str]] = None
+    shared_targets: Optional[dict[str, int]] = None
+
+
 class ArenaJoinRequest(BaseModel):
     warrior_id: Optional[str] = None
     scholar_id: Optional[str] = None
@@ -741,6 +747,20 @@ def create_app(
             return sess.snapshot_thao_phat_targets(
                 city_id=req.city_id if req is not None else None,
                 army_ids=req.army_ids if req is not None else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/thaophat/apply-shared", dependencies=[Depends(require_admin)])
+    def apply_shared_thaophat_targets(key: str, req: Optional[ApplySharedTargetsRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_apply_shared_targets(
+                city_id=req.city_id if req is not None else None,
+                army_ids=req.army_ids if req is not None else None,
+                shared_targets=req.shared_targets if req is not None else None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

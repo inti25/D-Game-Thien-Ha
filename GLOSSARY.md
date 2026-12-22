@@ -117,8 +117,12 @@ Cấu hình và thao tác lập mới, chỉnh sửa, trang bị **Quân giới*
 _Avoid_: setup quân, build đội, lineup
 
 **Định mức Biên chế**:
-Quân số mục tiêu theo 4 binh chủng gắn với từng **Đội quân** trong cấu hình Thảo phạt làm căn cứ tự động bù quân.
+Quân số mục tiêu theo binh chủng trong cấu hình Thảo phạt làm căn cứ tự động bù quân, gồm hai chế độ: *Theo từng đội* (gắn riêng từng **Đội quân**) và **Biên chế Chung**.
 _Avoid_: squad_targets, preset quân, template đội
+
+**Biên chế Chung**:
+Cấu hình quân số mục tiêu dùng chung theo 3 binh chủng (*Bộ binh*, *Kỵ binh*, *Cung thủ*) áp dụng cho toàn bộ các **Đội quân** được chọn trong Thảo phạt, tự co theo tỷ lệ khi vượt sức chứa Võ tướng và không cắt giảm quân thừa.
+_Avoid_: shared_targets, khuôn quân chung, biên chế mẫu
 
 **San đều Quân**:
 Thao tác điều chuyển binh lính qua lại giữa các **Đội quân** nhàn rỗi cùng **Thành trì** (cùng bộ **Quân giới** trên binh chủng đó) để cân bằng quân số trước khi xuất kích.
@@ -137,3 +141,17 @@ _Avoid_: Craft list, queue đồ, auto rèn
 **Dự trữ Tài nguyên**:
 Ngưỡng tài nguyên tối thiểu giữ lại trong **Thành trì** mà tác vụ **Quy hoạch Quân giới** không được tiêu thụ nhằm tránh làm cạn tài nguyên của xây dựng, nghiên cứu và chiến sự.
 _Avoid_: Buffer, floor tài nguyên
+
+## Phúc lợi
+
+**Phúc lợi**:
+Nhóm quyền lợi định kỳ cấp tài khoản cộng trực tiếp về **Thành trì** chính, gồm **Bổng lộc** hằng ngày và **Quà Online** theo thời lượng trực tuyến.
+_Avoid_: Rewards, bonus, daily claim, nhận quà chung
+
+**Bổng lộc**:
+Khoản Vàng nhận một lần mỗi ngày theo Tước vị hiện tại của Thành chủ (làm mới lúc 00:00 giờ Việt Nam), chuyển thẳng vào ngân khố **Thành trì** chính.
+_Avoid_: Stipend, lương ngày, tiền tước vị
+
+**Quà Online**:
+Chuỗi 7 mốc phần thưởng (1, 5, 10, 20, 30, 45, 60 phút) mở khóa dần theo thời lượng trực tuyến tích lũy trong ngày và cộng về **Thành trì** chính.
+_Avoid_: Online gift, quà trực tuyến, mốc phút

@@ -515,3 +515,39 @@ class DThienHaGateway:
         if revision is not None and action not in ("join", "order"):
             body["revision"] = int(revision)
         return self._request("arena?history=podium", payload=body, city_id=city_id)
+
+    def claim_stipend(self, day: int, *, command: Optional[str] = None) -> dict[str, Any]:
+        """Nhận Bổng lộc hằng ngày của Thành chủ (`POST /api/lord/stipend`)."""
+        return self._request(
+            "lord/stipend",
+            payload={
+                "command": command or str(uuid.uuid4()),
+                "day": int(day),
+            },
+        )
+
+    def pulse_gifts(self, visit_id: str, *, closing: bool = False) -> dict[str, Any]:
+        """Gửi nhịp tích lũy thời gian Quà Online (`POST /api/gifts/pulse`)."""
+        payload: dict[str, Any] = {"visit": str(visit_id)}
+        if closing:
+            payload["closing"] = True
+        return self._request("gifts/pulse", payload=payload)
+
+    def claim_gift(
+        self,
+        kind: str,
+        step: int,
+        day: int,
+        *,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Nhận một mốc Quà tặng (`POST /api/gifts/claim`)."""
+        return self._request(
+            "gifts/claim",
+            payload={
+                "command": command or str(uuid.uuid4()),
+                "kind": str(kind),
+                "step": int(step),
+                "day": int(day),
+            },
+        )

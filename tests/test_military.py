@@ -656,3 +656,253 @@ def test_plan_balance_training_ignores_ineligible_wounded_army():
     plan = plan_balance_transfers(armies, ["a1", "a2"])
     assert plan["waiting_training_dues"] == []
     assert plan["transfers"] == []
+
+
+def test_scale_counts_proportionally_and_resolve_shared_squad_plan():
+    from dthienha.military import resolve_shared_squad_plan, scale_counts_proportionally
+
+    # Exact ratio 2:1:1 scaled to 3000 -> 1500/750/750
+    assert scale_counts_proportionally({"infantry": 2000, "cavalry": 1000, "archery": 1000}, 3000) == {
+        "infantry": 1500,
+        "cavalry": 750,
+        "archery": 750,
+    }
+    # Weights already <= cap are left untouched (never scaled up)
+    assert scale_counts_proportionally({"infantry": 1, "cavalry": 1, "archery": 1}, 10) == {
+        "infantry": 1,
+        "cavalry": 1,
+        "archery": 1,
+    }
+    # Largest-remainder tie handling -> sum equals cap exactly
+    scaled_odd = scale_counts_proportionally({"infantry": 10, "cavalry": 10, "archery": 10}, 10)
+    assert sum(scaled_odd.values()) == 10
+    assert scaled_odd == {"infantry": 4, "cavalry": 3, "archery": 3}
+
+    # Q10 conflict: shared 2000/1000/1000, officer cap=3000, army already holds 2000 infantry (spare=1000)
+    army_surplus = {
+        "id": "a1",
+        "capacity": 3000,
+        "load": 2000,
+        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 2000, "gear": [None, None, None]}],
+    }
+    plan = resolve_shared_squad_plan(army_surplus, {"infantry": 2000, "cavalry": 1000, "archery": 1000})
+    assert plan["scaled_by_capacity"] is True
+    assert plan["scaled_by_spare"] is True
+    assert plan["deficit"] == {"cavalry": 500, "archery": 500}
+
+    # Existing siege occupies 5 load/unit and must be preserved untouched
+    army_siege = {
+        "id": "a2",
+        "capacity": 1000,
+        "load": 500,
+        "groups": [{"unit": "siege_1", "kind": "siege", "count": 100, "gear": ["gear:core:1", None, None]}],
+    }
+    plan_siege = resolve_shared_squad_plan(army_siege, {"infantry": 600, "cavalry": 200, "archery": 200})
+    assert plan_siege["scaled_by_capacity"] is False
+    assert plan_siege["scaled_by_spare"] is True
+    assert plan_siege["deficit"] == {"infantry": 300, "cavalry": 100, "archery": 100}
+
+    # Zero spare load -> empty deficit
+    army_full = {
+        "id": "a3",
+        "capacity": 1000,
+        "load": 1000,
+        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 1000, "gear": [None, None, None]}],
+    }
+    plan_full = resolve_shared_squad_plan(army_full, {"infantry": 500, "cavalry": 500, "archery": 500})
+    assert plan_full["deficit"] == {}
+
+
+def test_refill_shared_mode_non_destructive_skips_busy_and_marks_complete_on_capacity_scale():
+    state = {
+        "resources": {"gold": 0, "grain": 5000},
+        "city": {"id": "c1", "title": "Càn", "available": 0, "buildings": []},
+        "services": {
+            "technology": {"leadership": 0},
+            "military": {
+                "armyLimit": 5,
+                "jobs": [],
+                "recruits": [
+                    {"id": "infantry", "name": "Bộ binh", "count": 5000},
+                    {"id": "cavalry", "name": "Kỵ binh", "count": 5000},
+                    {"id": "archery", "name": "Cung thủ", "count": 5000},
+                ],
+                "availableUnits": [],
+                "workshops": {},
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 2100,
+                        "load": 2500,  # 2000 inf + 100 siege (500 load)
+                        "capacity": 3000,  # spare 500
+                        "groups": [
+                            {"unit": "infantry_1", "kind": "infantry", "count": 2000, "gear": [None, None, None]},
+                            {"unit": "siege_1", "kind": "siege", "count": 100, "gear": ["gear:core:1", None, None]},
+                        ],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "B",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 0,
+                        "load": 0,
+                        "capacity": 2000,
+                        "groups": [],
+                    },
+                    {
+                        "id": "a3",
+                        "officer": "vo3",
+                        "officerTitle": "Busy",
+                        "status": "fighting",
+                        "stationed": False,
+                        "units": 100,
+                        "load": 100,
+                        "capacity": 4000,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+        },
+    }
+    gw = _FakeGateway(state)
+    res = refill_selected_squads(
+        gw,
+        "c1",
+        state,
+        ["a1", "a2", "a3"],
+        {},
+        refill_mode="shared",
+        shared_targets={"infantry": 2000, "cavalry": 1000, "archery": 1000},
+        notify=lambda _: None,
+    )
+    save_calls = [c for c in gw.calls if c[0] == "save-army"]
+    assert [c[1] for c in save_calls] == ["a1", "a2"]
+    u_a1 = dict(json.loads(save_calls[0][2])[2])
+    assert u_a1 == {"infantry": 2000, "cavalry": 250, "archery": 250, "siege": 100}
+    u_a2 = dict(json.loads(save_calls[1][2])[2])
+    assert u_a2 == {"infantry": 1000, "cavalry": 500, "archery": 500}
+    assert any("Busy" in r for r in res["unmet_reasons"])
+
+    # When only capacity-scaled idle squads are selected -> complete=True (not blocked by capacity)
+    gw2 = _FakeGateway(state)
+    res2 = refill_selected_squads(
+        gw2,
+        "c1",
+        state,
+        ["a1", "a2"],
+        {},
+        refill_mode="shared",
+        shared_targets={"infantry": 2000, "cavalry": 1000, "archery": 1000},
+        notify=lambda _: None,
+    )
+    assert res2["complete"] is True
+    assert res2["unmet_reasons"] == []
+
+    # Squad without officer (capacity == 0) must report unmet reason instead of silent skip
+    state["services"]["military"]["armies"].append(
+        {"id": "a4", "officer": "", "officerTitle": "NoOfficer", "status": "idle", "stationed": True, "units": 0, "load": 0, "capacity": 0, "groups": []}
+    )
+    gw3 = _FakeGateway(state)
+    res3 = refill_selected_squads(
+        gw3,
+        "c1",
+        state,
+        ["a4"],
+        {},
+        refill_mode="shared",
+        shared_targets={"infantry": 500, "cavalry": 0, "archery": 0},
+        notify=lambda _: None,
+    )
+    assert res3["complete"] is False
+    assert any("chưa có Võ tướng" in r for r in res3["unmet_reasons"])
+
+
+def test_cli_army_apply_shared_and_thao_phat_refill_mode(monkeypatch, tmp_path, capsys):
+    from dthienha import cli, runtime
+
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"gold": 0, "grain": 5000},
+        "city": {"id": "c1", "title": "Càn", "available": 0, "buildings": []},
+        "services": {
+            "technology": {"leadership": 0},
+            "military": {
+                "armyLimit": 5,
+                "jobs": [],
+                "recruits": [
+                    {"id": "infantry", "name": "Bộ binh", "count": 5000},
+                    {"id": "cavalry", "name": "Kỵ binh", "count": 5000},
+                    {"id": "archery", "name": "Cung thủ", "count": 5000},
+                ],
+                "availableUnits": [],
+                "workshops": {},
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "load": 100,
+                        "capacity": 2000,
+                        "morale": 90,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "BusyTrain",
+                        "status": "training",
+                        "stationed": True,
+                        "units": 50,
+                        "load": 50,
+                        "capacity": 2000,
+                        "morale": 40,
+                        "combatReady": False,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 50, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    monkeypatch.setattr(cli, "_authenticate", lambda _args, _cfg: (gw, "quilia", "S1"))
+    monkeypatch.setattr(cli, "ProfileStore", lambda u, s: runtime.ProfileStore(u, s, base_dir=tmp_path))
+
+    args_apply = cli.build_parser().parse_args(
+        ["army", "--action", "apply-shared", "--army-ids", "a1,a2", "--infantry", "600", "--cavalry", "200", "--archery", "200"]
+    )
+    assert args_apply.func(args_apply) == 0
+    out = capsys.readouterr().out
+    assert "BusyTrain" in out
+    assert "đang luyện sĩ khí" in out
+    save_calls = [c for c in gw.calls if c[0] == "save-army"]
+    assert len(save_calls) == 1
+    assert dict(json.loads(save_calls[0][2])[2]) == {"infantry": 600, "cavalry": 200, "archery": 200}
+
+    gw.calls.clear()
+    args_tp = cli.build_parser().parse_args(
+        [
+            "thao-phat",
+            "--once",
+            "--army-ids", "a1",
+            "--auto-refill",
+            "--refill-mode", "shared",
+            "--shared-infantry", "800",
+            "--shared-cavalry", "400",
+            "--shared-archery", "400",
+        ]
+    )
+    assert args_tp.func(args_tp) == 0
+    save_calls_tp = [c for c in gw.calls if c[0] == "save-army"]
+    assert len(save_calls_tp) == 1
+    assert dict(json.loads(save_calls_tp[0][2])[2]) == {"infantry": 800, "cavalry": 400, "archery": 400}

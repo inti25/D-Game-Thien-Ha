@@ -45,6 +45,7 @@ from .military import (
     equip_army_gear,
     provision_squads,
     recruit_troops,
+    refill_selected_squads,
     release_army,
     save_army,
     summarize_military_state,
@@ -52,7 +53,7 @@ from .military import (
     transfer_troops,
 )
 from .paths import browser_profile_dir
-from .profile import BuildingCityConfig, BuildingPlan, CraftPlan, ProfileStore, TechPlan
+from .profile import BuildingCityConfig, BuildingPlan, CraftPlan, ProfileStore, TechPlan, normalize_shared_targets
 from .session_store import SessionCookieStore
 from .tasks.building import BuildingTask
 from .tasks.craft import (
@@ -64,6 +65,7 @@ from .tasks.craft import (
 )
 from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
+from .tasks.welfare import WelfareTask
 
 
 def _load_json_config(path: Optional[str]) -> dict:
@@ -741,6 +743,41 @@ def _cmd_army(args: argparse.Namespace) -> int:
             print("Không có lệnh chuyển quân nào cần thực thi.")
         return 0
 
+    if action == "apply-shared":
+        army_ids = [a.strip() for a in str(args.army_ids).split(",") if a.strip()] if args.army_ids else tp.army_ids
+        if not army_ids:
+            raise ValueError("Cần ít nhất 1 đội quân (--army-ids hoặc chọn sẵn trong hồ sơ).")
+        if args.infantry or args.cavalry or args.archery:
+            shared = normalize_shared_targets(
+                {
+                    "infantry": args.infantry or 0,
+                    "cavalry": args.cavalry or 0,
+                    "archery": args.archery or 0,
+                }
+            )
+        else:
+            shared = normalize_shared_targets(tp.shared_targets)
+        if sum(shared.values()) <= 0:
+            raise ValueError("Cần cấu hình ít nhất 1 binh chủng > 0 (--infantry/--cavalry/--archery hoặc trong hồ sơ).")
+        res = refill_selected_squads(
+            gw,
+            resolved_city,
+            state,
+            army_ids,
+            {},
+            refill_mode="shared",
+            shared_targets=shared,
+            auto_recruit=True if args.auto_recruit else tp.auto_recruit,
+            reserve_pop=args.reserve_pop if args.reserve_pop is not None else tp.recruit_reserve_pop,
+            reserve_gold=args.reserve_gold if args.reserve_gold is not None else tp.recruit_reserve_gold,
+            notify=print,
+        )
+        if res["unmet_reasons"]:
+            print(f"Biên chế chung — mục chưa thể bù/bỏ qua: {'; '.join(res['unmet_reasons'])}")
+        elif not res["refilled"] and not res["recruited"]:
+            print("Toàn bộ đội đã chọn đã đạt Biên chế chung.")
+        return 0
+
     raise ValueError(f"Hành động không hợp lệ: {action}")
 
 
@@ -769,6 +806,14 @@ def _cmd_thao_phat(args: argparse.Namespace) -> int:
     train_goal = args.train_morale if args.train_morale is not None else tp.train_morale_goal
     auto_train = (args.train_morale is not None) or tp.auto_train_morale
     min_morale = args.min_morale if args.min_morale is not None else tp.min_morale
+    refill_mode = args.refill_mode or tp.refill_mode
+    shared_targets = dict(tp.shared_targets)
+    if args.shared_infantry is not None:
+        shared_targets["infantry"] = max(0, int(args.shared_infantry))
+    if args.shared_cavalry is not None:
+        shared_targets["cavalry"] = max(0, int(args.shared_cavalry))
+    if args.shared_archery is not None:
+        shared_targets["archery"] = max(0, int(args.shared_archery))
     task = ThaoPhatTask(
         gw,
         city_id,
@@ -788,6 +833,8 @@ def _cmd_thao_phat(args: argparse.Namespace) -> int:
         auto_refill=True if args.auto_refill else tp.auto_refill,
         allow_partial_refill=True if args.allow_partial_refill else tp.allow_partial_refill,
         auto_balance=True if args.auto_balance else tp.auto_balance,
+        refill_mode=refill_mode,
+        shared_targets=shared_targets,
         squad_targets=dict(tp.squad_targets),
         auto_recruit=True if args.auto_recruit else tp.auto_recruit,
         recruit_reserve_pop=args.reserve_pop if args.reserve_pop is not None else tp.recruit_reserve_pop,
@@ -827,6 +874,35 @@ def _cmd_arena(args: argparse.Namespace) -> int:
     engine = AutomationEngine(log_cb=lambda _t, m: print(m, flush=True))
     engine.start("arena", task, interval=args.interval or ap.interval_seconds)
     return _run_loop(engine, "Lôi Đài")
+
+
+def _cmd_welfare(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    wf = profile.welfare
+    if args.no_stipend:
+        wf.auto_stipend = False
+    if args.no_online_gift:
+        wf.auto_online_gift = False
+    if args.interval is not None:
+        wf.interval_seconds = max(10.0, float(args.interval))
+    if not wf.enabled:
+        raise ValueError("Cả Bổng lộc và Quà Online đều đang tắt.")
+    task = WelfareTask(
+        gw,
+        wf,
+        notify=lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True),
+    )
+    if args.once:
+        try:
+            print("Kết quả:", task.run_step(), flush=True)
+        finally:
+            task.on_stop()
+        return 0
+    engine = AutomationEngine(log_cb=lambda _t, m: print(m, flush=True))
+    engine.start("welfare", task, interval=wf.interval_seconds)
+    return _run_loop(engine, "Phúc lợi")
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -880,10 +956,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
             min_morale=tp.min_morale,
             auto_train_morale=tp.auto_train_morale,
             train_morale_goal=tp.train_morale_goal,
+            auto_refill=tp.auto_refill,
+            allow_partial_refill=tp.allow_partial_refill,
+            auto_balance=tp.auto_balance,
+            refill_mode=tp.refill_mode,
+            shared_targets=dict(tp.shared_targets),
+            squad_targets=dict(tp.squad_targets),
+            auto_recruit=tp.auto_recruit,
+            recruit_reserve_pop=tp.recruit_reserve_pop,
+            recruit_reserve_gold=tp.recruit_reserve_gold,
             max_runs=tp.max_runs,
         ),
         interval=tp.interval_seconds,
     )
+    wf = profile.welfare
+    if wf.enabled:
+        engine.start("welfare", WelfareTask(gw, wf), interval=wf.interval_seconds)
     return _run_loop(engine, "Tất cả tác vụ")
 
 
@@ -957,9 +1045,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("--train-morale", type=int, default=100, help="Luyện sĩ khí đến mức này (0 = không luyện)")
     p_pa.set_defaults(func=_cmd_prepare_armies)
 
-    p_army = sub.add_parser("army", help="Quản lý Biên chế Quân đội (list/save/equip/release/recruit/transfer/balance)")
+    p_army = sub.add_parser("army", help="Quản lý Biên chế Quân đội (list/save/equip/release/recruit/transfer/balance/apply-shared)")
     _add_auth_args(p_army)
-    p_army.add_argument("--action", choices=["list", "save", "equip", "release", "recruit", "transfer", "balance"], default="list")
+    p_army.add_argument("--action", choices=["list", "save", "equip", "release", "recruit", "transfer", "balance", "apply-shared"], default="list")
     p_army.add_argument("--army-id", default=None)
     p_army.add_argument("--officer", default=None)
     p_army.add_argument("--advisor", default=None)
@@ -982,6 +1070,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_army.add_argument("--family", choices=list(TROOP_ORDER), default=None)
     p_army.add_argument("--release", action="store_true")
     p_army.add_argument("--army-ids", default=None)
+    p_army.add_argument("--auto-recruit", action="store_true")
+    p_army.add_argument("--reserve-pop", type=int, default=None)
+    p_army.add_argument("--reserve-gold", type=int, default=None)
     p_army.set_defaults(func=_cmd_army)
 
     p_tp = sub.add_parser("thao-phat", help="Chạy tự động Thảo phạt")
@@ -1001,6 +1092,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--auto-refill", action="store_true", help="Tự bù quân theo Định mức Biên chế")
     p_tp.add_argument("--allow-partial-refill", action="store_true", help="Cho phép xuất quân khi bù chưa đủ")
     p_tp.add_argument("--auto-balance", action="store_true", help="Tự san đều quân giữa các đội đã chọn")
+    p_tp.add_argument("--refill-mode", choices=["per_squad", "shared"], default=None, help="Chế độ định mức (per_squad|shared)")
+    p_tp.add_argument("--shared-infantry", type=int, default=None, help="Số Bộ binh trong Biên chế chung")
+    p_tp.add_argument("--shared-cavalry", type=int, default=None, help="Số Kỵ binh trong Biên chế chung")
+    p_tp.add_argument("--shared-archery", type=int, default=None, help="Số Cung thủ trong Biên chế chung")
     p_tp.add_argument("--auto-recruit", action="store_true", help="Tự chiêu binh khi kho dự bị thiếu")
     p_tp.add_argument("--reserve-pop", type=int, default=None, help="Ngưỡng Dự trữ Dân nhàn rỗi")
     p_tp.add_argument("--reserve-gold", type=int, default=None, help="Ngưỡng Dự trữ Vàng")
@@ -1026,6 +1121,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--no-auto-register", action="store_true", help="Không tự đăng ký / lưu biên chế, chỉ giám sát trận")
     p_ar.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_ar.set_defaults(func=_cmd_arena)
+
+    p_wf = sub.add_parser("welfare", help="Chạy tự động nhận Phúc lợi (Bổng lộc & Quà Online)")
+    _add_auth_args(p_wf)
+    p_wf.add_argument("--no-stipend", action="store_true", help="Không tự nhận Bổng lộc")
+    p_wf.add_argument("--no-online-gift", action="store_true", help="Không tự nhận Quà Online")
+    p_wf.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_wf.set_defaults(func=_cmd_welfare)
 
     p_run = sub.add_parser("run", help="Chạy đồng thời Xây dựng + Nghiên cứu + Thảo phạt")
     _add_auth_args(p_run)

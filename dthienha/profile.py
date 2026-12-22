@@ -21,6 +21,8 @@ from .catalog import (
     GEAR_ORDER,
     MAX_CAMPAIGN_STAGE,
     MAX_TECH_LEVEL,
+    REFILL_MODES,
+    SHARED_TROOP_ORDER,
     TECH_LABELS,
     TROOP_ORDER,
     WORKSHOP_CATALOG,
@@ -333,6 +335,12 @@ def normalize_squad_targets(raw: Any) -> dict[str, dict[str, int]]:
     return out
 
 
+def normalize_shared_targets(raw: Any) -> dict[str, int]:
+    """Chuẩn hóa `shared_targets` theo 3 binh chủng `{infantry, cavalry, archery}`."""
+    src = raw if isinstance(raw, dict) else {}
+    return {k: _to_int(src.get(k), 0, min_val=0) for k in SHARED_TROOP_ORDER}
+
+
 @dataclass
 class ThaoPhatProfile:
     city_id: str = ""
@@ -355,6 +363,10 @@ class ThaoPhatProfile:
     auto_recruit: bool = False
     recruit_reserve_pop: int = 0
     recruit_reserve_gold: int = 0
+    refill_mode: str = "per_squad"  # per_squad | shared
+    shared_targets: dict[str, int] = field(
+        default_factory=lambda: {"infantry": 0, "cavalry": 0, "archery": 0}
+    )
     squad_targets: dict[str, dict[str, int]] = field(default_factory=dict)
     recruit_unit_id: str = ""
     recruit_target_count: int = 0
@@ -380,6 +392,9 @@ class ThaoPhatProfile:
         self.auto_recruit = bool(self.auto_recruit)
         self.recruit_reserve_pop = _to_int(self.recruit_reserve_pop, 0, min_val=0)
         self.recruit_reserve_gold = _to_int(self.recruit_reserve_gold, 0, min_val=0)
+        if self.refill_mode not in REFILL_MODES:
+            self.refill_mode = "per_squad"
+        self.shared_targets = normalize_shared_targets(self.shared_targets)
         self.squad_targets = normalize_squad_targets(self.squad_targets)
         self.recruit_target_count = _to_int(self.recruit_target_count, 0, min_val=0)
         self.max_runs = _to_int(self.max_runs, 0, min_val=0)
@@ -419,6 +434,8 @@ class ThaoPhatProfile:
             auto_recruit=bool(data.get("auto_recruit", False)),
             recruit_reserve_pop=_to_int(data.get("recruit_reserve_pop"), 0, min_val=0),
             recruit_reserve_gold=_to_int(data.get("recruit_reserve_gold"), 0, min_val=0),
+            refill_mode=str(data.get("refill_mode") or "per_squad"),
+            shared_targets=normalize_shared_targets(data.get("shared_targets")),
             squad_targets=normalize_squad_targets(data.get("squad_targets")),
             recruit_unit_id=str(data.get("recruit_unit_id") or ""),
             recruit_target_count=_to_int(data.get("recruit_target_count"), 0, min_val=0),
@@ -859,6 +876,35 @@ class CraftProfile:
 
 
 @dataclass
+class WelfareProfile:
+    auto_stipend: bool = True
+    auto_online_gift: bool = True
+    interval_seconds: float = 15.0
+
+    def __post_init__(self) -> None:
+        self.auto_stipend = bool(self.auto_stipend)
+        self.auto_online_gift = bool(self.auto_online_gift)
+        self.interval_seconds = _to_float(self.interval_seconds, 15.0, min_val=10.0, max_val=300.0)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.auto_stipend or self.auto_online_gift)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "WelfareProfile":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            auto_stipend=bool(data.get("auto_stipend", True)),
+            auto_online_gift=bool(data.get("auto_online_gift", True)),
+            interval_seconds=_to_float(data.get("interval_seconds"), 15.0, min_val=10.0, max_val=300.0),
+        )
+
+
+@dataclass
 class Profile:
     version: int = PROFILE_SCHEMA_VERSION
     username: str = ""
@@ -869,6 +915,7 @@ class Profile:
     thao_phat: ThaoPhatProfile = field(default_factory=ThaoPhatProfile)
     battle: BattleProfile = field(default_factory=BattleProfile)
     arena: ArenaProfile = field(default_factory=ArenaProfile)
+    welfare: WelfareProfile = field(default_factory=WelfareProfile)
     session: SessionProfile = field(default_factory=SessionProfile)
 
     def to_dict(self) -> dict[str, Any]:
@@ -882,6 +929,7 @@ class Profile:
             "thao_phat": self.thao_phat.to_dict(),
             "battle": self.battle.to_dict(),
             "arena": self.arena.to_dict(),
+            "welfare": self.welfare.to_dict(),
             "session": self.session.to_dict(),
         }
 
@@ -900,6 +948,7 @@ class Profile:
             thao_phat=ThaoPhatProfile.from_dict(tp_raw),
             battle=BattleProfile.from_dict(data.get("battle"), fallback_thao_phat=tp_raw if isinstance(tp_raw, dict) else None),
             arena=ArenaProfile.from_dict(data.get("arena")),
+            welfare=WelfareProfile.from_dict(data.get("welfare")),
             session=SessionProfile.from_dict(data.get("session")),
         )
 

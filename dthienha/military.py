@@ -21,6 +21,7 @@ from .catalog import (
     ARMY_FORMATIONS,
     ARMY_TACTICS,
     GEAR_LABELS,
+    SHARED_TROOP_ORDER,
     TROOP_KINDS,
     TROOP_LOAD_WEIGHT,
     TROOP_ORDER,
@@ -666,6 +667,90 @@ def _gear_label(gid: str, stock_pieces: list[dict[str, Any]]) -> str:
     return GEAR_LABELS.get(gid, gid)
 
 
+def scale_counts_proportionally(
+    weights: dict[str, int],
+    max_total: int,
+    keys: tuple[str, ...] = SHARED_TROOP_ORDER,
+) -> dict[str, int]:
+    """Co tỷ lệ `weights` về đúng tổng `max_total` (Hamilton largest-remainder, số nguyên chính xác)."""
+    cap = max(0, int(max_total or 0))
+    clean = {k: max(0, int((weights or {}).get(k) or 0)) for k in keys}
+    total = sum(clean.values())
+    if cap <= 0 or total <= 0:
+        return {k: 0 for k in keys}
+    if total <= cap:
+        return dict(clean)
+
+    floored: dict[str, int] = {}
+    remainders: dict[str, int] = {}
+    for k in keys:
+        q, r = divmod(clean[k] * cap, total)
+        floored[k] = q
+        remainders[k] = r
+    rem = cap - sum(floored.values())
+    if rem > 0:
+        order = sorted(
+            keys,
+            key=lambda k: (-remainders[k], -clean[k], keys.index(k)),
+        )
+        for k in order:
+            if rem <= 0:
+                break
+            if clean[k] > 0:
+                floored[k] += 1
+                rem -= 1
+    return floored
+
+
+def resolve_shared_squad_plan(
+    army: dict[str, Any],
+    shared_targets: dict[str, int],
+) -> dict[str, Any]:
+    """Tính mục tiêu & phần thiếu không phá hủy của 1 đội theo **Biên chế Chung** (Bộ/Kỵ/Cung).
+
+    - Không giảm quân thừa và không động đến Công thành xa (`siege`).
+    - Nếu tổng `shared_targets` > sức chứa Võ tướng: co theo tỷ lệ vừa `capacity`.
+    - Nếu tổng phần thiếu vẫn > chỗ trống còn lại (`spare_load`, do quân thừa/Công thành xa chiếm chỗ):
+      co tiếp phần bù theo tỷ lệ vừa `spare_load` và coi là đã hoàn tất định mức cho đội này.
+    """
+    cur = army_counts_by_kind(army)
+    load, capacity = _army_load_and_capacity(army)
+    spare_load = max(0, capacity - load)
+    raw_shared = {k: max(0, int((shared_targets or {}).get(k) or 0)) for k in SHARED_TROOP_ORDER}
+    shared_total = sum(raw_shared.values())
+
+    scaled_by_capacity = False
+    if capacity > 0 and shared_total > capacity:
+        eff_target = scale_counts_proportionally(raw_shared, capacity, SHARED_TROOP_ORDER)
+        scaled_by_capacity = True
+    else:
+        eff_target = dict(raw_shared)
+
+    raw_deficit = {
+        k: max(0, eff_target[k] - cur.get(k, 0))
+        for k in SHARED_TROOP_ORDER
+        if eff_target[k] > cur.get(k, 0)
+    }
+
+    scaled_by_spare = False
+    deficit_total = sum(raw_deficit.values())
+    if deficit_total > spare_load:
+        scaled_def = scale_counts_proportionally(raw_deficit, spare_load, SHARED_TROOP_ORDER)
+        deficit = {k: v for k, v in scaled_def.items() if v > 0}
+        scaled_by_spare = True
+    else:
+        deficit = raw_deficit
+
+    return {
+        "effective_target": eff_target,
+        "deficit": deficit,
+        "scaled_by_capacity": scaled_by_capacity,
+        "scaled_by_spare": scaled_by_spare,
+        "capacity": capacity,
+        "spare_load": spare_load,
+    }
+
+
 def refill_selected_squads(
     gateway: DThienHaGateway,
     city_id: str,
@@ -673,12 +758,14 @@ def refill_selected_squads(
     army_ids: list[str],
     squad_targets: dict[str, dict[str, int]],
     *,
+    refill_mode: str = "per_squad",
+    shared_targets: Optional[dict[str, int]] = None,
     auto_recruit: bool = False,
     reserve_pop: int = 0,
     reserve_gold: int = 0,
     notify: Callable[[str], None] = print,
 ) -> dict[str, Any]:
-    """Tự động bù quân theo Định mức Biên chế từng đội (chỉ bù phần thiếu, không tháo/đổi Quân giới)."""
+    """Tự động bù quân theo Định mức Biên chế từng đội hoặc Biên chế Chung (chỉ bù phần thiếu, không tháo/đổi Quân giới)."""
     city = state.get("city") or {}
     resolved_city = str(city_id or city.get("id") or "")
     mil = (state.get("services") or {}).get("military") or {}
@@ -689,6 +776,17 @@ def refill_selected_squads(
     available_pop = max(0, int(city.get("available") or 0))
     gold = max(0.0, float(resources.get("gold") or 0))
     b_copy = _best_barracks_copy(city)
+    is_shared = str(refill_mode or "per_squad") == "shared"
+    clean_shared = {k: max(0, int((shared_targets or {}).get(k) or 0)) for k in SHARED_TROOP_ORDER}
+
+    if is_shared and sum(clean_shared.values()) <= 0:
+        return {
+            "refilled": [],
+            "recruited": {},
+            "complete": True,
+            "unmet_reasons": [],
+            "waiting_training_dues": [],
+        }
 
     stock_map, stock_pieces = collect_gear_stock(mil)
     reserve_counts = _recruit_reserve_counts(mil.get("recruits") or [])
@@ -700,12 +798,17 @@ def refill_selected_squads(
 
     for aid in army_ids or []:
         aid_s = str(aid).strip()
-        target_raw = (squad_targets or {}).get(aid_s)
-        if not isinstance(target_raw, dict):
+        if not aid_s:
             continue
-        target = {k: max(0, int(target_raw.get(k) or 0)) for k in TROOP_ORDER}
-        if sum(target.values()) <= 0:
-            continue
+
+        target_raw: Optional[dict[str, int]] = None
+        if not is_shared:
+            target_raw = (squad_targets or {}).get(aid_s)
+            if not isinstance(target_raw, dict):
+                continue
+            target = {k: max(0, int(target_raw.get(k) or 0)) for k in TROOP_ORDER}
+            if sum(target.values()) <= 0:
+                continue
 
         army = by_id.get(aid_s)
         if army is None:
@@ -713,7 +816,23 @@ def refill_selected_squads(
             continue
         name = str(army.get("officerTitle") or aid_s)
         cur = army_counts_by_kind(army)
-        deficit = {k: max(0, target[k] - cur[k]) for k in TROOP_ORDER if target[k] > cur[k]}
+        scale_note = ""
+
+        if is_shared:
+            # Kiểm tra thiếu Võ tướng trước khi co theo sức chứa (capacity == 0 sẽ cho deficit rỗng)
+            if not army.get("officer"):
+                unmet_reasons.append(f"{name}: chưa có Võ tướng")
+                continue
+            shared_plan = resolve_shared_squad_plan(army, clean_shared)
+            target = {k: shared_plan["effective_target"].get(k, 0) for k in TROOP_ORDER}
+            deficit = dict(shared_plan["deficit"])
+            if shared_plan["scaled_by_spare"]:
+                scale_note = f"co phần bù theo chỗ trống {shared_plan['spare_load']:,}"
+            elif shared_plan["scaled_by_capacity"]:
+                scale_note = f"co tỷ lệ theo sức chứa {shared_plan['capacity']:,}"
+        else:
+            deficit = {k: max(0, target[k] - cur[k]) for k in TROOP_ORDER if target[k] > cur[k]}
+
         if not deficit:
             continue
 
@@ -747,6 +866,7 @@ def refill_selected_squads(
                 "cur": cur,
                 "target": target,
                 "deficit": deficit,
+                "scale_note": scale_note,
             }
         )
 
@@ -788,7 +908,8 @@ def refill_selected_squads(
             cap_allow = spare_load // weight
             allow = min(want, cap_allow)
             if cap_allow < want:
-                capacity_blocked.add(item["name"])
+                if not is_shared:
+                    capacity_blocked.add(item["name"])
 
             g_cap, bottlenecks = calc_gear_limited_troop_cap(groups, sim_stock, fam, final_counts)
             if g_cap is not None:
@@ -909,7 +1030,8 @@ def refill_selected_squads(
                 default_plan=str(army.get("defaultPlan") or ""),
             )
             detail = ", ".join(f"+{v:,} {TROOP_KINDS.get(k, k)}" for k, v in actually_added.items())
-            notify(f"🔄 Tự bù quân đội {item['name']}: {detail}.")
+            note_suffix = f" ({item['scale_note']})" if item.get("scale_note") else ""
+            notify(f"🔄 Tự bù quân đội {item['name']}: {detail}{note_suffix}.")
             refilled.append({"army_id": item["army_id"], "officer": item["name"], "added": actually_added})
 
     for name in sorted(capacity_blocked):

@@ -646,3 +646,69 @@ def test_thao_phat_readiness_messages_for_wounded_and_missing_core():
     joined = " ".join(logs)
     assert "tướng trọng thương" in joined
     assert "thiếu Lõi Công thành xa" in joined
+
+
+def test_thao_phat_shared_composition_mode_refills_proportionally():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 10000, "gold": 0},
+        "city": {"id": "c1", "available": 0, "buildings": [{"type": "barracks", "copy": 1, "level": 5}]},
+        "services": {
+            "military": {
+                "jobs": [],
+                "recruits": [
+                    {"id": "infantry", "name": "Bộ binh", "count": 5000},
+                    {"id": "cavalry", "name": "Kỵ binh", "count": 5000},
+                    {"id": "archery", "name": "Cung thủ", "count": 5000},
+                ],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "load": 100,
+                        "capacity": 2000,
+                        "morale": 90,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "B",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 1500,
+                        "load": 1500,
+                        "capacity": 4000,
+                        "morale": 90,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 1500, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        army_ids=["a1", "a2"],
+        auto_refill=True,
+        refill_mode="shared",
+        shared_targets={"infantry": 2000, "cavalry": 1000, "archery": 1000},
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "refilled"
+    save_calls = [c for c in gw.district_calls if c[0] == "save-army"]
+    assert len(save_calls) == 2
+    u1 = dict(json.loads(save_calls[0][2])[2])
+    u2 = dict(json.loads(save_calls[1][2])[2])
+    # a1 (cap 2000) scaled to 1000/500/500
+    assert u1 == {"infantry": 1000, "cavalry": 500, "archery": 500}
+    # a2 (cap 4000) filled to exact shared 2000/1000/1000
+    assert u2 == {"infantry": 2000, "cavalry": 1000, "archery": 1000}

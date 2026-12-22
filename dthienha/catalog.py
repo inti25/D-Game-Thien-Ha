@@ -389,7 +389,10 @@ TASK_LABELS: dict[str, str] = {
     "thaophat": "Thảo phạt",
     "battle": "Chiến trường",
     "arena": "Lôi đài",
+    "welfare": "Phúc lợi",
 }
+
+ONLINE_GIFT_STEPS: tuple[int, ...] = (1, 5, 10, 20, 30, 45, 60)
 
 RESOURCE_LABELS: dict[str, str] = {
     "grain": "Lương",
@@ -407,6 +410,7 @@ LOG_CHANNEL_LABELS: dict[str, str] = {
     "thaophat": "Thảo phạt",
     "battle": "Chiến trường",
     "arena": "Lôi đài",
+    "welfare": "Phúc lợi",
     "system": "Hệ thống",
 }
 
@@ -756,6 +760,11 @@ def calc_train_morale(
 
 TROOP_KINDS: dict[str, str] = dict(ARENA_TROOP_KINDS)
 TROOP_ORDER: tuple[str, ...] = ("infantry", "archery", "cavalry", "siege")
+SHARED_TROOP_ORDER: tuple[str, ...] = ("infantry", "cavalry", "archery")
+REFILL_MODES: dict[str, str] = {
+    "per_squad": "Theo từng đội",
+    "shared": "Biên chế chung",
+}
 TROOP_LOAD_WEIGHT: dict[str, int] = {
     "infantry": 1,
     "archery": 1,

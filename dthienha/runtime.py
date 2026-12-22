@@ -78,6 +78,8 @@ from .catalog import (
     GEAR_ORDER,
     LOG_CHANNEL_LABELS,
     MAX_CAMPAIGN_ARMIES,
+    REFILL_MODES,
+    SHARED_TROOP_ORDER,
     SPEED_BUILD_MODES,
     STAGE_MODES,
     TACTICS,
@@ -101,6 +103,7 @@ from .military import (
     balance_selected_squads,
     equip_army_gear,
     recruit_troops,
+    refill_selected_squads,
     release_army,
     save_army,
     summarize_military_state,
@@ -116,6 +119,7 @@ from .profile import (
     merge_city_building_plans,
     merge_city_craft_plans,
     merge_research_plans,
+    normalize_shared_targets,
 )
 from .session_store import SessionCookieStore
 from .tasks.building import BuildingTask
@@ -128,9 +132,10 @@ from .tasks.craft import (
 )
 from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
+from .tasks.welfare import WelfareTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
-TASK_IDS = ("building", "research", "craft", "thaophat", "battle", "arena")
+TASK_IDS = ("building", "research", "craft", "thaophat", "battle", "arena", "welfare")
 _VN_TZ = timezone(timedelta(hours=7))
 _PROACTIVE_RENEW_COOLDOWN_S = 600.0
 
@@ -243,10 +248,13 @@ class AccountSession:
         self._append_log(task_id, msg)
 
     def _on_task_status(self, task_id: str, status: str) -> None:
-        self._append_log("system", f"Trạng thái {task_id}: {status}")
         if status == TaskStatus.SESSION_EXPIRED and not self.session_expired:
+            self._append_log("system", f"Trạng thái {task_id}: {status}")
             self._mark_session_expired("Phiên đăng nhập đã hết hạn.", replaced=False)
             return
+        if task_id == "welfare":
+            return
+        self._append_log("system", f"Trạng thái {task_id}: {status}")
         self._emit("status_changed", self.to_summary())
 
     def get_logs(self, *, channel: Optional[str] = None, limit: int = 200) -> list[dict[str, Any]]:
@@ -396,6 +404,7 @@ class AccountSession:
             summary = self.to_summary()
         if was_expired:
             self._maybe_resume_tasks()
+            self.sync_welfare_task(initial_delay=self.profile.welfare.interval_seconds)
             summary = self.to_summary()
         self._emit("status_changed", summary)
         return {"ok": True, "account": summary}
@@ -403,15 +412,16 @@ class AccountSession:
     def _mark_session_expired(self, message: str, *, replaced: bool = False) -> None:
         with self._renew_lock:
             statuses = self.engine.snapshot_statuses(list(TASK_IDS))
-            running = [tid for tid, st in statuses.items() if st.get("running")]
-            for tid in running:
+            all_running = [tid for tid, st in statuses.items() if st.get("running")]
+            resumable = [tid for tid in all_running if tid != "welfare"]
+            for tid in resumable:
                 if tid not in self._resume_tasks:
                     self._resume_tasks.append(tid)
             already = self.session_expired
             self.session_expired = True
             self.last_error = message
             self._keepalive_stop.set()
-            if running and (self._expire_stop_thread is None or not self._expire_stop_thread.is_alive()):
+            if all_running and (self._expire_stop_thread is None or not self._expire_stop_thread.is_alive()):
                 stop_t = threading.Thread(
                     target=self.engine.stop_all,
                     name=f"dth-expire-stop-{self.entry.username}-{self.entry.server_id}",
@@ -593,6 +603,9 @@ class AccountSession:
         exp_suffix = f", hết hạn {exp_txt}" if exp_txt else ""
         self._append_log("system", f"Đã đăng nhập: {info.login or self.entry.username} (id={info.user_id}, server={self.entry.server_id}{exp_suffix}).")
         self._maybe_resume_tasks()
+        if self.engine.is_running("welfare"):
+            self.engine.stop("welfare", timeout=2.0)
+        self.sync_welfare_task(initial_delay=self.profile.welfare.interval_seconds)
         self._emit("status_changed", self.to_summary())
         return info
 
@@ -742,7 +755,37 @@ class AccountSession:
             self.profile = profile
         self.profile_store.save(self.profile)
         self._emit("profile_updated", self.profile.to_dict())
+        self.sync_welfare_task(initial_delay=0.0)
         return self.profile
+
+    def _start_welfare_task(self, *, initial_delay: float = 0.0) -> bool:
+        if not self.logged_in or self.session_expired or self.gateway is None:
+            return False
+        if not self.profile.welfare.enabled:
+            return False
+        task_wf = WelfareTask(
+            self.gateway,
+            lambda: self.profile.welfare,
+            notify=lambda m: self._append_log("welfare", m),
+            async_close=True,
+        )
+        ok = self.engine.start(
+            "welfare",
+            task_wf,
+            interval=max(10.0, float(self.profile.welfare.interval_seconds or 15.0)),
+            initial_delay=initial_delay,
+        )
+        return ok
+
+    def sync_welfare_task(self, *, initial_delay: float = 0.0) -> None:
+        if not self.logged_in or self.session_expired or self.gateway is None:
+            return
+        if self.profile.welfare.enabled:
+            if not self.engine.is_running("welfare"):
+                self._start_welfare_task(initial_delay=initial_delay)
+        else:
+            if self.engine.is_running("welfare"):
+                self.stop_task("welfare")
 
     def fetch_state(self, city_id: Optional[str] = None, *, full_sync: bool = False) -> dict[str, Any]:
         if not self.logged_in or self.gateway is None:
@@ -1252,6 +1295,11 @@ class AccountSession:
             self._emit("status_changed", self.to_summary())
             return ok
 
+        if task_id == "welfare":
+            if not self.profile.welfare.enabled:
+                raise ValueError("Chưa bật Bổng lộc hoặc Quà Online trong mục Phúc lợi.")
+            return self._start_welfare_task(initial_delay=0.0)
+
         tp = self.profile.thao_phat
         bp_tactics = self.profile.battle
         task_tp = ThaoPhatTask(
@@ -1276,6 +1324,10 @@ class AccountSession:
             auto_refill=tp.auto_refill,
             allow_partial_refill=tp.allow_partial_refill,
             auto_balance=tp.auto_balance,
+            refill_mode=tp.refill_mode,
+            refill_mode_getter=lambda: self.profile.thao_phat.refill_mode,
+            shared_targets=dict(tp.shared_targets),
+            shared_targets_getter=lambda: self.profile.thao_phat.shared_targets,
             squad_targets=dict(tp.squad_targets),
             squad_targets_getter=lambda: self.profile.thao_phat.squad_targets,
             auto_recruit=tp.auto_recruit,
@@ -1524,6 +1576,52 @@ class AccountSession:
             self._emit("profile_updated", {"profile": self.profile.to_dict()})
             self._append_log("thaophat", f"📌 Đã lưu Định mức Biên chế từ quân số hiện tại cho {len(updated)} đội.")
         return {"updated": updated, "profile": self.profile.to_dict(), "state": summary}
+
+    def manual_apply_shared_targets(
+        self,
+        *,
+        city_id: Optional[str] = None,
+        army_ids: Optional[list[str]] = None,
+        shared_targets: Optional[dict[str, int]] = None,
+    ) -> dict[str, Any]:
+        """Áp dụng ngay **Biên chế Chung** (Bộ/Kỵ/Cung, không cắt giảm thừa) cho các đội đang chọn."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi áp dụng biên chế chung.")
+        tp = self.profile.thao_phat
+        raw_ids = army_ids if army_ids is not None else tp.army_ids
+        selected = [str(a).strip() for a in (raw_ids or []) if str(a).strip()][:MAX_CAMPAIGN_ARMIES]
+        if not selected:
+            raise ValueError("Chưa chọn đội quân nào — hãy tick ít nhất 1 đội trong danh sách.")
+        clean_shared = normalize_shared_targets(
+            shared_targets if shared_targets is not None else tp.shared_targets
+        )
+        if sum(clean_shared.values()) <= 0:
+            raise ValueError("Cấu hình Biên chế chung cần ít nhất 1 binh chủng > 0.")
+
+        cid = (city_id if city_id is not None else tp.city_id).strip()
+        state = self.fetch_state(city_id=cid or None, full_sync=True)
+        res = refill_selected_squads(
+            self.gateway,
+            cid,
+            state,
+            selected,
+            {},
+            refill_mode="shared",
+            shared_targets=clean_shared,
+            auto_recruit=tp.auto_recruit,
+            reserve_pop=tp.recruit_reserve_pop,
+            reserve_gold=tp.recruit_reserve_gold,
+            notify=lambda m: self._append_log("thaophat", m),
+        )
+        if res["unmet_reasons"]:
+            self._append_log(
+                "thaophat",
+                f"📋 Biên chế chung — mục chưa thể bù/bỏ qua: {'; '.join(res['unmet_reasons'])}.",
+            )
+        elif not res["refilled"] and not res["recruited"]:
+            self._append_log("thaophat", "📋 Toàn bộ đội đã chọn đã đạt Biên chế chung (không cần bù thêm).")
+        summary = self._refresh_military_summary(cid or None)
+        return {**res, "state": summary}
 
     def manual_train_morale(
         self,
@@ -2171,6 +2269,8 @@ class WorkspaceManager:
             "train_morale_goals": TRAIN_MORALE_GOALS,
             "troop_kinds": TROOP_KINDS,
             "troop_order": list(TROOP_ORDER),
+            "shared_troop_order": list(SHARED_TROOP_ORDER),
+            "refill_modes": REFILL_MODES,
             "troop_load_weight": TROOP_LOAD_WEIGHT,
             "troop_main_gear_type": TROOP_MAIN_GEAR_TYPE,
             "army_formations": ARMY_FORMATIONS,
