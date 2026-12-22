@@ -1,12 +1,14 @@
 """Tests for Lôi Đài (ArenaProfile, ArenaTask, tactics planning, and session filtering)."""
 
 from datetime import datetime, timedelta, timezone
+import time
 
 import pytest
 
 from dthienha.arena import ArenaTask, arena_session_allowed, arena_session_kind, plan_arena_round_order
 from dthienha.battle import OrderGuard
-from dthienha.catalog import ARENA_CORE_GEAR_ID
+from dthienha.catalog import ADVISOR_PLANS, ARENA_CORE_GEAR_ID
+from dthienha.engine import AutomationEngine, TaskStatus
 from dthienha.profile import ArenaGroupConfig, ArenaProfile
 
 _VN_TZ = timezone(timedelta(hours=7))
@@ -196,7 +198,7 @@ def test_arena_round_planning_and_order_guard():
     p1 = plan_arena_round_order(run_r1, ap)
     assert (p1["formation"], p1["plan"], p1["tactic"], p1["target"]) == ("truy", "flood", "", "foe-1")
 
-    # Round 2: foe used 'hac-duc' -> counter 'cau'; ambush immune -> 'charge'
+    # Round 2: foe used 'hac-duc' -> counter 'cau'; ambush immune -> 'onslaught'
     run_r2 = {
         "battle": {
             "rounds": [{"used": {"foe-1": {"formation": "hac-duc"}}}],
@@ -223,7 +225,8 @@ def test_arena_round_planning_and_order_guard():
         }
     }
     p2 = plan_arena_round_order(run_r2, ap)
-    assert (p2["formation"], p2["plan"], p2["tactic"]) == ("cau", "charge", "")
+    assert (p2["formation"], p2["plan"], p2["tactic"]) == ("cau", "onslaught", "")
+    assert p2["plan"] in ADVISOR_PLANS
 
     # Low advisor HP (<200) -> falls back to tactic; duelUsed=True -> falls back to 'assault'
     run_r2["battle"]["armies"][0]["advisor"]["hp"] = 100
@@ -253,3 +256,44 @@ def test_arena_round_planning_and_order_guard():
     assert gw.actions[0][3]["turn"] == 2
     assert task.run_step() == "order_already_sent"
     assert len(gw.actions) == 1
+
+
+def test_arena_stops_engine_on_loss_and_out_but_keeps_waiting_on_bronze_and_win():
+    ap = ArenaProfile(auto_register=True)
+    start_ms = _ts_vn(11, 0)
+
+    for elim_status in ("loss", "out"):
+        state = {
+            "phase": "locked",
+            "start": start_ms,
+            "now": start_ms + 600_000,
+            "mine": {"id": "e1", "revision": 1},
+            "live": {"status": elim_status, "wave": 1, "turn": 10, "next": start_ms + 630_000},
+        }
+        gw = _FakeArenaGateway(state)
+        logs = []
+        eng = AutomationEngine(log_cb=lambda _tid, m: logs.append(m))
+        task = ArenaTask(gw, ap, notify=lambda m: logs.append(m))
+        eng.start("arena", task, interval=1.0, jitter=0.0)
+        deadline = time.time() + 2.0
+        while eng.is_running("arena") and time.time() < deadline:
+            time.sleep(0.05)
+        try:
+            assert not eng.is_running("arena"), f"arena runner must stop on status={elim_status}"
+            assert eng.get_status("arena") == TaskStatus.COMPLETED
+            assert task.run_step() == "arena_eliminated"
+            assert any("dừng bước" in m for m in logs)
+        finally:
+            eng.stop("arena")
+
+    for keep_status in ("bronze", "win", "bye", "watch"):
+        state = {
+            "phase": "locked",
+            "start": start_ms,
+            "now": start_ms + 600_000,
+            "mine": {"id": "e1", "revision": 1},
+            "live": {"status": keep_status, "wave": 1, "turn": 10, "next": start_ms + 630_000},
+        }
+        gw = _FakeArenaGateway(state)
+        task = ArenaTask(gw, ap, notify=lambda _: None)
+        assert task.run_step() == f"live_{keep_status}"

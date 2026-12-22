@@ -117,7 +117,7 @@ def plan_arena_round_order(run: dict[str, Any], arena_profile: ArenaProfile) -> 
     - Mưu kế & Lệnh Võ tướng (loại trừ nhau):
       * Ưu tiên `use_advisor_plan` nếu Quan văn còn >= 200 thể lực.
       * Ở chế độ `auto`: Hiệp 1 dùng `flood` (Thủy công); Hiệp 2+ dùng `ambush` (Đột kích),
-        tự đổi sang `charge` (Mãnh công) nếu đối thủ đang miễn Đột kích (`ambushImmuneUntil >= round`).
+        tự đổi sang `onslaught` (Mãnh công) nếu đối thủ đang miễn Đột kích (`ambushImmuneUntil >= round`).
       * Khi không dùng mưu kế / thiếu thể lực: dùng `arena_profile.tactic`; nếu là `duel` nhưng
         đã dùng rồi (`duelUsed`) hoặc Võ tướng < 500 thể lực thì tự hạ về `assault` (Mãnh kích).
     """
@@ -155,9 +155,9 @@ def plan_arena_round_order(run: dict[str, Any], arena_profile: ArenaProfile) -> 
             if round_num == 1:
                 chosen_plan = "flood"
             else:
-                chosen_plan = "charge" if is_ambush_immune else "ambush"
+                chosen_plan = "onslaught" if is_ambush_immune else "ambush"
         elif cfg_plan == "ambush" and is_ambush_immune:
-            chosen_plan = "charge"
+            chosen_plan = "onslaught"
         elif cfg_plan in ADVISOR_PLANS:
             chosen_plan = cfg_plan
 
@@ -328,6 +328,10 @@ class ArenaTask:
     def _handle_live(self, arena: dict[str, Any], prof: ArenaProfile) -> str:
         live = arena.get("live") or {}
         status = str(live.get("status") or "watch")
+        if status in ("loss", "out"):
+            self.notify("🏁 Đã dừng bước tại Lôi Đài — tự động dừng giám sát.")
+            self._next_wait_s = None
+            return "arena_eliminated"
         start_ms = int(arena.get("start") or 0)
         now_ms = int(arena.get("now") or 0)
         wave = int(live.get("wave") or 0)

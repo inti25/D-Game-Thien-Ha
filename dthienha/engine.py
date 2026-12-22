@@ -22,7 +22,9 @@ class TaskStatus:
     ERROR = "Lỗi ngoại lệ"
 
 
-_COMPLETED_CODES = frozenset({"all_completed", "all_buildings_completed", "all_tech_completed", "max_runs_reached"})
+_COMPLETED_CODES = frozenset(
+    {"all_completed", "all_buildings_completed", "all_tech_completed", "max_runs_reached", "arena_eliminated"}
+)
 
 
 class TaskRunnerThread(threading.Thread):
