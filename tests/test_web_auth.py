@@ -1,6 +1,7 @@
 """Tests for WebAdminAuth, FastAPI auth guards, WebSocket 4401 close, and CLI/server flags."""
 
 import json
+import re
 import time
 
 from fastapi.testclient import TestClient
@@ -14,6 +15,7 @@ from dthienha.security import (
     WEB_PASSWORD_ENV,
     WebAdminAuth,
 )
+from dthienha.web import app as web_app_module
 from dthienha.web.app import create_app
 from dthienha.web.server import build_parser as build_server_parser
 
@@ -183,3 +185,67 @@ def test_cli_and_server_parser_no_auth_and_data_dir_flags():
     assert srv_args.port == 8181
     assert srv_args.data_dir == "ddata"
     assert srv_args.no_auth is True
+
+
+def test_web_index_injects_content_hash_and_cdn_no_store_headers(tmp_path):
+    app = create_app(base_dir=tmp_path)
+    client = TestClient(app)
+
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "no-store" in resp.headers.get("cache-control", "")
+    assert resp.headers.get("cdn-cache-control") == "no-store"
+    assert resp.headers.get("cloudflare-cdn-cache-control") == "no-store"
+
+    script_match = re.search(r'<script src="([^"]+)">', resp.text)
+    style_match = re.search(r'<link rel="stylesheet" href="([^"]+)">', resp.text)
+    assert script_match is not None
+    assert style_match is not None
+    script_src = script_match.group(1)
+    style_href = style_match.group(1)
+
+    assert re.fullmatch(r"/static/app\.js\?v=[0-9a-f]{12}", script_src)
+    assert re.fullmatch(r"/static/styles\.css\?v=[0-9a-f]{12}", style_href)
+
+    js_resp = client.get(script_src)
+    assert js_resp.status_code == 200
+    assert "no-store" in js_resp.headers.get("cache-control", "")
+    assert js_resp.headers.get("cdn-cache-control") == "no-store"
+    assert js_resp.headers.get("cloudflare-cdn-cache-control") == "no-store"
+    assert "/api/auth/status" in js_resp.text
+
+    css_resp = client.get(style_href)
+    assert css_resp.status_code == 200
+    assert "no-store" in css_resp.headers.get("cache-control", "")
+    assert css_resp.headers.get("cdn-cache-control") == "no-store"
+    assert css_resp.headers.get("cloudflare-cdn-cache-control") == "no-store"
+
+
+def test_web_index_asset_hash_changes_when_static_files_update(tmp_path, monkeypatch):
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text(
+        '<!doctype html><html><head><link rel="stylesheet" href="/static/styles.css"></head>'
+        '<body><script src="/static/app.js"></script></body></html>',
+        encoding="utf-8",
+    )
+    (static_dir / "styles.css").write_text("body { color: #000; }", encoding="utf-8")
+    (static_dir / "app.js").write_text("console.log('v1');", encoding="utf-8")
+
+    monkeypatch.setattr(web_app_module, "STATIC_DIR", static_dir)
+    app = create_app(base_dir=tmp_path)
+    client = TestClient(app)
+
+    html_v1 = client.get("/").text
+    src_v1 = re.search(r'<script src="([^"]+)">', html_v1).group(1)
+    href_v1 = re.search(r'<link rel="stylesheet" href="([^"]+)">', html_v1).group(1)
+
+    (static_dir / "styles.css").write_text("body { color: #fff; background: #111; }", encoding="utf-8")
+    (static_dir / "app.js").write_text("console.log('v2-updated-content');", encoding="utf-8")
+
+    html_v2 = client.get("/").text
+    src_v2 = re.search(r'<script src="([^"]+)">', html_v2).group(1)
+    href_v2 = re.search(r'<link rel="stylesheet" href="([^"]+)">', html_v2).group(1)
+
+    assert src_v1 != src_v2
+    assert href_v1 != href_v2

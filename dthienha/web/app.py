@@ -2,12 +2,13 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import os
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -20,13 +21,49 @@ from ..security import SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, WEB_COOKIE_SECU
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+_NO_CACHE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "CDN-Cache-Control": "no-store",
+    "Cloudflare-CDN-Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+_ASSET_VERSION_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _static_asset_version(filename: str, static_dir: Path = STATIC_DIR) -> str:
+    asset_path = static_dir / filename
+    try:
+        st = asset_path.stat()
+    except OSError:
+        return "0"
+    cache_key = str(asset_path)
+    cached = _ASSET_VERSION_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    digest = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
+    _ASSET_VERSION_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
+def _render_index_html(static_dir: Path = STATIC_DIR) -> Optional[str]:
+    idx = static_dir / "index.html"
+    if not idx.is_file():
+        return None
+    html = idx.read_text(encoding="utf-8")
+    css_v = _static_asset_version("styles.css", static_dir=static_dir)
+    js_v = _static_asset_version("app.js", static_dir=static_dir)
+    html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={css_v}"')
+    html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={js_v}"')
+    return html
+
 
 class NoCacheStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope):
         response = await super().get_response(path, scope)
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
+        for header_name, header_value in _NO_CACHE_HEADERS.items():
+            response.headers[header_name] = header_value
         return response
 
 
@@ -263,9 +300,9 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     def index():
-        idx = STATIC_DIR / "index.html"
-        if idx.is_file():
-            return FileResponse(idx, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+        html = _render_index_html(STATIC_DIR)
+        if html is not None:
+            return HTMLResponse(content=html, headers=dict(_NO_CACHE_HEADERS))
         return {"ok": True, "service": "auto-dthienha"}
 
     @app.websocket("/ws")
