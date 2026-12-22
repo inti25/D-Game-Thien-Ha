@@ -149,6 +149,7 @@ class AccountLoginRequest(BaseModel):
 
 
 class BrowserLoginRequest(BaseModel):
+    username: str = ""
     server_id: str = "S1"
     proxy: str = ""
     proxy_user: str = ""
@@ -386,6 +387,7 @@ def create_app(
         try:
             job = manager.start_browser_login(
                 None,
+                username=req.username,
                 server_id=req.server_id,
                 proxy=req.proxy,
                 proxy_user=req.proxy_user,

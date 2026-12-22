@@ -1,9 +1,11 @@
 """Lõi điều phối Headless (AccountSession & WorkspaceManager) dùng chung cho CLI, Web và GUI."""
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import shutil
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -39,7 +41,12 @@ from .battle import (
     retreat_battle,
     summarize_battle_snapshot,
 )
-from .browser_login import BrowserLoginCancelledError, BrowserLoginResult, login_via_browser
+from .browser_login import (
+    AccountMismatchError,
+    BrowserLoginCancelledError,
+    BrowserLoginResult,
+    login_via_browser,
+)
 from .catalog import (
     ADVISOR_PLAN_OPTIONS,
     ARENA_ADVISOR_PLANS,
@@ -76,7 +83,7 @@ from .engine import AutomationEngine, TaskStatus
 from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from .logger import setup_logger
 from .military import train_army_morale
-from .paths import browser_profile_dir
+from .paths import browser_profile_dir, ephemeral_browser_profile_dir, safe_filename_part
 from .profile import (
     BuildingCityConfig,
     Profile,
@@ -144,7 +151,11 @@ class AccountSession:
         self.cookie_store = cookie_store
         self._event_cb = event_cb
         self.key = entry.canonical_key
-        self.logger = setup_logger(f"dthienha.acc.{entry.username}", account_key=self.key, base_dir=base_dir)
+        self.logger = setup_logger(
+            f"dthienha.acc.{safe_filename_part(self.key)}",
+            account_key=self.key,
+            base_dir=base_dir,
+        )
         self.session: Optional[requests.Session] = None
         self.session_info: Optional[SessionInfo] = None
         self.gateway: Optional[DThienHaGateway] = None
@@ -361,7 +372,7 @@ class AccountSession:
             if running:
                 stop_t = threading.Thread(
                     target=self.engine.stop_all,
-                    name=f"dth-expire-stop-{self.entry.username}",
+                    name=f"dth-expire-stop-{self.entry.username}-{self.entry.server_id}",
                     daemon=True,
                 )
                 self._expire_stop_thread = stop_t
@@ -462,7 +473,11 @@ class AccountSession:
                     break
                 self._keepalive_step()
 
-        t = threading.Thread(target=_loop, name=f"dth-keepalive-{self.entry.username}", daemon=True)
+        t = threading.Thread(
+            target=_loop,
+            name=f"dth-keepalive-{self.entry.username}-{self.entry.server_id}",
+            daemon=True,
+        )
         self._keepalive_thread = t
         t.start()
 
@@ -473,8 +488,29 @@ class AccountSession:
             t.join(timeout=1.0)
         self._keepalive_thread = None
 
-    def _finalize_login(self, sess: requests.Session, info: SessionInfo, *, seed_cookie: str = "") -> SessionInfo:
+    def _verify_account_identity(self, info: SessionInfo) -> None:
+        expected_clean = self.entry.username.strip().lower()
+        actual_clean = str(info.login or "").strip().lower()
+        if expected_clean and actual_clean and actual_clean != expected_clean:
+            raise AccountMismatchError(
+                f"Phiên đăng nhập thuộc tài khoản '{info.login}', không khớp với '{self.entry.username}'."
+            )
+
+    def _finalize_login(
+        self,
+        sess: requests.Session,
+        info: SessionInfo,
+        *,
+        seed_cookie: str = "",
+        expected_start_gen: Optional[int] = None,
+    ) -> Optional[SessionInfo]:
         with self._renew_lock:
+            if expected_start_gen is not None and self._session_gen != expected_start_gen:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+                return None
             self._session_gen += 1
             gen = self._session_gen
             self.session = sess
@@ -514,7 +550,8 @@ class AccountSession:
         connect_url: str = "",
         password: str = "",
         captcha_token: str = "",
-    ) -> SessionInfo:
+        _expected_start_gen: Optional[int] = None,
+    ) -> Optional[SessionInfo]:
         sess = self._new_http_session()
         seed_cookie = ""
         try:
@@ -526,6 +563,7 @@ class AccountSession:
                     base_url=self.entry.base_url,
                     server_id=self.entry.server_id,
                 )
+                self._verify_account_identity(info)
                 if not info.play:
                     info = ensure_gameplay_session(
                         sess,
@@ -540,6 +578,7 @@ class AccountSession:
                     base_url=self.entry.base_url,
                     server_id=self.entry.server_id,
                 )
+                self._verify_account_identity(info)
             elif password:
                 info = login_with_credentials(
                     sess,
@@ -549,12 +588,29 @@ class AccountSession:
                     captcha_token=captcha_token or None,
                     base_url=self.entry.base_url,
                 )
+                self._verify_account_identity(info)
             else:
                 raise LoginError("Vui lòng nhập Cookie, Connect URL (64-hex), hoặc mật khẩu.")
         except (LoginError, TurnstileRequiredError) as exc:
-            self.last_error = str(exc)
+            try:
+                sess.close()
+            except Exception:
+                pass
+            if _expected_start_gen is None or self._session_gen == _expected_start_gen:
+                self.last_error = str(exc)
             raise
-        return self._finalize_login(sess, info, seed_cookie=seed_cookie)
+        except Exception:
+            try:
+                sess.close()
+            except Exception:
+                pass
+            raise
+        return self._finalize_login(
+            sess,
+            info,
+            seed_cookie=seed_cookie,
+            expected_start_gen=_expected_start_gen,
+        )
 
     def login_with_browser(
         self,
@@ -583,16 +639,23 @@ class AccountSession:
     def restore_saved_session(self) -> Optional[SessionInfo]:
         if self.cookie_store is None:
             return None
+        with self._renew_lock:
+            if self.logged_in and not self.session_expired:
+                return self.session_info
+            start_gen = self._session_gen
         saved = self.cookie_store.load_cookie(self.key)
         if not saved:
             return None
         try:
-            info = self.login(cookie=saved)
+            info = self.login(cookie=saved, _expected_start_gen=start_gen)
+            if info is None:
+                return None
             self._append_log("system", "Đã tự động khôi phục phiên từ kho cục bộ.")
             return info
         except (LoginError, TurnstileRequiredError) as exc:
-            self.last_error = str(exc)
-            self._append_log("system", f"Phiên đã lưu không còn hợp lệ ({exc}). Vui lòng đăng nhập lại.")
+            if self._session_gen == start_gen:
+                self.last_error = str(exc)
+                self._append_log("system", f"Phiên đã lưu không còn hợp lệ ({exc}). Vui lòng đăng nhập lại.")
             return None
 
     def logout(self) -> None:
@@ -1311,6 +1374,14 @@ class WorkspaceManager:
         with self._lock:
             return self.sessions.get(key)
 
+    def _find_key_ci(self, username: str, server_id: str) -> Optional[str]:
+        u_low = str(username or "").strip().lower()
+        s_up = str(server_id or "S1").strip().upper()
+        for existing_key, sess in self.sessions.items():
+            if sess.entry.username.strip().lower() == u_low and sess.entry.server_id.strip().upper() == s_up:
+                return existing_key
+        return None
+
     def upsert_account(
         self,
         username: str,
@@ -1331,13 +1402,20 @@ class WorkspaceManager:
         )
         if not entry.is_valid():
             raise ValueError("Username và server_id không được để trống.")
-        key = entry.canonical_key
         with self._lock:
-            existing = self.sessions.get(key)
-            if existing is not None:
-                existing.entry = entry
-                sess = existing
+            existing_key = self._find_key_ci(entry.username, entry.server_id)
+            if existing_key is not None:
+                sess = self.sessions[existing_key]
+                entry.username = sess.entry.username
+                sess.entry = entry
+                if sess.session is not None:
+                    try:
+                        apply_proxy_to_session(sess.session, entry.proxy, entry.proxy_user, entry.proxy_pass)
+                    except ValueError:
+                        pass
+                key = existing_key
             else:
+                key = entry.canonical_key
                 sess = AccountSession(
                     entry,
                     base_dir=self.base_dir,
@@ -1371,11 +1449,25 @@ class WorkspaceManager:
     def restore_saved_sessions(self) -> dict[str, bool]:
         with self._lock:
             sessions = list(self.sessions.items())
+        targets = [(k, s) for k, s in sessions if self.cookie_store.load_cookie(k)]
         results: dict[str, bool] = {}
-        for key, sess in sessions:
-            if not self.cookie_store.load_cookie(key):
-                continue
-            results[key] = sess.restore_saved_session() is not None
+        if len(targets) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+                future_map = {
+                    pool.submit(sess.restore_saved_session): key
+                    for key, sess in targets
+                }
+                for fut, key in future_map.items():
+                    try:
+                        results[key] = fut.result() is not None
+                    except Exception:
+                        results[key] = False
+        elif len(targets) == 1:
+            key, sess = targets[0]
+            try:
+                results[key] = sess.restore_saved_session() is not None
+            except Exception:
+                results[key] = False
         if results:
             self._broadcast("", "accounts_changed", {"accounts": self.list_accounts()})
         return results
@@ -1395,6 +1487,7 @@ class WorkspaceManager:
         self,
         key: Optional[str] = None,
         *,
+        username: str = "",
         server_id: str = "S1",
         proxy: str = "",
         proxy_user: str = "",
@@ -1404,7 +1497,15 @@ class WorkspaceManager:
         browser_path: Optional[str] = None,
     ) -> dict[str, Any]:
         target_key = str(key or "").strip()
+        clean_user = str(username or "").strip()
+        use_server = str(server_id or "S1").strip().upper()
+        use_proxy = str(proxy or "").strip()
+        use_proxy_user = str(proxy_user or "").strip()
+        use_proxy_pass = str(proxy_pass or "")
+        use_base_url = str(base_url or DEFAULT_BASE_URL).rstrip("/")
         sess: Optional[AccountSession] = None
+        is_ephemeral_profile = False
+
         if target_key:
             sess = self.get_session(target_key)
             if sess is None:
@@ -1416,18 +1517,34 @@ class WorkspaceManager:
             use_proxy_pass = sess.entry.proxy_pass
             use_base_url = sess.entry.base_url
             profile_dir = browser_profile_dir(sess.entry.username, sess.entry.server_id, base=self.base_dir)
+        elif clean_user:
+            with self._lock:
+                existing_key = self._find_key_ci(clean_user, use_server)
+                if existing_key is not None:
+                    sess = self.sessions[existing_key]
+            if sess is not None:
+                target_key = sess.key
+                expected_username = sess.entry.username
+                use_proxy = use_proxy or sess.entry.proxy
+                use_proxy_user = use_proxy_user or sess.entry.proxy_user
+                use_proxy_pass = use_proxy_pass or sess.entry.proxy_pass
+                use_base_url = use_base_url if base_url != DEFAULT_BASE_URL else sess.entry.base_url
+                profile_dir = browser_profile_dir(sess.entry.username, use_server, base=self.base_dir)
+            else:
+                expected_username = clean_user
+                target_key = AccountEntry(clean_user, use_server).canonical_key
+                profile_dir = browser_profile_dir(clean_user, use_server, base=self.base_dir)
         else:
             expected_username = ""
-            use_server = str(server_id or "S1").strip().upper()
-            use_proxy = str(proxy or "").strip()
-            use_proxy_user = str(proxy_user or "").strip()
-            use_proxy_pass = str(proxy_pass or "")
-            use_base_url = str(base_url or DEFAULT_BASE_URL).rstrip("/")
-            profile_dir = browser_profile_dir("quick", use_server, base=self.base_dir)
+            target_key = ""
+            profile_dir = ephemeral_browser_profile_dir(use_server, base=self.base_dir)
+            is_ephemeral_profile = True
 
         with self._lock:
             for existing_job in self._login_jobs.values():
                 if existing_job.state == "running" and existing_job.target_key == target_key:
+                    if is_ephemeral_profile:
+                        shutil.rmtree(profile_dir, ignore_errors=True)
                     raise ValueError("Đang có một cửa sổ đăng nhập trình duyệt mở cho tài khoản này.")
             job_id = uuid.uuid4().hex[:12]
             job = BrowserLoginJob(
@@ -1466,7 +1583,7 @@ class WorkspaceManager:
                 )
                 target_sess = sess
                 if target_sess is None:
-                    detected_user = res.session_info.login or res.session_info.user_id
+                    detected_user = res.session_info.login or expected_username or res.session_info.user_id
                     target_sess = self.upsert_account(
                         detected_user,
                         use_server,
@@ -1479,8 +1596,8 @@ class WorkspaceManager:
                 with self._lock:
                     job.state = "succeeded"
                     job.account_key = target_sess.key
-                    job.user_id = info.user_id
-                    job.login = info.login or target_sess.entry.username
+                    job.user_id = info.user_id if info is not None else ""
+                    job.login = (info.login if info is not None else "") or target_sess.entry.username
                     job.message = f"Đăng nhập thành công: {job.login} ({target_sess.entry.server_id})."
                     snap = job.to_dict()
                 self._broadcast(snap.get("account_key") or target_key, "browser_login_updated", snap)
@@ -1507,6 +1624,9 @@ class WorkspaceManager:
                     job.message = job.error
                     snap = job.to_dict()
                 self._broadcast(snap.get("account_key") or target_key, "browser_login_updated", snap)
+            finally:
+                if is_ephemeral_profile:
+                    shutil.rmtree(profile_dir, ignore_errors=True)
 
         thread = threading.Thread(target=_worker, name=f"dthienha-browser-login-{job_id}", daemon=True)
         thread.start()

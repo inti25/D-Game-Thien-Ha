@@ -1,6 +1,7 @@
 """Giao diện Desktop (Tkinter) theo bố cục & bảng màu tối của auto-linhvuong-tq."""
 
 import json
+import shutil
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -33,7 +34,7 @@ from .catalog import (
     TRAIN_MORALE_GOALS,
 )
 from .gateway import GatewayError
-from .paths import browser_profile_dir
+from .paths import browser_profile_dir, ephemeral_browser_profile_dir
 from .profile import (
     BuildingCityConfig,
     BuildingPlan,
@@ -957,6 +958,8 @@ class DThienHaApp(tk.Tk):
             self.lbl_ws_title.config(text="Thêm tài khoản mới")
             self.lbl_ws_status.config(text="⚪ Chờ đăng nhập", fg=MUTED)
             self.lbl_login_title.config(text="➕ Thêm & Đăng Nhập Tài Khoản")
+            self.var_cookie.set("")
+            self.var_connect.set("")
             self.btn_delete_acc.config(state="disabled")
         else:
             e = self.current_session.entry
@@ -966,6 +969,8 @@ class DThienHaApp(tk.Tk):
             self.var_user.set(e.username)
             self.var_server.set(e.server_id)
             self.var_proxy.set(e.proxy)
+            self.var_cookie.set("")
+            self.var_connect.set("")
             self.btn_delete_acc.config(state="normal")
 
     def _show_dashboard_view(self) -> None:
@@ -995,21 +1000,23 @@ class DThienHaApp(tk.Tk):
             return
         self.current_session = sess
         self._show_login_view()
-        if self.manager.cookie_store.load_cookie(sess.key):
-            self.lbl_login_status.config(text="Đang khôi phục phiên đã lưu...")
+        if self.manager.cookie_store.list_keys():
+            if self.manager.cookie_store.load_cookie(sess.key):
+                self.lbl_login_status.config(text="Đang khôi phục phiên đã lưu...")
 
             def _restore() -> None:
-                info = sess.restore_saved_session()
+                results = self.manager.restore_saved_sessions()
+                restored_cur = bool(results.get(sess.key))
 
                 def _apply() -> None:
                     self._refresh_sidebar()
                     if self.current_session is not sess:
                         return
-                    if info is not None:
+                    if restored_cur or sess.logged_in:
                         self.lbl_login_status.config(text="")
                         self._show_dashboard_view()
                         self._on_refresh_all()
-                    else:
+                    elif self.manager.cookie_store.load_cookie(sess.key):
                         self.lbl_login_status.config(text="Phiên cũ đã hết hạn. Vui lòng đăng nhập lại.")
 
                 try:
@@ -1020,6 +1027,12 @@ class DThienHaApp(tk.Tk):
             threading.Thread(target=_restore, name="dthienha-gui-restore", daemon=True).start()
 
     def _on_add_account_click(self) -> None:
+        if self._save_timer_id is not None:
+            try:
+                self.after_cancel(self._save_timer_id)
+            except tk.TclError:
+                pass
+            self._flush_auto_save()
         self._adding_new = True
         self.var_user.set("")
         self.var_server.set("S1")
@@ -1039,6 +1052,12 @@ class DThienHaApp(tk.Tk):
         sess = self.manager.get_session(key)
         if not sess:
             return
+        if self._save_timer_id is not None:
+            try:
+                self.after_cancel(self._save_timer_id)
+            except tk.TclError:
+                pass
+            self._flush_auto_save()
         self._adding_new = False
         self.current_session = sess
         self._current_state = None
@@ -1866,8 +1885,13 @@ class DThienHaApp(tk.Tk):
                 pass
 
         def _work() -> None:
+            is_ephemeral = not username
+            pdir = (
+                browser_profile_dir(username, server_id, base=self.manager.base_dir)
+                if username
+                else ephemeral_browser_profile_dir(server_id, base=self.manager.base_dir)
+            )
             try:
-                pdir = browser_profile_dir(username or "quick", server_id, base=self.manager.base_dir)
                 res = login_via_browser(
                     server_id=server_id,
                     expected_username=username,
@@ -1896,6 +1920,9 @@ class DThienHaApp(tk.Tk):
                 self.after(0, lambda m=str(exc): self._finish_browser_error(m, show_dialog=True))
             except Exception as exc:
                 self.after(0, lambda m=f"Lỗi không mong đợi: {exc}": self._finish_browser_error(m, show_dialog=True))
+            finally:
+                if is_ephemeral:
+                    shutil.rmtree(pdir, ignore_errors=True)
 
         threading.Thread(target=_work, name="dthienha-gui-browser-login", daemon=True).start()
 

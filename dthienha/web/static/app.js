@@ -33,6 +33,7 @@ const state = {
   accounts: [],
   currentKey: "",
   addingNew: false,
+  selectSeq: 0,
   profile: null,
   currentState: null,
   stateByCity: {},
@@ -46,6 +47,7 @@ const state = {
   logChannel: "",
   saveTimer: null,
   browserJobId: "",
+  browserJobTargetKey: "",
   browserPollTimer: null,
   lastLogSig: "",
   ws: null,
@@ -343,6 +345,14 @@ function showLoginView(acc = null) {
   $("gl-user").value = acc ? acc.username : "";
   $("gl-server").value = acc ? acc.server_id : "S1";
   $("gl-proxy").value = acc ? acc.proxy || "" : "";
+  if ($("gl-cookie")) $("gl-cookie").value = "";
+  if ($("gl-connect")) $("gl-connect").value = "";
+  const viewKey = acc ? acc.key : "";
+  const runningHere = !!state.browserJobId && state.browserJobTargetKey === viewKey;
+  setBrowserLoginUI(
+    runningHere,
+    runningHere ? ($("browser-login-status")?.textContent || "Đang mở trình duyệt...") : ""
+  );
   renderTopbar();
 }
 
@@ -369,27 +379,33 @@ function showDashboardView() {
 
 function scheduleProfileSave() {
   if (!state.currentKey || !state.profile) return;
+  const saveKey = state.currentKey;
+  const snapshot = state.profile;
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(async () => {
     try {
-      await saveProfileNow({ silent: true });
+      await saveProfileNow({ silent: true, targetKey: saveKey, profileSnapshot: snapshot });
     } catch (err) {
       showToast(`Lỗi lưu cấu hình: ${err.message}`, "error");
     }
   }, 300);
 }
 
-async function saveProfileNow({ silent = false } = {}) {
+async function saveProfileNow({ silent = false, targetKey = null, profileSnapshot = null } = {}) {
   clearTimeout(state.saveTimer);
   state.saveTimer = null;
-  if (!state.currentKey || !state.profile) return;
+  const key = targetKey || state.currentKey;
+  const payload = profileSnapshot || state.profile;
+  if (!key || !payload) return;
   markSelfProfileEcho();
   try {
-    const res = await api(`/api/accounts/${encKey(state.currentKey)}/profile`, {
+    const res = await api(`/api/accounts/${encKey(key)}/profile`, {
       method: "PUT",
-      body: JSON.stringify(state.profile),
+      body: JSON.stringify(payload),
     });
-    state.profile = res.profile;
+    if (state.currentKey === key) {
+      state.profile = res.profile;
+    }
     if (!silent) showToast("Đã lưu cấu hình.", "success");
   } catch (err) {
     unmarkSelfProfileEcho();
@@ -471,10 +487,15 @@ async function loadAccounts({ keepSelection = true } = {}) {
 
 async function selectAccount(key) {
   if (state.saveTimer && state.currentKey && state.profile) {
-    await saveProfileNow({ silent: true }).catch(() => {});
+    const prevKey = state.currentKey;
+    const prevProfile = state.profile;
+    await saveProfileNow({ silent: true, targetKey: prevKey, profileSnapshot: prevProfile }).catch(() => {});
   }
+  state.selectSeq += 1;
+  const reqSeq = state.selectSeq;
   state.addingNew = false;
   state.currentKey = key;
+  state.profile = null;
   state.currentState = null;
   state.stateByCity = {};
   state.selectedBldCityId = "";
@@ -489,28 +510,38 @@ async function selectAccount(key) {
   }
   try {
     const { profile } = await api(`/api/accounts/${encKey(key)}/profile`);
+    if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
     state.profile = profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
     state.selectedBldCityId = Object.keys(state.profile.building.cities || {}).find((k) => k !== "main") || "";
     if (!acc.session_expired) {
-      await syncBuildings(state.selectedBldCityId, { silent: true, skipRender: true });
-      await syncTechnologies({ silent: true, skipRender: true });
+      await syncBuildings(state.selectedBldCityId, { silent: true, skipRender: true, reqKey: key, reqSeq });
+      if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
+      await syncTechnologies({ silent: true, skipRender: true, reqKey: key, reqSeq });
+      if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
     }
     showDashboardView();
   } catch (err) {
+    if (state.selectSeq !== reqSeq || state.currentKey !== key || state.addingNew) return;
     showToast(err.message, "error");
     showDashboardView();
   }
 }
 
-async function syncBuildings(cityId = "", { silent = false, skipRender = false } = {}) {
-  if (!state.currentKey) return;
+async function syncBuildings(cityId = "", { silent = false, skipRender = false, reqKey = null, reqSeq = null } = {}) {
+  const targetKey = reqKey || state.currentKey;
+  const expectedSeq = reqSeq ?? state.selectSeq;
+  if (!targetKey) return;
   markSelfProfileEcho();
   try {
-    const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/buildings`, {
+    const res = await api(`/api/accounts/${encKey(targetKey)}/sync/buildings`, {
       method: "POST",
       body: JSON.stringify({ city_id: cityId || "" }),
     });
+    if (state.currentKey !== targetKey || state.selectSeq !== expectedSeq || state.addingNew) {
+      unmarkSelfProfileEcho();
+      return;
+    }
     state.profile = res.profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
     state.selectedBldCityId = res.city_id;
@@ -520,18 +551,26 @@ async function syncBuildings(cityId = "", { silent = false, skipRender = false }
     if (!skipRender) renderActiveTab();
   } catch (err) {
     unmarkSelfProfileEcho();
-    if (!silent) showToast(`Lỗi tải công trình: ${err.message}`, "error");
+    if (!silent && state.currentKey === targetKey && state.selectSeq === expectedSeq) {
+      showToast(`Lỗi tải công trình: ${err.message}`, "error");
+    }
   }
 }
 
-async function syncTechnologies({ silent = false, skipRender = false } = {}) {
-  if (!state.currentKey) return;
+async function syncTechnologies({ silent = false, skipRender = false, reqKey = null, reqSeq = null } = {}) {
+  const targetKey = reqKey || state.currentKey;
+  const expectedSeq = reqSeq ?? state.selectSeq;
+  if (!targetKey) return;
   markSelfProfileEcho();
   try {
-    const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/technologies`, {
+    const res = await api(`/api/accounts/${encKey(targetKey)}/sync/technologies`, {
       method: "POST",
       body: JSON.stringify({ city_id: state.profile?.research?.city_id || "" }),
     });
+    if (state.currentKey !== targetKey || state.selectSeq !== expectedSeq || state.addingNew) {
+      unmarkSelfProfileEcho();
+      return;
+    }
     state.profile = res.profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
     state.currentState = res.state;
@@ -540,7 +579,9 @@ async function syncTechnologies({ silent = false, skipRender = false } = {}) {
     if (!skipRender) renderActiveTab();
   } catch (err) {
     unmarkSelfProfileEcho();
-    if (!silent) showToast(`Lỗi tải khoa kỹ: ${err.message}`, "error");
+    if (!silent && state.currentKey === targetKey && state.selectSeq === expectedSeq) {
+      showToast(`Lỗi tải khoa kỹ: ${err.message}`, "error");
+    }
   }
 }
 
@@ -1975,6 +2016,7 @@ async function handleBrowserJobUpdate(job) {
   }
   stopBrowserPolling();
   state.browserJobId = "";
+  state.browserJobTargetKey = "";
   setBrowserLoginUI(false, job.message);
   if (job.state === "succeeded") {
     state.addingNew = false;
@@ -2008,10 +2050,11 @@ async function startBrowserLogin() {
     } else {
       res = await api("/api/browser-login", {
         method: "POST",
-        body: JSON.stringify({ server_id: server, proxy, timeout_seconds: 300 }),
+        body: JSON.stringify({ username: user, server_id: server, proxy, timeout_seconds: 300 }),
       });
     }
     state.browserJobId = res.job.job_id;
+    state.browserJobTargetKey = res.job.target_key || "";
     setBrowserLoginUI(true, res.job.message || "Đang mở trình duyệt...");
     stopBrowserPolling();
     state.browserPollTimer = setInterval(async () => {
@@ -2023,11 +2066,13 @@ async function startBrowserLogin() {
       } catch (err) {
         stopBrowserPolling();
         state.browserJobId = "";
+        state.browserJobTargetKey = "";
         setBrowserLoginUI(false, err.message);
         showToast(err.message, "error");
       }
     }, 1000);
   } catch (err) {
+    state.browserJobTargetKey = "";
     setBrowserLoginUI(false, err.message);
     showToast(err.message, "error");
   }
@@ -2109,8 +2154,17 @@ function bindEvents() {
   };
 
   $("btn-mobile-menu").onclick = () => $("sidebar").classList.toggle("open");
-  $("btn-add-account").onclick = () => {
+  $("btn-add-account").onclick = async () => {
+    if (state.saveTimer && state.currentKey && state.profile) {
+      const prevKey = state.currentKey;
+      const prevProfile = state.profile;
+      await saveProfileNow({ silent: true, targetKey: prevKey, profileSnapshot: prevProfile }).catch(() => {});
+    }
+    state.selectSeq += 1;
     state.addingNew = true;
+    state.profile = null;
+    state.currentState = null;
+    state.stateByCity = {};
     renderSidebar();
     showLoginView(null);
   };
@@ -2159,7 +2213,11 @@ function bindEvents() {
   $("hdr-auto-resume").onchange = syncSessOpts;
   $("btn-account-logout").onclick = async () => {
     if (!state.currentKey) return;
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+    state.selectSeq += 1;
     await api(`/api/accounts/${encKey(state.currentKey)}/logout`, { method: "POST" });
+    state.profile = null;
     state.currentState = null;
     state.stateByCity = {};
     showToast("Đã đăng xuất.");

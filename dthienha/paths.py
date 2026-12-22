@@ -52,6 +52,13 @@ def browser_profile_dir(username: str, server_id: str = "S1", base: Path | None 
     return target
 
 
+def ephemeral_browser_profile_dir(server_id: str = "S1", base: Path | None = None) -> Path:
+    s = safe_filename_part(server_id or "S1")
+    root = ensure_data_dir(base) / "browser_profiles" / "_quick_tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"quick_{s}_", dir=str(root)))
+
+
 def profile_path(username: str, server_id: str, base: Path | None = None) -> Path:
     u = safe_filename_part(username)
     s = safe_filename_part(server_id or "S1")
