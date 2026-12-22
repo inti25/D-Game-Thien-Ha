@@ -26,14 +26,18 @@
           <span id="ws-status-pill" class="pill">⚪ Chờ</span>
         </div>
         <div class="topbar-right">
+          <button id="btn-relogin" class="btn-primary btn-sm hidden" type="button">🔑 Đăng nhập lại</button>
+          <button id="btn-renew-session" class="btn-sm hidden" type="button">🔄 Gia hạn phiên</button>
           <button id="btn-refresh" class="btn-sm hidden" type="button">🔄 Làm mới</button>
           <button id="btn-account-logout" class="btn-danger btn-sm hidden" type="button">🚪 Đăng xuất</button>
         </div>
       </header>
 
       <div id="profile-header-bar" class="profile-bar hidden">
-        <div class="profile-bar-left">
+        <div class="profile-bar-left" style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;">
           <span>📁 Hồ sơ: <strong id="hdr-profile-name">-</strong></span>
+          <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input id="hdr-auto-renew" type="checkbox" checked> Tự gia hạn</label>
+          <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input id="hdr-auto-resume" type="checkbox" checked> Tự chạy lại tác vụ</label>
         </div>
         <div class="profile-bar-right">
           <button id="hdr-profile-save" class="btn-sm" type="button">💾 Lưu</button>

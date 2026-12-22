@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import threading
 import time
@@ -19,10 +20,13 @@ from .auth import (
     apply_proxy_to_session,
     ensure_gameplay_session,
     format_cookie_header,
+    get_current_session_expiry_ms,
     login_with_connect_token,
     login_with_cookie,
     login_with_credentials,
     parse_cookie_header,
+    renew_gameplay_session,
+    watch_session,
 )
 from .battle import (
     BattleMonitorTask,
@@ -67,8 +71,8 @@ from .catalog import (
     TECH_LABELS,
     TRAIN_MORALE_GOALS,
 )
-from .engine import AutomationEngine
-from .gateway import DThienHaGateway, GatewayError
+from .engine import AutomationEngine, TaskStatus
+from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from .logger import setup_logger
 from .military import train_army_morale
 from .paths import browser_profile_dir
@@ -86,6 +90,18 @@ from .tasks.thao_phat import ThaoPhatTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
 TASK_IDS = ("building", "research", "thaophat", "battle", "arena")
+_VN_TZ = timezone(timedelta(hours=7))
+_PROACTIVE_RENEW_COOLDOWN_S = 600.0
+
+
+def _format_expiry_vn(ts_ms: Optional[int]) -> str:
+    if not ts_ms or ts_ms <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=_VN_TZ)
+        return dt.strftime("%d/%m %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
 
 
 @dataclass
@@ -130,6 +146,9 @@ class AccountSession:
         self.session_info: Optional[SessionInfo] = None
         self.gateway: Optional[DThienHaGateway] = None
         self.logged_in: bool = False
+        self.session_expired: bool = False
+        self.session_expires_at: Optional[int] = None
+        self.last_renew_at: Optional[int] = None
         self.last_error: str = ""
         self.last_state: Optional[dict[str, Any]] = None
 
@@ -139,6 +158,15 @@ class AccountSession:
         self._log_lock = threading.Lock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=500)
         self._log_seq = 0
+        self._renew_lock = threading.RLock()
+        self._session_gen: int = 0
+        self._last_saved_cookie: str = ""
+        self._last_proactive_renew_mono: Optional[float] = None
+        self._last_renew_ok_mono: Optional[float] = None
+        self._resume_tasks: list[str] = []
+        self._expire_stop_thread: Optional[threading.Thread] = None
+        self._keepalive_stop = threading.Event()
+        self._keepalive_thread: Optional[threading.Thread] = None
         self.order_guard = OrderGuard()
         self.engine = AutomationEngine(log_cb=self._on_task_log, status_cb=self._on_task_status)
 
@@ -160,6 +188,8 @@ class AccountSession:
 
     def _on_task_status(self, task_id: str, status: str) -> None:
         self._append_log("system", f"Trạng thái {task_id}: {status}")
+        if status == TaskStatus.SESSION_EXPIRED and not self.session_expired:
+            self._mark_session_expired("Phiên đăng nhập đã hết hạn.", replaced=False)
 
     def get_logs(self, *, channel: Optional[str] = None, limit: int = 200) -> list[dict[str, Any]]:
         with self._log_lock:
@@ -183,26 +213,275 @@ class AccountSession:
             apply_proxy_to_session(sess, self.entry.proxy, self.entry.proxy_user, self.entry.proxy_pass)
         return sess
 
-    def _finalize_login(self, sess: requests.Session, info: SessionInfo, *, seed_cookie: str = "") -> SessionInfo:
-        self.session = sess
-        self.session_info = info
-        self.gateway = DThienHaGateway(sess, info.user_id, base_url=self.entry.base_url)
-        self.logged_in = True
-        self.last_error = ""
-        if self.cookie_store is not None:
+    def _persist_cookies(self, seed_cookie: str = "", *, expected_gen: Optional[int] = None) -> None:
+        with self._renew_lock:
+            if self.cookie_store is None or not self.logged_in or self.session is None:
+                return
+            if expected_gen is not None and self._session_gen != expected_gen:
+                return
             merged: dict[str, str] = {}
             if seed_cookie:
                 merged.update(parse_cookie_header(seed_cookie))
-            jar_header = format_cookie_header(getattr(sess, "cookies", None))
+            elif self._last_saved_cookie:
+                merged.update(parse_cookie_header(self._last_saved_cookie))
+            try:
+                jar_header = format_cookie_header(getattr(self.session, "cookies", None))
+            except RuntimeError:
+                jar_header = ""
             if jar_header:
                 merged.update(parse_cookie_header(jar_header))
             final_cookie = format_cookie_header(merged)
-            if final_cookie:
+            if not final_cookie or final_cookie == self._last_saved_cookie:
+                return
+            try:
+                self.cookie_store.save_cookie(self.key, final_cookie)
+                self._last_saved_cookie = final_cookie
+            except OSError:
+                pass
+
+    def refresh_session_expiry(self) -> Optional[int]:
+        with self._renew_lock:
+            sess = self.session
+            gen = self._session_gen
+            if sess is None or not self.logged_in:
+                return None
+        try:
+            exp_ms = get_current_session_expiry_ms(sess, base_url=self.entry.base_url)
+        except Exception:
+            return None
+        with self._renew_lock:
+            if self._session_gen != gen or not self.logged_in:
+                return None
+            if exp_ms:
+                self.session_expires_at = exp_ms
+            self._persist_cookies(expected_gen=gen)
+            return exp_ms
+
+    def _maybe_resume_tasks(self) -> None:
+        with self._renew_lock:
+            to_resume = list(self._resume_tasks)
+            self._resume_tasks.clear()
+            stop_t = self._expire_stop_thread
+            self._expire_stop_thread = None
+        if stop_t is not None and stop_t.is_alive() and stop_t is not threading.current_thread():
+            stop_t.join(timeout=3.0)
+        if not to_resume or not self.profile.session.auto_resume_tasks:
+            return
+        resumed: list[str] = []
+        for tid in to_resume:
+            try:
+                if self.start_task(tid):
+                    resumed.append(TASK_LABELS.get(tid, tid))
+            except (ValueError, GatewayError) as exc:
+                self._append_log("system", f"Không tự chạy lại tác vụ '{tid}': {exc}")
+        if resumed:
+            self._append_log("system", f"▶️ Đã tự chạy lại các tác vụ: {', '.join(resumed)}.")
+
+    def renew_session(self, *, force_reenter: bool = True, reason: str = "") -> dict[str, Any]:
+        with self._renew_lock:
+            sess_obj = self.session
+            gen = self._session_gen
+            was_expired = self.session_expired
+            if sess_obj is None:
+                raise LoginError("Chưa có phiên đăng nhập để gia hạn. Vui lòng đăng nhập lại.")
+            try:
+                info = renew_gameplay_session(
+                    sess_obj,
+                    base_url=self.entry.base_url,
+                    server_id=self.entry.server_id,
+                    force_reenter=force_reenter,
+                )
+            except LoginError as exc:
+                if self._session_gen == gen and (
+                    exc.code in ("SESSION_REPLACED", "SESSION_EXPIRED") or exc.status in (401, 403)
+                ):
+                    self._mark_session_expired(str(exc), replaced=(exc.code == "SESSION_REPLACED"))
+                raise
+            if self._session_gen != gen or self.session is not sess_obj:
+                raise LoginError("Phiên đã đăng xuất.")
+            self.session_info = info
+            if self.gateway is not None:
+                if info.user_id and info.user_id != self.gateway.account_id:
+                    self.gateway.set_account(info.user_id)
+                else:
+                    self.gateway.clear_sync_cache()
+            else:
+                self.gateway = DThienHaGateway(
+                    sess_obj,
+                    info.user_id,
+                    base_url=self.entry.base_url,
+                    on_cookies_updated=self._persist_cookies,
+                    on_session_expired=self._on_gateway_session_expired,
+                )
+            self.logged_in = True
+            self.session_expired = False
+            self.last_error = ""
+            self.last_renew_at = int(time.time() * 1000)
+            self._last_renew_ok_mono = time.monotonic()
+            self._persist_cookies(expected_gen=gen)
+            self.refresh_session_expiry()
+            self._start_keepalive()
+            suffix = f" ({reason})" if reason else ""
+            exp_txt = _format_expiry_vn(self.session_expires_at)
+            exp_suffix = f" · Hạn mới: {exp_txt}" if exp_txt else ""
+            self._append_log("system", f"🔄 Đã gia hạn phiên thành công{suffix}{exp_suffix}.")
+            summary = self.to_summary()
+        if was_expired:
+            self._maybe_resume_tasks()
+            summary = self.to_summary()
+        return {"ok": True, "account": summary}
+
+    def _mark_session_expired(self, message: str, *, replaced: bool = False) -> None:
+        with self._renew_lock:
+            statuses = self.engine.snapshot_statuses(list(TASK_IDS))
+            running = [tid for tid, st in statuses.items() if st.get("running")]
+            for tid in running:
+                if tid not in self._resume_tasks:
+                    self._resume_tasks.append(tid)
+            already = self.session_expired
+            self.session_expired = True
+            self.last_error = message
+            self._keepalive_stop.set()
+            if running:
+                stop_t = threading.Thread(
+                    target=self.engine.stop_all,
+                    name=f"dth-expire-stop-{self.entry.username}",
+                    daemon=True,
+                )
+                self._expire_stop_thread = stop_t
+                stop_t.start()
+        if not already:
+            if replaced:
+                self._append_log(
+                    "system",
+                    f"🟠 Phiên bị thay thế bởi thiết bị khác ({message}). Đã dừng an toàn — vui lòng đăng nhập lại.",
+                )
+            else:
+                self._append_log(
+                    "system",
+                    f"🟠 Hết hạn phiên ({message}). Đã ghi nhớ {len(self._resume_tasks)} tác vụ — đăng nhập lại để tự chạy tiếp.",
+                )
+
+    def _on_gateway_session_expired(self, exc: SessionExpiredError) -> bool:
+        if exc.code == "SESSION_REPLACED":
+            self._mark_session_expired(str(exc), replaced=True)
+            return False
+        with self._renew_lock:
+            if self.session_expired or not self.logged_in or self.session is None:
+                return False
+            if not self.profile.session.auto_renew:
+                self._mark_session_expired(str(exc), replaced=False)
+                return False
+            if self._last_renew_ok_mono is not None and (time.monotonic() - self._last_renew_ok_mono) < 5.0:
+                return True
+            try:
+                self.renew_session(force_reenter=True, reason="tự phục hồi lỗi 401/403")
+                return True
+            except (LoginError, GatewayError) as r_exc:
+                self._mark_session_expired(f"{exc} (tự gia hạn thất bại: {r_exc})", replaced=False)
+                return False
+
+    def _keepalive_step(self) -> str:
+        with self._renew_lock:
+            if not self.logged_in or self.session_expired or self.session is None:
+                return "skipped"
+            if not self.profile.session.auto_renew:
+                return "skipped"
+            sess = self.session
+            gen = self._session_gen
+        try:
+            w = watch_session(sess, base_url=self.entry.base_url)
+            self._persist_cookies(expected_gen=gen)
+            if isinstance(w, dict) and w.get("active") is False:
+                if str(w.get("code") or "") == "SESSION_REPLACED":
+                    self._mark_session_expired(
+                        str(w.get("error") or "Phiên bị thay thế bởi thiết bị khác."),
+                        replaced=True,
+                    )
+                    return "expired"
+                ok = self._on_gateway_session_expired(SessionExpiredError("Phiên không còn hoạt động."))
+                return "recovered" if ok else "expired"
+        except LoginError as exc:
+            low = str(exc).lower()
+            is_replaced = exc.code == "SESSION_REPLACED" or (
+                not exc.code and ("thiết bị khác" in low or "replaced" in low)
+            )
+            if is_replaced:
+                self._mark_session_expired(str(exc), replaced=True)
+                return "expired"
+            ok = self._on_gateway_session_expired(SessionExpiredError(str(exc), status=exc.status, code=exc.code))
+            return "recovered" if ok else "expired"
+        except Exception:
+            return "error"
+
+        self.refresh_session_expiry()
+        if self.session_expires_at:
+            rem_s = (self.session_expires_at - int(time.time() * 1000)) / 1000.0
+            cooldown_ok = (
+                self._last_proactive_renew_mono is None
+                or (time.monotonic() - self._last_proactive_renew_mono) >= _PROACTIVE_RENEW_COOLDOWN_S
+            )
+            if rem_s <= self.profile.session.renew_before_seconds and cooldown_ok:
+                self._last_proactive_renew_mono = time.monotonic()
                 try:
-                    self.cookie_store.save_cookie(self.key, final_cookie)
-                except OSError:
-                    pass
-        self._append_log("system", f"Đã đăng nhập: {info.login or self.entry.username} (id={info.user_id}, server={self.entry.server_id}).")
+                    self.renew_session(force_reenter=True, reason="sắp hết hạn")
+                    return "renewed"
+                except (LoginError, GatewayError) as exc:
+                    self._append_log("system", f"Chưa gia hạn chủ động được: {exc}")
+                    return "renew_failed"
+        return "ok"
+
+    def _start_keepalive(self) -> None:
+        self._stop_keepalive(wait=False)
+        self._keepalive_stop = threading.Event()
+        stop_ev = self._keepalive_stop
+
+        def _loop() -> None:
+            while not stop_ev.is_set():
+                interval = max(30, int(self.profile.session.keepalive_interval_seconds or 300))
+                if stop_ev.wait(timeout=interval):
+                    break
+                if stop_ev.is_set():
+                    break
+                self._keepalive_step()
+
+        t = threading.Thread(target=_loop, name=f"dth-keepalive-{self.entry.username}", daemon=True)
+        self._keepalive_thread = t
+        t.start()
+
+    def _stop_keepalive(self, *, wait: bool = False) -> None:
+        self._keepalive_stop.set()
+        t = self._keepalive_thread
+        if wait and t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
+        self._keepalive_thread = None
+
+    def _finalize_login(self, sess: requests.Session, info: SessionInfo, *, seed_cookie: str = "") -> SessionInfo:
+        with self._renew_lock:
+            self._session_gen += 1
+            gen = self._session_gen
+            self.session = sess
+            self.session_info = info
+            self.gateway = DThienHaGateway(
+                sess,
+                info.user_id,
+                base_url=self.entry.base_url,
+                on_cookies_updated=self._persist_cookies,
+                on_session_expired=self._on_gateway_session_expired,
+            )
+            self.logged_in = True
+            self.session_expired = False
+            self.last_error = ""
+            self._last_saved_cookie = ""
+            self._last_proactive_renew_mono = None
+            self._last_renew_ok_mono = None
+            self._persist_cookies(seed_cookie=seed_cookie, expected_gen=gen)
+        self.refresh_session_expiry()
+        self._start_keepalive()
+        exp_txt = _format_expiry_vn(self.session_expires_at)
+        exp_suffix = f", hết hạn {exp_txt}" if exp_txt else ""
+        self._append_log("system", f"Đã đăng nhập: {info.login or self.entry.username} (id={info.user_id}, server={self.entry.server_id}{exp_suffix}).")
+        self._maybe_resume_tasks()
         return info
 
     def login(
@@ -294,17 +573,28 @@ class AccountSession:
             return None
 
     def logout(self) -> None:
+        with self._renew_lock:
+            self._session_gen += 1
+            self._stop_keepalive()
+            self._resume_tasks.clear()
+            self._expire_stop_thread = None
+            self.logged_in = False
+            self.session_expired = False
+            self.session_expires_at = None
+            self.last_renew_at = None
+            self._last_saved_cookie = ""
+            self._last_proactive_renew_mono = None
+            self._last_renew_ok_mono = None
+            self.gateway = None
+            self.session = None
+            self.session_info = None
+            self.last_state = None
+            if self.cookie_store is not None:
+                try:
+                    self.cookie_store.delete_cookie(self.key)
+                except OSError:
+                    pass
         self.engine.stop_all()
-        self.logged_in = False
-        self.gateway = None
-        self.session = None
-        self.session_info = None
-        self.last_state = None
-        if self.cookie_store is not None:
-            try:
-                self.cookie_store.delete_cookie(self.key)
-            except OSError:
-                pass
         self._append_log("system", "Đã đăng xuất phiên.")
 
     def save_profile(self, profile: Optional[Profile] = None) -> Profile:
@@ -547,6 +837,8 @@ class AccountSession:
     def start_task(self, task_id: str) -> bool:
         if not self.logged_in or self.gateway is None:
             raise GatewayError("Cần đăng nhập trước khi khởi chạy tác vụ.")
+        if self.session_expired:
+            raise GatewayError("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.")
         if task_id not in TASK_IDS:
             raise ValueError(f"Tác vụ không hợp lệ: {task_id}")
 
@@ -908,6 +1200,7 @@ class AccountSession:
         return self.engine.stop(task_id)
 
     def stop_all(self) -> None:
+        self._stop_keepalive()
         self.engine.stop_all()
 
     def to_summary(self) -> dict[str, Any]:
@@ -918,6 +1211,11 @@ class AccountSession:
             "base_url": self.entry.base_url,
             "proxy": self.entry.proxy,
             "logged_in": self.logged_in,
+            "session_expired": self.session_expired,
+            "session_expires_at": self.session_expires_at,
+            "session_expires_label": _format_expiry_vn(self.session_expires_at),
+            "last_renew_at": self.last_renew_at,
+            "resume_tasks": list(self._resume_tasks),
             "user_id": self.session_info.user_id if self.session_info else "",
             "last_error": self.last_error,
             "profile_filename": self.profile_store.path.name,

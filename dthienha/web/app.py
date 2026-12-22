@@ -201,6 +201,14 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         sess.logout()
         return {"account": sess.to_summary()}
 
+    @app.post("/api/accounts/{key}/session/renew")
+    def renew_account_session(key: str) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.renew_session(force_reenter=True, reason="thủ công")
+        except (LoginError, GatewayError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/accounts/{key}/state")
     def get_account_state(key: str, city_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
         sess = _require_session(key)

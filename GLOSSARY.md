@@ -16,6 +16,14 @@ _Avoid_: Auto-login, bypass Turnstile, bot browser
 Nơi lưu trữ tách biệt và được bảo vệ các cookie đã đăng nhập trên máy người dùng, giúp công cụ tự khôi phục phiên làm việc ở những lần mở sau và xóa sạch khi đăng xuất.
 _Avoid_: File mật khẩu, token cache trong settings
 
+**Gia hạn Phiên**:
+Cơ chế tự động duy trì và cấp lại phiên làm việc hợp lệ (lưu cookie xoay vòng, kiểm tra hạn phiên định kỳ và vào lại máy chủ khi phiên gameplay bị ngắt) mà không can thiệp bước xác minh người thật.
+_Avoid_: Auto-relogin, bypass session
+
+**Hạn Phiên**:
+Thời điểm hết hiệu lực của phiên đăng nhập hiện tại do máy chủ trò chơi cung cấp, làm căn cứ để hiển thị và chủ động **Gia hạn Phiên** trước khi gián đoạn.
+_Avoid_: TTL, token timeout
+
 ## Quản trị Thành trì
 
 **Thành trì**:

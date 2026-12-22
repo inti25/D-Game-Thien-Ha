@@ -12,6 +12,8 @@ Lưu ý quan trọng về Cloudflare Turnstile:
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime
+import math
 import re
 from typing import Any, Optional
 from urllib.parse import quote, urlsplit
@@ -30,6 +32,11 @@ _HEX64_RE = re.compile(r"([0-9a-f]{64})", re.IGNORECASE)
 
 class LoginError(Exception):
     """Lỗi đăng nhập chung."""
+
+    def __init__(self, message: str = "", *, status: int = 0, code: str = ""):
+        super().__init__(message)
+        self.status = int(status or 0)
+        self.code = str(code or "")
 
 
 class TurnstileRequiredError(LoginError):
@@ -221,7 +228,11 @@ def _post_account(
         raise LoginError(f"Phản hồi /account không hợp lệ (HTTP {resp.status_code}).")
 
     if resp.status_code >= 400:
-        raise LoginError(str(data.get("error") or f"Lỗi xác thực (HTTP {resp.status_code})."))
+        raise LoginError(
+            str(data.get("error") or f"Lỗi xác thực (HTTP {resp.status_code})."),
+            status=resp.status_code,
+            code=str(data.get("code") or ""),
+        )
     return data
 
 
@@ -283,10 +294,11 @@ def ensure_gameplay_session(
     *,
     base_url: str = DEFAULT_BASE_URL,
     server_id: str = "S1",
+    force: bool = False,
     timeout: float = 20.0,
 ) -> SessionInfo:
     """Đảm bảo phiên đã vào đúng máy chủ game (`play=True`) để gọi `/api/*`."""
-    if info.play:
+    if info.play and not force:
         return info
     connect_url = enter_server(session, server_id=server_id, base_url=base_url, timeout=timeout)
     exchange_connect_token(session, connect_url, base_url=base_url, timeout=timeout)
@@ -384,3 +396,77 @@ def watch_session(
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     return _post_account(session, {"op": "watch"}, base_url=base_url, timeout=timeout)
+
+
+def _numeric_to_ms(val: float) -> Optional[int]:
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return int(val if val >= 1e11 else val * 1000.0)
+
+
+def parse_timestamp_ms(raw: Any) -> Optional[int]:
+    """Chuyển epoch ms, epoch giây hoặc chuỗi ISO-8601 sang epoch milliseconds."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return _numeric_to_ms(float(raw))
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return _numeric_to_ms(float(text))
+    except ValueError:
+        pass
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        return int(datetime.fromisoformat(iso).timestamp() * 1000.0)
+    except (ValueError, OverflowError):
+        return None
+
+
+def fetch_account_sessions(
+    session: requests.Session,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Gọi `POST /account {"op": "sessions"}` để lấy danh sách phiên đăng nhập hiện hành."""
+    data = _post_account(session, {"op": "sessions"}, base_url=base_url, timeout=timeout)
+    items = data.get("items") or []
+    return [i for i in items if isinstance(i, dict)]
+
+
+def get_current_session_expiry_ms(
+    session: requests.Session,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout: float = 15.0,
+) -> Optional[int]:
+    """Trả thời điểm hết hạn (epoch ms) của phiên hiện tại từ `op: sessions`."""
+    items = fetch_account_sessions(session, base_url=base_url, timeout=timeout)
+    if not items:
+        return None
+    current = next((i for i in items if i.get("current")), items[0])
+    return parse_timestamp_ms(current.get("expires"))
+
+
+def renew_gameplay_session(
+    session: requests.Session,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    server_id: str = "S1",
+    force_reenter: bool = False,
+    timeout: float = 20.0,
+) -> SessionInfo:
+    """Gia hạn / cấp lại phiên gameplay bằng `me` → (`enter` → `exchange` → `me`), không cần Turnstile."""
+    info = fetch_account_me(session, base_url=base_url, server_id=server_id, timeout=timeout)
+    if not info.user_id:
+        raise LoginError("Phiên tài khoản đã hết hạn, cần đăng nhập lại.", status=401, code="SESSION_EXPIRED")
+    return ensure_gameplay_session(
+        session,
+        info,
+        base_url=base_url,
+        server_id=server_id,
+        force=force_reenter,
+        timeout=timeout,
+    )

@@ -615,6 +615,34 @@ class ArenaProfile:
 
 
 @dataclass
+class SessionProfile:
+    auto_renew: bool = True
+    auto_resume_tasks: bool = True
+    keepalive_interval_seconds: int = 300
+    renew_before_seconds: int = 1800
+
+    def __post_init__(self) -> None:
+        self.auto_renew = bool(self.auto_renew)
+        self.auto_resume_tasks = bool(self.auto_resume_tasks)
+        self.keepalive_interval_seconds = _to_int(self.keepalive_interval_seconds, 300, min_val=30, max_val=3600)
+        self.renew_before_seconds = _to_int(self.renew_before_seconds, 1800, min_val=60, max_val=86400)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "SessionProfile":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            auto_renew=bool(data.get("auto_renew", True)),
+            auto_resume_tasks=bool(data.get("auto_resume_tasks", True)),
+            keepalive_interval_seconds=_to_int(data.get("keepalive_interval_seconds"), 300, min_val=30, max_val=3600),
+            renew_before_seconds=_to_int(data.get("renew_before_seconds"), 1800, min_val=60, max_val=86400),
+        )
+
+
+@dataclass
 class Profile:
     version: int = PROFILE_SCHEMA_VERSION
     username: str = ""
@@ -624,6 +652,7 @@ class Profile:
     thao_phat: ThaoPhatProfile = field(default_factory=ThaoPhatProfile)
     battle: BattleProfile = field(default_factory=BattleProfile)
     arena: ArenaProfile = field(default_factory=ArenaProfile)
+    session: SessionProfile = field(default_factory=SessionProfile)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -635,6 +664,7 @@ class Profile:
             "thao_phat": self.thao_phat.to_dict(),
             "battle": self.battle.to_dict(),
             "arena": self.arena.to_dict(),
+            "session": self.session.to_dict(),
         }
 
     @classmethod
@@ -651,6 +681,7 @@ class Profile:
             thao_phat=ThaoPhatProfile.from_dict(tp_raw),
             battle=BattleProfile.from_dict(data.get("battle"), fallback_thao_phat=tp_raw if isinstance(tp_raw, dict) else None),
             arena=ArenaProfile.from_dict(data.get("arena")),
+            session=SessionProfile.from_dict(data.get("session")),
         )
 
 

@@ -163,6 +163,7 @@ class DThienHaApp(tk.Tk):
         self._syncing_ui: bool = False
         self._browser_cancel: Optional[threading.Event] = None
         self._browser_running: bool = False
+        self._last_sidebar_sig: tuple = ()
 
         self._setup_styles()
         self._build_shell()
@@ -271,11 +272,21 @@ class DThienHaApp(tk.Tk):
 
         self.btn_logout = ttk.Button(topbar, text="🚪 Đăng xuất", style="Danger.TButton", command=self._on_logout)
         self.btn_refresh = ttk.Button(topbar, text="🔄 Làm mới", style="Action.TButton", command=self._on_refresh_all)
+        self.btn_renew_session = ttk.Button(topbar, text="🔄 Gia hạn phiên", style="Action.TButton", command=self._on_renew_session)
+        self.btn_relogin = ttk.Button(topbar, text="🔑 Đăng nhập lại", style="Primary.TButton", command=self._on_relogin_click)
 
         # Profile bar (chỉ hiện khi vào Dashboard)
         self.profile_bar = tk.Frame(self.workspace, bg="#141724", highlightbackground=BORDER, highlightthickness=1)
         self.lbl_profile_name = tk.Label(self.profile_bar, text="📁 Hồ sơ: -", bg="#141724", fg=MUTED, font=("Segoe UI", 9))
         self.lbl_profile_name.pack(side="left", padx=12, pady=5)
+        self.var_sess_auto_renew = tk.BooleanVar(value=True)
+        self.var_sess_auto_resume = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.profile_bar, text="Tự gia hạn", variable=self.var_sess_auto_renew, command=self._schedule_auto_save).pack(
+            side="left", padx=(8, 4), pady=3
+        )
+        ttk.Checkbutton(self.profile_bar, text="Tự chạy lại tác vụ", variable=self.var_sess_auto_resume, command=self._schedule_auto_save).pack(
+            side="left", padx=4, pady=3
+        )
         ttk.Button(self.profile_bar, text="📂 Nạp JSON", style="Action.TButton", command=self._import_profile_json).pack(
             side="right", padx=(4, 10), pady=3
         )
@@ -928,7 +939,7 @@ class DThienHaApp(tk.Tk):
         cur = "" if self._adding_new or not self.current_session else self.current_session.key
         self.acc_tree.delete(*self.acc_tree.get_children(""))
         for acc in self.manager.list_accounts():
-            badge = "🟢 On" if acc["logged_in"] else "⚪ Chờ"
+            badge = "🟠 Hết" if acc.get("session_expired") else ("🟢 On" if acc["logged_in"] else "⚪ Chờ")
             self.acc_tree.insert("", "end", iid=acc["key"], text=acc["key"], values=(badge,))
         if cur and self.acc_tree.exists(cur):
             self.acc_tree.selection_set(cur)
@@ -937,6 +948,8 @@ class DThienHaApp(tk.Tk):
         self.dashboard_view.pack_forget()
         self.profile_bar.pack_forget()
         self.btn_refresh.pack_forget()
+        self.btn_renew_session.pack_forget()
+        self.btn_relogin.pack_forget()
         self.btn_logout.pack_forget()
         self.login_view.pack(fill="both", expand=True)
 
@@ -961,6 +974,11 @@ class DThienHaApp(tk.Tk):
         self.login_view.pack_forget()
         self.btn_logout.pack(side="right", padx=(4, 12), pady=6)
         self.btn_refresh.pack(side="right", padx=4, pady=6)
+        self.btn_renew_session.pack(side="right", padx=4, pady=6)
+        if self.current_session.session_expired:
+            self.btn_relogin.pack(side="right", padx=4, pady=6)
+        else:
+            self.btn_relogin.pack_forget()
         self.profile_bar.pack(fill="x", before=self.content_holder)
         self.dashboard_view.pack(fill="both", expand=True)
         self.lbl_ws_title.config(text=self.current_session.key)
@@ -1028,7 +1046,8 @@ class DThienHaApp(tk.Tk):
         self._selected_bld_city_id = ""
         if sess.logged_in:
             self._show_dashboard_view()
-            self._on_refresh_all()
+            if not sess.session_expired:
+                self._on_refresh_all()
         else:
             self._show_login_view()
 
@@ -1182,6 +1201,10 @@ class DThienHaApp(tk.Tk):
             self._sync_arena_officer_combos()
             self._update_arena_total_label()
 
+            sp = prof.session
+            self.var_sess_auto_renew.set(sp.auto_renew)
+            self.var_sess_auto_resume.set(sp.auto_resume_tasks)
+
             self._render_bases_tree()
             self._render_bld_tree()
             self._render_res_tree()
@@ -1271,6 +1294,8 @@ class DThienHaApp(tk.Tk):
                 gears = [cb.get_key() or None for cb in self._ar_gear_cbs[kind]]
                 new_groups.append(ArenaGroupConfig(kind=kind, count=cnt, gear=gears))
         ap.groups = new_groups
+        prof.session.auto_renew = self.var_sess_auto_renew.get()
+        prof.session.auto_resume_tasks = self.var_sess_auto_resume.get()
         self.current_session.save_profile(prof)
 
     # -----------------------------------------------------------------------
@@ -1746,8 +1771,60 @@ class DThienHaApp(tk.Tk):
                 text=f"⏹️ Dừng {lbl}" if running else f"▶️ Bắt đầu {lbl}",
                 style="Danger.TButton" if running else "Success.TButton",
             )
-        if self.current_session.logged_in:
-            self.lbl_ws_status.config(text=f"🟢 Online: {self.current_session.session_info.user_id if self.current_session.session_info else ''}", fg="#4ade80")
+        if self.current_session.session_expired:
+            self.lbl_ws_status.config(text="🟠 Hết hạn phiên", fg="#f59e0b")
+            if self.dashboard_view.winfo_ismapped() and not self.btn_relogin.winfo_ismapped():
+                self.btn_relogin.pack(side="right", padx=4, pady=6)
+        elif self.current_session.logged_in:
+            summ = self.current_session.to_summary()
+            exp_txt = f" · Hết hạn {summ['session_expires_label']}" if summ.get("session_expires_label") else ""
+            uid = summ.get("user_id") or self.current_session.entry.username
+            self.lbl_ws_status.config(text=f"🟢 Online: {uid}{exp_txt}", fg="#4ade80")
+            self.btn_relogin.pack_forget()
+
+    def _on_relogin_click(self) -> None:
+        if not self.current_session:
+            return
+        self._show_login_view()
+
+    def _on_renew_session(self) -> None:
+        sess = self.current_session
+        if not sess:
+            return
+        self.btn_renew_session.configure(state="disabled")
+
+        def _work() -> None:
+            try:
+                sess.renew_session(force_reenter=True, reason="thủ công")
+
+                def _ok() -> None:
+                    self.btn_renew_session.configure(state="normal")
+                    if self.current_session is not sess:
+                        return
+                    self._update_toggle_buttons()
+                    self._refresh_sidebar()
+                    self._render_logs_now()
+                    messagebox.showinfo("Gia hạn phiên", "Đã gia hạn phiên thành công!")
+
+                try:
+                    self.after(0, _ok)
+                except tk.TclError:
+                    pass
+            except (LoginError, GatewayError) as exc:
+                def _err(m=str(exc)) -> None:
+                    self.btn_renew_session.configure(state="normal")
+                    if self.current_session is not sess:
+                        return
+                    self._update_toggle_buttons()
+                    self._refresh_sidebar()
+                    messagebox.showerror("Không gia hạn được phiên", m)
+
+                try:
+                    self.after(0, _err)
+                except tk.TclError:
+                    pass
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _toggle_task(self, task_id: str) -> None:
         if not self.current_session:
@@ -2151,17 +2228,25 @@ class DThienHaApp(tk.Tk):
             messagebox.showerror("Không rút quân được", str(exc))
 
     def _poll_ui(self) -> None:
+        accounts = self.manager.list_accounts()
+        sig = tuple((a["key"], bool(a["logged_in"]), bool(a.get("session_expired"))) for a in accounts)
+        if sig != self._last_sidebar_sig:
+            self._last_sidebar_sig = sig
+            self._refresh_sidebar()
         if self.current_session and self.current_session.logged_in:
-            self._update_toggle_buttons()
-            self._render_logs_now()
-            try:
-                cur_tab = self.notebook.tab(self.notebook.select(), "text")
-                if "Chiến Trường" in cur_tab:
-                    self._refresh_battle_async()
-                elif "Lôi Đài" in cur_tab:
-                    self._refresh_arena_async()
-            except tk.TclError:
-                pass
+            in_dashboard = bool(self.dashboard_view.winfo_ismapped())
+            if in_dashboard:
+                self._update_toggle_buttons()
+                self._render_logs_now()
+                if not self.current_session.session_expired:
+                    try:
+                        cur_tab = self.notebook.tab(self.notebook.select(), "text")
+                        if "Chiến Trường" in cur_tab:
+                            self._refresh_battle_async()
+                        elif "Lôi Đài" in cur_tab:
+                            self._refresh_arena_async()
+                    except tk.TclError:
+                        pass
         self.after(3000, self._poll_ui)
 
     def _on_close(self) -> None:

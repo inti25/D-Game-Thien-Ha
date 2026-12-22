@@ -137,6 +137,8 @@ class DThienHaGateway:
         timeout: float = 25.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         max_retries: int = 2,
+        on_cookies_updated: Optional[Callable[[], None]] = None,
+        on_session_expired: Optional[Callable[[SessionExpiredError], bool]] = None,
     ):
         self.session = session
         self.account_id = str(account_id)
@@ -145,6 +147,8 @@ class DThienHaGateway:
         self.timeout = float(timeout)
         self._sleep = sleep_fn
         self.max_retries = max(1, int(max_retries))
+        self._on_cookies_updated = on_cookies_updated
+        self._on_session_expired = on_session_expired
         self._coin: int = 0
         self._default_city_id: Optional[str] = None
         self._sync_cache: dict[str, dict[str, Any]] = {}
@@ -156,6 +160,17 @@ class DThienHaGateway:
                 headers_attr.update({"User-Agent": USER_AGENT})
             except Exception:
                 pass
+
+    def set_session_hooks(
+        self,
+        *,
+        on_cookies_updated: Optional[Callable[[], None]] = None,
+        on_session_expired: Optional[Callable[[SessionExpiredError], bool]] = None,
+    ) -> None:
+        if on_cookies_updated is not None:
+            self._on_cookies_updated = on_cookies_updated
+        if on_session_expired is not None:
+            self._on_session_expired = on_session_expired
 
     def set_account(self, account_id: str) -> None:
         with self._sync_lock:
@@ -198,6 +213,7 @@ class DThienHaGateway:
         city_id: Optional[str] = None,
         sync_tag: Optional[str] = None,
         retry: bool = True,
+        _recovered: bool = False,
     ) -> dict[str, Any]:
         url = f"{self.base_url}/api/{path.lstrip('/')}"
         method = "POST" if payload is not None else "GET"
@@ -223,6 +239,20 @@ class DThienHaGateway:
                     continue
                 raise GatewayError(f"Mất kết nối máy chủ ({path}): {exc}", status=0) from exc
 
+            if self._on_cookies_updated is not None:
+                resp_headers = getattr(resp, "headers", None)
+                has_set_cookie = False
+                if resp_headers is not None:
+                    try:
+                        has_set_cookie = bool(resp_headers.get("Set-Cookie"))
+                    except Exception:
+                        has_set_cookie = False
+                if has_set_cookie:
+                    try:
+                        self._on_cookies_updated()
+                    except Exception:
+                        pass
+
             try:
                 data = resp.json()
             except ValueError:
@@ -242,7 +272,27 @@ class DThienHaGateway:
             ):
                 code = str(data.get("code") or "")
                 msg = str(data.get("error") or "Phiên đăng nhập đã hết hạn hoặc bị thay thế.")
-                raise SessionExpiredError(msg, status=resp.status_code, code=code)
+                exc = SessionExpiredError(msg, status=resp.status_code, code=code)
+                if not _recovered and self._on_session_expired is not None:
+                    recovered = False
+                    try:
+                        recovered = bool(self._on_session_expired(exc))
+                    except Exception:
+                        recovered = False
+                    if recovered:
+                        next_sync_tag = None
+                        if sync_tag:
+                            self.clear_sync_cache()
+                            next_sync_tag = "v2:start"
+                        return self._request(
+                            path,
+                            payload=payload,
+                            city_id=city_id,
+                            sync_tag=next_sync_tag,
+                            retry=retry,
+                            _recovered=True,
+                        )
+                raise exc
 
             if resp.status_code >= 400:
                 if attempt < attempts and resp.status_code >= 500:

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -15,16 +16,18 @@ from .auth import (
     TurnstileRequiredError,
     apply_proxy_to_session,
     ensure_gameplay_session,
+    format_cookie_header,
     login_with_connect_token,
     login_with_cookie,
     login_with_credentials,
+    renew_gameplay_session,
 )
 from .arena import ArenaTask
 from .battle import BattleMonitorTask, BattleTacticsConfig
 from .browser_login import login_via_browser
 from .catalog import BUILDING_LABELS, CAMPAIGN_CATALOG, DEFAULT_BASE_URL, TARGET_MODES, TECH_LABELS
 from .engine import AutomationEngine
-from .gateway import DThienHaGateway, GatewayError
+from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from .military import provision_squads, train_army_morale
 from .paths import browser_profile_dir
 from .profile import BuildingCityConfig, BuildingPlan, ProfileStore, TechPlan
@@ -68,6 +71,77 @@ def _save_cli_session(
     return entry
 
 
+def _attach_cli_gateway_renewal(
+    gw: DThienHaGateway,
+    sess: requests.Session,
+    *,
+    username: str,
+    server_id: str,
+    base_url: str,
+    auto_renew: bool = True,
+    initial_cookie: str = "",
+    cookie_store: Optional[SessionCookieStore] = None,
+) -> None:
+    lock = threading.Lock()
+    store = cookie_store if cookie_store is not None else SessionCookieStore()
+    key = AccountEntry(username=username, server_id=server_id, base_url=base_url).canonical_key
+    state = {
+        "last_cookie": initial_cookie,
+        "expired": False,
+        "last_renew_ok_mono": None,
+    }
+
+    def _save_cookies() -> None:
+        with lock:
+            try:
+                hdr = format_cookie_header(getattr(sess, "cookies", None))
+            except RuntimeError:
+                return
+            if hdr and hdr != state["last_cookie"]:
+                try:
+                    store.save_cookie(key, hdr)
+                    state["last_cookie"] = hdr
+                except OSError:
+                    pass
+
+    def _recover(exc: SessionExpiredError) -> bool:
+        if exc.code == "SESSION_REPLACED":
+            with lock:
+                state["expired"] = True
+            print(f"[Phiên] Bị thay thế bởi thiết bị khác: {exc}", flush=True)
+            return False
+        if not auto_renew:
+            return False
+        with lock:
+            if state["expired"]:
+                return False
+            last_ok = state["last_renew_ok_mono"]
+            if last_ok is not None and (time.monotonic() - last_ok) < 5.0:
+                return True
+            try:
+                new_info = renew_gameplay_session(
+                    sess,
+                    base_url=base_url,
+                    server_id=server_id,
+                    force_reenter=True,
+                )
+                if new_info.user_id and new_info.user_id != gw.account_id:
+                    gw.set_account(new_info.user_id)
+                else:
+                    gw.clear_sync_cache()
+                state["last_renew_ok_mono"] = time.monotonic()
+            except LoginError as r_exc:
+                state["expired"] = True
+                print(f"[Phiên] Tự gia hạn thất bại: {r_exc}", flush=True)
+                return False
+        _save_cookies()
+        print(f"[Phiên] Đã tự động gia hạn phiên gameplay ({exc}).", flush=True)
+        return True
+
+    _save_cookies()
+    gw.set_session_hooks(on_cookies_updated=_save_cookies, on_session_expired=_recover)
+
+
 def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway, str, str]:
     base_url = getattr(args, "base_url", None) or cfg.get("base_url") or DEFAULT_BASE_URL
     server_id = (getattr(args, "server", None) or cfg.get("server_id") or "S1").strip().upper()
@@ -96,6 +170,8 @@ def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway,
     if proxy:
         apply_proxy_to_session(sess, proxy, proxy_user, proxy_pass)
 
+    cookie_store: Optional[SessionCookieStore] = None
+    initial_cookie = ""
     if force_browser:
         pdir = browser_profile_dir(username or "cli", server_id)
         res = login_via_browser(
@@ -112,6 +188,7 @@ def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway,
         )
         info = login_with_cookie(sess, res.cookie_header, base_url=base_url, server_id=server_id)
         resolved_user = info.login or username or info.user_id
+        initial_cookie = res.cookie_header
         _save_cli_session(
             resolved_user,
             server_id,
@@ -121,10 +198,8 @@ def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway,
             proxy_user=proxy_user,
             proxy_pass=proxy_pass,
         )
-        gw = DThienHaGateway(sess, info.user_id, base_url=base_url)
-        return gw, resolved_user, server_id
-
-    if cookie:
+    elif cookie:
+        initial_cookie = cookie
         info = login_with_cookie(sess, cookie, base_url=base_url, server_id=server_id)
         if not info.play:
             info = ensure_gameplay_session(sess, info, base_url=base_url, server_id=server_id)
@@ -133,11 +208,12 @@ def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway,
     elif username and password:
         info = login_with_credentials(sess, username, password, server_id=server_id, base_url=base_url)
     else:
-        store = SessionCookieStore()
+        cookie_store = SessionCookieStore()
         reg = AccountRegistryStore().load()
         candidate_key = f"{username} @ {server_id}" if username else reg.last_account
-        saved_cookie = store.load_cookie(candidate_key) if candidate_key else ""
+        saved_cookie = cookie_store.load_cookie(candidate_key) if candidate_key else ""
         if saved_cookie:
+            initial_cookie = saved_cookie
             entry = reg.accounts.get(candidate_key)
             if entry is not None:
                 base_url = getattr(args, "base_url", None) or cfg.get("base_url") or entry.base_url
@@ -145,7 +221,9 @@ def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway,
                 username = username or entry.username
                 if not proxy and entry.proxy:
                     proxy = entry.proxy
-                    apply_proxy_to_session(sess, entry.proxy, entry.proxy_user, entry.proxy_pass)
+                    proxy_user = proxy_user or entry.proxy_user
+                    proxy_pass = proxy_pass or entry.proxy_pass
+                    apply_proxy_to_session(sess, proxy, proxy_user, proxy_pass)
             try:
                 info = login_with_cookie(sess, saved_cookie, base_url=base_url, server_id=server_id)
                 if not info.play:
@@ -161,8 +239,24 @@ def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway,
                 "hoặc cung cấp `--cookie` / `--connect-url`."
             )
 
+    resolved_user = info.login or username or info.user_id
+    auto_renew = True
+    try:
+        auto_renew = bool(ProfileStore(resolved_user, server_id).load().session.auto_renew)
+    except Exception:
+        auto_renew = True
     gw = DThienHaGateway(sess, info.user_id, base_url=base_url)
-    return gw, (info.login or username or info.user_id), server_id
+    _attach_cli_gateway_renewal(
+        gw,
+        sess,
+        username=resolved_user,
+        server_id=server_id,
+        base_url=base_url,
+        auto_renew=auto_renew,
+        initial_cookie=initial_cookie,
+        cookie_store=cookie_store,
+    )
+    return gw, resolved_user, server_id
 
 
 def _add_auth_args(parser: argparse.ArgumentParser) -> None:

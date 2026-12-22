@@ -113,7 +113,7 @@ function currentAccount() {
 
 function runningTaskLabels(acc) {
   if (!acc?.tasks) return "";
-  const active = ["building", "research", "thaophat", "battle"]
+  const active = ["building", "research", "thaophat", "battle", "arena"]
     .filter((tid) => acc.tasks[tid]?.running)
     .map((tid) => taskLabel(tid));
   return active.length ? `Đang chạy: ${active.join(", ")}` : "";
@@ -155,8 +155,8 @@ function renderSidebar() {
           <span>${esc(a.username)}</span>
           <span class="pill">${esc(a.server_id)}</span>
         </div>
-        <div class="account-card-badge ${a.logged_in ? "ok" : ""}">
-          ${a.logged_in ? "🟢 Online" : "⚪ Chưa đăng nhập"}
+        <div class="account-card-badge ${a.session_expired ? "" : a.logged_in ? "ok" : ""}" style="${a.session_expired ? "color:#f59e0b;" : ""}">
+          ${a.session_expired ? "🟠 Hết hạn phiên" : a.logged_in ? "🟢 Online" : "⚪ Chưa đăng nhập"}
         </div>
         ${tasksTxt ? `<div class="account-card-tasks">${esc(tasksTxt)}</div>` : ""}
       </div>`;
@@ -174,19 +174,38 @@ function renderTopbar() {
   const acc = currentAccount();
   const titleEl = $("ws-title");
   const pillEl = $("ws-status-pill");
+  const reloginBtn = $("btn-relogin");
+  const renewBtn = $("btn-renew-session");
+  const inLoginView = !$("game-login-view")?.classList.contains("hidden");
   if (state.addingNew || !acc) {
     titleEl.textContent = "Thêm tài khoản mới";
     pillEl.textContent = "⚪ Chờ đăng nhập";
     pillEl.className = "pill";
+    pillEl.style.color = "";
+    if (reloginBtn) reloginBtn.classList.add("hidden");
+    if (renewBtn) renewBtn.classList.add("hidden");
     return;
   }
   titleEl.textContent = acc.key;
-  if (acc.logged_in) {
-    pillEl.textContent = `🟢 Online: ${acc.user_id || acc.username}`;
+  if (acc.session_expired) {
+    pillEl.textContent = "🟠 Hết hạn phiên";
+    pillEl.className = "pill";
+    pillEl.style.color = "#f59e0b";
+    if (reloginBtn) reloginBtn.classList.toggle("hidden", inLoginView);
+    if (renewBtn) renewBtn.classList.toggle("hidden", inLoginView);
+  } else if (acc.logged_in) {
+    const expTxt = acc.session_expires_label ? ` · Hết hạn ${acc.session_expires_label}` : "";
+    pillEl.textContent = `🟢 Online: ${acc.user_id || acc.username}${expTxt}`;
     pillEl.className = "pill ok";
+    pillEl.style.color = "";
+    if (reloginBtn) reloginBtn.classList.add("hidden");
+    if (renewBtn) renewBtn.classList.toggle("hidden", inLoginView);
   } else {
     pillEl.textContent = "⚪ Chưa đăng nhập";
     pillEl.className = "pill";
+    pillEl.style.color = "";
+    if (reloginBtn) reloginBtn.classList.add("hidden");
+    if (renewBtn) renewBtn.classList.add("hidden");
   }
 }
 
@@ -195,6 +214,8 @@ function showLoginView(acc = null) {
   $("dashboard-view").classList.add("hidden");
   $("profile-header-bar").classList.add("hidden");
   $("btn-refresh").classList.add("hidden");
+  $("btn-renew-session").classList.add("hidden");
+  $("btn-relogin").classList.add("hidden");
   $("btn-account-logout").classList.add("hidden");
   $("btn-delete-account").classList.toggle("hidden", !acc);
   $("game-login-title").textContent = acc ? `🔑 Đăng Nhập: ${acc.key}` : "➕ Thêm & Đăng Nhập Tài Khoản";
@@ -204,15 +225,23 @@ function showLoginView(acc = null) {
   renderTopbar();
 }
 
+function syncSessionHeaderControls() {
+  const sp = state.profile?.session || {};
+  if ($("hdr-auto-renew")) $("hdr-auto-renew").checked = sp.auto_renew !== false;
+  if ($("hdr-auto-resume")) $("hdr-auto-resume").checked = sp.auto_resume_tasks !== false;
+}
+
 function showDashboardView() {
   const acc = currentAccount();
   $("game-login-view").classList.add("hidden");
   $("dashboard-view").classList.remove("hidden");
   $("profile-header-bar").classList.remove("hidden");
   $("btn-refresh").classList.remove("hidden");
+  $("btn-renew-session").classList.remove("hidden");
   $("btn-account-logout").classList.remove("hidden");
   $("hdr-profile-name").textContent = acc?.profile_filename || "-";
   $("hdr-profile-export").href = `/api/accounts/${encKey(state.currentKey)}/profile/export`;
+  syncSessionHeaderControls();
   renderTopbar();
   renderActiveTab();
 }
@@ -336,8 +365,10 @@ async function selectAccount(key) {
     state.profile = profile;
     state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
     state.selectedBldCityId = Object.keys(state.profile.building.cities || {}).find((k) => k !== "main") || "";
-    await syncBuildings(state.selectedBldCityId, { silent: true, skipRender: true });
-    await syncTechnologies({ silent: true, skipRender: true });
+    if (!acc.session_expired) {
+      await syncBuildings(state.selectedBldCityId, { silent: true, skipRender: true });
+      await syncTechnologies({ silent: true, skipRender: true });
+    }
     showDashboardView();
   } catch (err) {
     showToast(err.message, "error");
@@ -1822,6 +1853,44 @@ function bindEvents() {
     await syncTechnologies({ silent: true, skipRender: true });
     await refreshActiveState();
   };
+  $("btn-relogin").onclick = () => {
+    const acc = currentAccount();
+    if (acc) showLoginView(acc);
+  };
+  $("btn-renew-session").onclick = async () => {
+    if (!state.currentKey) return;
+    const btn = $("btn-renew-session");
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/session/renew`, { method: "POST" });
+      if (res.account) {
+        const idx = state.accounts.findIndex((a) => a.key === res.account.key);
+        if (idx >= 0) state.accounts[idx] = res.account;
+      }
+      renderTopbar();
+      renderSidebar();
+      showToast("Đã gia hạn phiên thành công!", "success");
+    } catch (err) {
+      showToast(`Không gia hạn được phiên: ${err.message}`, "error");
+      await loadAccounts({ keepSelection: true });
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  const syncSessOpts = () => {
+    if (!state.profile) return;
+    state.profile.session = state.profile.session || {
+      auto_renew: true,
+      auto_resume_tasks: true,
+      keepalive_interval_seconds: 300,
+      renew_before_seconds: 1800,
+    };
+    state.profile.session.auto_renew = $("hdr-auto-renew").checked;
+    state.profile.session.auto_resume_tasks = $("hdr-auto-resume").checked;
+    scheduleProfileSave();
+  };
+  $("hdr-auto-renew").onchange = syncSessOpts;
+  $("hdr-auto-resume").onchange = syncSessOpts;
   $("btn-account-logout").onclick = async () => {
     if (!state.currentKey) return;
     await api(`/api/accounts/${encKey(state.currentKey)}/logout`, { method: "POST" });
@@ -1844,6 +1913,7 @@ function bindEvents() {
       });
       state.profile = res.profile;
       state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+      syncSessionHeaderControls();
       renderActiveTab();
       showToast("Đã nạp hồ sơ JSON.", "success");
     } catch (err) {
@@ -1935,11 +2005,12 @@ function bindEvents() {
       const { accounts } = await api("/api/accounts");
       state.accounts = accounts;
       if (!state.addingNew && currentAccount()?.logged_in) {
+        const cur = currentAccount();
         updateRunningButtonsOnly();
         if (state.activeTab === "logs") await loadLogsInto("log-box-main", state.logChannel);
         if (state.activeTab === "thaophat") await loadLogsInto("log-thaophat", "thaophat");
         if (state.activeTab === "battle") {
-          await refreshBattleLive();
+          if (!cur?.session_expired) await refreshBattleLive();
           await loadLogsInto("log-battle", "battle");
         }
         if (state.activeTab === "arena") {
