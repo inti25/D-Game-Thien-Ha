@@ -1,10 +1,12 @@
 """Lõi điều phối Headless (AccountSession & WorkspaceManager) dùng chung cho CLI, Web và GUI."""
 
 from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+import uuid
 
 import requests
 
@@ -14,34 +16,98 @@ from .auth import (
     SessionInfo,
     TurnstileRequiredError,
     apply_proxy_to_session,
+    ensure_gameplay_session,
+    format_cookie_header,
     login_with_connect_token,
     login_with_cookie,
     login_with_credentials,
+    parse_cookie_header,
 )
+from .battle import (
+    BattleMonitorTask,
+    BattleTacticsConfig,
+    OrderGuard,
+    apply_manual_formation,
+    determine_campaign_phase,
+    get_active_campaign_runs,
+    retreat_battle,
+    summarize_battle_snapshot,
+)
+from .browser_login import BrowserLoginCancelledError, BrowserLoginResult, login_via_browser
 from .catalog import (
+    ADVISOR_PLAN_OPTIONS,
+    BATTLE_PHASE_LABELS,
     BUILDING_LABELS,
     CAMPAIGN_CATALOG,
+    CAMPAIGN_LABELS,
+    CIVIC_AID_LABELS,
     DEFAULT_BASE_URL,
     FORMATIONS,
+    LOG_CHANNEL_LABELS,
+    SPEED_BUILD_MODES,
+    STAGE_MODES,
     TACTICS,
+    TARGET_MODES,
+    TASK_LABELS,
     TECH_LABELS,
+    TRAIN_MORALE_GOALS,
 )
 from .engine import AutomationEngine
 from .gateway import DThienHaGateway, GatewayError
 from .logger import setup_logger
-from .profile import Profile, ProfileStore
+from .paths import browser_profile_dir
+from .profile import (
+    BuildingCityConfig,
+    Profile,
+    ProfileStore,
+    merge_city_building_plans,
+    merge_research_plans,
+)
+from .session_store import SessionCookieStore
 from .tasks.building import BuildingTask
 from .tasks.research import ResearchTask
-from .tasks.thao_phat import ThaoPhatTask, determine_campaign_phase, get_active_campaign_runs
+from .tasks.thao_phat import ThaoPhatTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
-TASK_IDS = ("building", "research", "thaophat")
+TASK_IDS = ("building", "research", "thaophat", "battle")
+
+
+@dataclass
+class BrowserLoginJob:
+    job_id: str
+    target_key: str = ""
+    state: str = "running"  # running | succeeded | failed | cancelled
+    message: str = "Đang khởi tạo..."
+    account_key: str = ""
+    user_id: str = ""
+    login: str = ""
+    error: str = ""
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "target_key": self.target_key,
+            "state": self.state,
+            "message": self.message,
+            "account_key": self.account_key,
+            "user_id": self.user_id,
+            "login": self.login,
+            "error": self.error,
+        }
 
 
 class AccountSession:
-    def __init__(self, entry: AccountEntry, *, base_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        entry: AccountEntry,
+        *,
+        base_dir: Optional[Path] = None,
+        cookie_store: Optional[SessionCookieStore] = None,
+    ):
         self.entry = entry
         self.base_dir = base_dir
+        self.cookie_store = cookie_store
         self.key = entry.canonical_key
         self.logger = setup_logger(f"dthienha.acc.{entry.username}", account_key=self.key, base_dir=base_dir)
         self.session: Optional[requests.Session] = None
@@ -57,6 +123,7 @@ class AccountSession:
         self._log_lock = threading.Lock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=500)
         self._log_seq = 0
+        self.order_guard = OrderGuard()
         self.engine = AutomationEngine(log_cb=self._on_task_log, status_cb=self._on_task_status)
 
     def _append_log(self, channel: str, message: str) -> None:
@@ -85,9 +152,14 @@ class AccountSession:
             items = [i for i in items if i["channel"] == channel]
         return items[-max(1, int(limit)) :]
 
-    def clear_logs(self) -> None:
+    def clear_logs(self, channel: Optional[str] = None) -> None:
         with self._log_lock:
-            self._logs.clear()
+            if not channel:
+                self._logs.clear()
+            else:
+                kept = [item for item in self._logs if item.get("channel") != channel]
+                self._logs.clear()
+                self._logs.extend(kept)
 
     def _new_http_session(self) -> requests.Session:
         sess = requests.Session()
@@ -95,12 +167,25 @@ class AccountSession:
             apply_proxy_to_session(sess, self.entry.proxy, self.entry.proxy_user, self.entry.proxy_pass)
         return sess
 
-    def _finalize_login(self, sess: requests.Session, info: SessionInfo) -> SessionInfo:
+    def _finalize_login(self, sess: requests.Session, info: SessionInfo, *, seed_cookie: str = "") -> SessionInfo:
         self.session = sess
         self.session_info = info
         self.gateway = DThienHaGateway(sess, info.user_id, base_url=self.entry.base_url)
         self.logged_in = True
         self.last_error = ""
+        if self.cookie_store is not None:
+            merged: dict[str, str] = {}
+            if seed_cookie:
+                merged.update(parse_cookie_header(seed_cookie))
+            jar_header = format_cookie_header(getattr(sess, "cookies", None))
+            if jar_header:
+                merged.update(parse_cookie_header(jar_header))
+            final_cookie = format_cookie_header(merged)
+            if final_cookie:
+                try:
+                    self.cookie_store.save_cookie(self.key, final_cookie)
+                except OSError:
+                    pass
         self._append_log("system", f"Đã đăng nhập: {info.login or self.entry.username} (id={info.user_id}, server={self.entry.server_id}).")
         return info
 
@@ -113,14 +198,23 @@ class AccountSession:
         captcha_token: str = "",
     ) -> SessionInfo:
         sess = self._new_http_session()
+        seed_cookie = ""
         try:
             if cookie.strip():
+                seed_cookie = cookie.strip()
                 info = login_with_cookie(
                     sess,
-                    cookie,
+                    seed_cookie,
                     base_url=self.entry.base_url,
                     server_id=self.entry.server_id,
                 )
+                if not info.play:
+                    info = ensure_gameplay_session(
+                        sess,
+                        info,
+                        base_url=self.entry.base_url,
+                        server_id=self.entry.server_id,
+                    )
             elif connect_url.strip():
                 info = login_with_connect_token(
                     sess,
@@ -142,7 +236,46 @@ class AccountSession:
         except (LoginError, TurnstileRequiredError) as exc:
             self.last_error = str(exc)
             raise
-        return self._finalize_login(sess, info)
+        return self._finalize_login(sess, info, seed_cookie=seed_cookie)
+
+    def login_with_browser(
+        self,
+        *,
+        browser_path: Optional[str] = None,
+        timeout_seconds: float = 300.0,
+        cancel_event: Optional[threading.Event] = None,
+        on_status: Optional[Callable[[str], None]] = None,
+    ) -> SessionInfo:
+        pdir = browser_profile_dir(self.entry.username, self.entry.server_id, base=self.base_dir)
+        res = login_via_browser(
+            base_url=self.entry.base_url,
+            server_id=self.entry.server_id,
+            expected_username=self.entry.username,
+            profile_dir=pdir,
+            proxy=self.entry.proxy,
+            proxy_user=self.entry.proxy_user,
+            proxy_pass=self.entry.proxy_pass,
+            browser_path=browser_path,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+            on_status=on_status,
+        )
+        return self.login(cookie=res.cookie_header)
+
+    def restore_saved_session(self) -> Optional[SessionInfo]:
+        if self.cookie_store is None:
+            return None
+        saved = self.cookie_store.load_cookie(self.key)
+        if not saved:
+            return None
+        try:
+            info = self.login(cookie=saved)
+            self._append_log("system", "Đã tự động khôi phục phiên từ kho cục bộ.")
+            return info
+        except (LoginError, TurnstileRequiredError) as exc:
+            self.last_error = str(exc)
+            self._append_log("system", f"Phiên đã lưu không còn hợp lệ ({exc}). Vui lòng đăng nhập lại.")
+            return None
 
     def logout(self) -> None:
         self.engine.stop_all()
@@ -151,6 +284,11 @@ class AccountSession:
         self.session = None
         self.session_info = None
         self.last_state = None
+        if self.cookie_store is not None:
+            try:
+                self.cookie_store.delete_cookie(self.key)
+            except OSError:
+                pass
         self._append_log("system", "Đã đăng xuất phiên.")
 
     def save_profile(self, profile: Optional[Profile] = None) -> Profile:
@@ -185,18 +323,49 @@ class AccountSession:
             for c in DThienHaGateway.list_cities(state)
         ]
 
-        buildings = [
-            {
-                "type": str(b.get("type") or ""),
-                "label": BUILDING_LABELS.get(str(b.get("type") or ""), str(b.get("type") or "")),
-                "copy": int(b.get("copy") or 1),
-                "level": int(b.get("level") or 0),
-                "upgrade_reason": str((b.get("upgrade") or {}).get("reason") or ""),
-                "upgrade_target": (b.get("upgrade") or {}).get("target"),
-                "queueable": bool((b.get("upgrade") or {}).get("queueable")),
-            }
-            for b in (city.get("buildings") or [])
-        ]
+        buildings: list[dict[str, Any]] = []
+        seen_buildings: set[tuple[str, int]] = set()
+        for b in city.get("buildings") or []:
+            if not isinstance(b, dict):
+                continue
+            btype = str(b.get("type") or "").strip()
+            if not btype:
+                continue
+            copy_num = int(b.get("copy") or 1)
+            seen_buildings.add((btype, copy_num))
+            buildings.append(
+                {
+                    "type": btype,
+                    "label": BUILDING_LABELS.get(btype, btype),
+                    "copy": copy_num,
+                    "level": int(b.get("level") or 0),
+                    "upgrade_reason": str((b.get("upgrade") or {}).get("reason") or ""),
+                    "upgrade_target": (b.get("upgrade") or {}).get("target"),
+                    "queueable": bool((b.get("upgrade") or {}).get("queueable")),
+                }
+            )
+        for plot in ((city.get("quarter") or {}).get("plots")) or []:
+            if not isinstance(plot, dict):
+                continue
+            btype = str(plot.get("type") or "").strip()
+            if not btype:
+                continue
+            raw_id = plot.get("id")
+            copy_num = int(plot.get("copy") or (100 + int(raw_id) if raw_id is not None else 101))
+            if (btype, copy_num) in seen_buildings:
+                continue
+            seen_buildings.add((btype, copy_num))
+            buildings.append(
+                {
+                    "type": btype,
+                    "label": BUILDING_LABELS.get(btype, btype),
+                    "copy": copy_num,
+                    "level": int(plot.get("level") or 0),
+                    "upgrade_reason": str((plot.get("upgrade") or {}).get("reason") or ""),
+                    "upgrade_target": (plot.get("upgrade") or {}).get("target"),
+                    "queueable": bool((plot.get("upgrade") or {}).get("queueable")),
+                }
+            )
 
         tech_map = services.get("technology") or {}
         learned_map = services.get("learned") or {}
@@ -209,6 +378,8 @@ class AccountSession:
             }
             for subj, label in TECH_LABELS.items()
         ]
+        building_levels = {f"{b['type']}:{b['copy']}": b["level"] for b in buildings}
+        tech_levels = {t["subject"]: t["level"] for t in technologies}
 
         armies = [
             {
@@ -267,12 +438,94 @@ class AccountSession:
             },
             "coin": int((((state.get("lord") or {}).get("funds")) or {}).get("coin") or (state.get("lord") or {}).get("coin") or 0),
             "buildings": buildings,
+            "building_levels": building_levels,
             "technologies": technologies,
+            "tech_levels": tech_levels,
             "research_active": list(services.get("research") or []),
             "research_slots": int(services.get("researchSlots") or 1),
             "armies": armies,
             "campaigns": campaigns,
             "active_runs": active_runs,
+        }
+
+    def sync_city_buildings(self, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đồng bộ bảo toàn danh sách công trình thực tế của thành vào hồ sơ."""
+        raw_cid = str(city_id or "").strip()
+        req_cid = None if raw_cid.lower() in ("", "main") else raw_cid
+        summary = self.summarize_state(city_id=req_cid)
+        resolved_cid = str(summary["city"]["id"] or req_cid or "")
+        live_cities = summary.get("cities") or []
+        live_city_ids = {str(c.get("id") or "") for c in live_cities if c.get("id")}
+        main_cid = next((str(c["id"]) for c in live_cities if c.get("main") and c.get("id")), resolved_cid)
+
+        legacy_main: Optional[BuildingCityConfig] = None
+        if "main" in self.profile.building.cities and "main" not in live_city_ids:
+            legacy_main = self.profile.building.cities.pop("main")
+
+        any_existing_enabled = any(cfg.enabled for cfg in self.profile.building.cities.values())
+
+        for c in live_cities:
+            cid = str(c.get("id") or "")
+            if not cid:
+                continue
+            existing = self.profile.building.cities.get(cid)
+            if existing is None:
+                default_enabled = bool(c.get("main")) and not any_existing_enabled
+                self.profile.building.cities[cid] = BuildingCityConfig(
+                    enabled=default_enabled,
+                    name=str(c.get("title") or cid),
+                    plans=[],
+                )
+            else:
+                existing.name = str(c.get("title") or existing.name or cid)
+
+        if legacy_main is not None and legacy_main.plans and main_cid:
+            target_cfg = self.profile.building.cities.get(main_cid)
+            if target_cfg is None:
+                target_cfg = BuildingCityConfig(
+                    enabled=legacy_main.enabled,
+                    name=str(summary["city"].get("title") or main_cid),
+                    plans=[],
+                )
+                self.profile.building.cities[main_cid] = target_cfg
+            elif legacy_main.enabled:
+                target_cfg.enabled = True
+            existing_keys = {(p.type, int(p.copy)) for p in target_cfg.plans}
+            for lp in legacy_main.plans:
+                if (lp.type, int(lp.copy)) not in existing_keys:
+                    target_cfg.plans.append(lp)
+                    existing_keys.add((lp.type, int(lp.copy)))
+
+        if resolved_cid:
+            cur_cfg = self.profile.building.cities.get(resolved_cid)
+            if cur_cfg is None:
+                cur_cfg = BuildingCityConfig(
+                    enabled=not any_existing_enabled,
+                    name=str(summary["city"].get("title") or resolved_cid),
+                    plans=[],
+                )
+                self.profile.building.cities[resolved_cid] = cur_cfg
+            cur_cfg.name = str(summary["city"].get("title") or cur_cfg.name or resolved_cid)
+            cur_cfg.plans = merge_city_building_plans(cur_cfg.plans, summary.get("buildings") or [])
+
+        self.save_profile()
+        return {
+            "city_id": resolved_cid,
+            "state": summary,
+            "profile": self.profile.to_dict(),
+        }
+
+    def sync_technologies(self, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đồng bộ bảo toàn đủ 21 khoa kỹ cùng cấp hiện tại từ máy chủ."""
+        target_cid = city_id or self.profile.research.city_id or None
+        summary = self.summarize_state(city_id=target_cid)
+        self.profile.research.plans = merge_research_plans(self.profile.research.plans)
+        if not self.profile.research.city_id and summary["city"].get("id"):
+            self.profile.research.city_id = str(summary["city"]["id"])
+        self.save_profile()
+        return {
+            "state": summary,
+            "profile": self.profile.to_dict(),
         }
 
     def start_task(self, task_id: str) -> bool:
@@ -322,7 +575,18 @@ class AccountSession:
             )
             return self.engine.start("research", task, interval=rp.interval_seconds)
 
+        if task_id == "battle":
+            task_bt = BattleMonitorTask(
+                self.gateway,
+                lambda: BattleTacticsConfig.from_profile(self.profile.battle),
+                city_id=self.profile.thao_phat.city_id,
+                order_guard=self.order_guard,
+                notify=lambda m: self._append_log("battle", m),
+            )
+            return self.engine.start("battle", task_bt, interval=self.profile.battle.interval_seconds)
+
         tp = self.profile.thao_phat
+        bp_tactics = self.profile.battle
         task_tp = ThaoPhatTask(
             self.gateway,
             tp.city_id,
@@ -330,15 +594,18 @@ class AccountSession:
             stage_mode=tp.stage_mode,
             stage_level=tp.stage_level,
             army_ids=tp.army_ids,
-            formation=tp.formation,
-            tactic=tp.tactic,
+            formation=bp_tactics.formation,
+            tactic=bp_tactics.tactic,
             plan=tp.plan,
-            retreat_below=tp.retreat_below,
+            retreat_below=bp_tactics.retreat_below,
             min_morale=tp.min_morale,
             auto_train_morale=tp.auto_train_morale,
             train_morale_goal=tp.train_morale_goal,
-            auto_counter_formation=tp.auto_counter_formation,
-            use_advisor_plan=tp.use_advisor_plan,
+            auto_counter_formation=bp_tactics.auto_counter_formation,
+            use_advisor_plan=bp_tactics.use_advisor_plan,
+            target_mode=bp_tactics.target_mode,
+            order_guard=self.order_guard,
+            battle_config_getter=lambda: BattleTacticsConfig.from_profile(self.profile.battle),
             auto_recruit=tp.auto_recruit,
             recruit_unit_id=tp.recruit_unit_id,
             recruit_target_count=tp.recruit_target_count,
@@ -346,6 +613,86 @@ class AccountSession:
             notify=lambda m: self._append_log("thaophat", m),
         )
         return self.engine.start("thaophat", task_tp, interval=tp.interval_seconds)
+
+    def inspect_battles(self, run_id: Optional[str] = None) -> dict[str, Any]:
+        """Đọc danh sách các trận đang diễn ra & snapshot chi tiết của trận được chọn."""
+        state = self.fetch_state(city_id=self.profile.thao_phat.city_id or None)
+        missions = ((state.get("services") or {}).get("missions")) or {}
+        now_ms = now_ms_from_state(state)
+        runs = get_active_campaign_runs(missions)
+        cfg = BattleTacticsConfig.from_profile(self.profile.battle)
+
+        summaries: list[dict[str, Any]] = []
+        selected: Optional[dict[str, Any]] = None
+        wanted_id = str(run_id or "").strip()
+
+        for r in runs:
+            rid = str(r.get("command") or "")
+            camp_id = str(r.get("camp") or "")
+            phase = determine_campaign_phase(r, now_ms)
+            summaries.append(
+                {
+                    "run_id": rid,
+                    "camp": camp_id,
+                    "camp_title": CAMPAIGN_CATALOG.get(camp_id, {}).get("title", camp_id or "Chiến trường"),
+                    "level": int(r.get("level") or 0),
+                    "phase": phase,
+                    "phase_label": BATTLE_PHASE_LABELS.get(phase, phase),
+                }
+            )
+
+        target_run = None
+        if wanted_id:
+            target_run = next((r for r in runs if str(r.get("command") or "") == wanted_id), None)
+        if target_run is None and runs:
+            target_run = runs[0]
+
+        if target_run is not None:
+            tr_id = str(target_run.get("command") or "")
+            owner = str(target_run.get("owner") or self.profile.thao_phat.city_id or "")
+            detail: Optional[dict[str, Any]] = None
+            if tr_id and self.gateway is not None:
+                try:
+                    detail = self.gateway.get_campaign_battle(tr_id, owner_city_id=owner or None)
+                except GatewayError:
+                    detail = None
+            selected = summarize_battle_snapshot(target_run, detail, now_ms, cfg)
+
+        return {"runs": summaries, "selected": selected}
+
+    def manual_change_formation(self, run_id: str, formation: str) -> dict[str, Any]:
+        """Thao tác thủ công: đổi trận hình ngay cho toàn quân trong trận đang xem."""
+        state = self.fetch_state(city_id=self.profile.thao_phat.city_id or None)
+        missions = ((state.get("services") or {}).get("missions")) or {}
+        run = next(
+            (r for r in get_active_campaign_runs(missions) if str(r.get("command") or "") == str(run_id)),
+            None,
+        )
+        if run is None:
+            raise GatewayError("Không tìm thấy trận đấu đang diễn ra.", status=404)
+        if self.gateway is None:
+            raise GatewayError("Tài khoản chưa đăng nhập.")
+        cfg = BattleTacticsConfig.from_profile(self.profile.battle)
+        sent = apply_manual_formation(self.gateway, run, formation, cfg)
+        self._append_log("battle", f"Đổi trận thủ công sang {FORMATIONS.get(formation, formation)} cho {sent} đạo quân.")
+        return {"ok": True, "updated": sent}
+
+    def manual_retreat_battle(self, run_id: str) -> dict[str, Any]:
+        """Thao tác thủ công: rút quân cho trận đang xem."""
+        state = self.fetch_state(city_id=self.profile.thao_phat.city_id or None)
+        missions = ((state.get("services") or {}).get("missions")) or {}
+        now_ms = now_ms_from_state(state)
+        run = next(
+            (r for r in get_active_campaign_runs(missions) if str(r.get("command") or "") == str(run_id)),
+            None,
+        )
+        if run is None:
+            raise GatewayError("Không tìm thấy trận đấu đang diễn ra.", status=404)
+        if self.gateway is None:
+            raise GatewayError("Tài khoản chưa đăng nhập.")
+        action = retreat_battle(self.gateway, run, now_ms)
+        self._append_log("battle", f"Đã gửi lệnh rút quân cho trận {run_id} ({action}).")
+        return {"ok": True, "action": action}
 
     def stop_task(self, task_id: str) -> bool:
         return self.engine.stop(task_id)
@@ -363,6 +710,7 @@ class AccountSession:
             "logged_in": self.logged_in,
             "user_id": self.session_info.user_id if self.session_info else "",
             "last_error": self.last_error,
+            "profile_filename": self.profile_store.path.name,
             "tasks": self.engine.snapshot_statuses(list(TASK_IDS)),
         }
 
@@ -373,11 +721,13 @@ class WorkspaceManager:
     def __init__(self, base_dir: Optional[Path] = None):
         self.base_dir = base_dir
         self._lock = threading.RLock()
+        self.cookie_store = SessionCookieStore(base_dir=base_dir)
         self.registry_store = AccountRegistryStore(base_dir=base_dir)
         self.registry: AccountRegistry = self.registry_store.load()
         self.sessions: dict[str, AccountSession] = {}
+        self._login_jobs: dict[str, BrowserLoginJob] = {}
         for key, entry in self.registry.accounts.items():
-            self.sessions[key] = AccountSession(entry, base_dir=base_dir)
+            self.sessions[key] = AccountSession(entry, base_dir=base_dir, cookie_store=self.cookie_store)
 
     def list_accounts(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -414,7 +764,7 @@ class WorkspaceManager:
                 existing.entry = entry
                 sess = existing
             else:
-                sess = AccountSession(entry, base_dir=self.base_dir)
+                sess = AccountSession(entry, base_dir=self.base_dir, cookie_store=self.cookie_store)
                 self.sessions[key] = sess
             self.registry.accounts[key] = entry
             self.registry.last_account = key
@@ -427,15 +777,166 @@ class WorkspaceManager:
             if sess is None:
                 return False
             sess.logout()
+            try:
+                self.cookie_store.delete_cookie(key)
+            except OSError:
+                pass
             self.registry.accounts.pop(key, None)
             if self.registry.last_account == key:
                 self.registry.last_account = next(iter(self.registry.accounts.keys()), "")
             self.registry_store.save(self.registry)
             return True
 
+    def restore_saved_sessions(self) -> dict[str, bool]:
+        with self._lock:
+            sessions = list(self.sessions.items())
+        results: dict[str, bool] = {}
+        for key, sess in sessions:
+            if not self.cookie_store.load_cookie(key):
+                continue
+            results[key] = sess.restore_saved_session() is not None
+        return results
+
+    def restore_saved_sessions_async(self) -> Optional[threading.Thread]:
+        if not self.cookie_store.list_keys():
+            return None
+        thread = threading.Thread(
+            target=self.restore_saved_sessions,
+            name="dthienha-restore-sessions",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
+    def start_browser_login(
+        self,
+        key: Optional[str] = None,
+        *,
+        server_id: str = "S1",
+        proxy: str = "",
+        proxy_user: str = "",
+        proxy_pass: str = "",
+        base_url: str = DEFAULT_BASE_URL,
+        timeout_seconds: float = 300.0,
+        browser_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        target_key = str(key or "").strip()
+        sess: Optional[AccountSession] = None
+        if target_key:
+            sess = self.get_session(target_key)
+            if sess is None:
+                raise KeyError(f"Không tìm thấy tài khoản: {target_key}")
+            expected_username = sess.entry.username
+            use_server = sess.entry.server_id
+            use_proxy = sess.entry.proxy
+            use_proxy_user = sess.entry.proxy_user
+            use_proxy_pass = sess.entry.proxy_pass
+            use_base_url = sess.entry.base_url
+            profile_dir = browser_profile_dir(sess.entry.username, sess.entry.server_id, base=self.base_dir)
+        else:
+            expected_username = ""
+            use_server = str(server_id or "S1").strip().upper()
+            use_proxy = str(proxy or "").strip()
+            use_proxy_user = str(proxy_user or "").strip()
+            use_proxy_pass = str(proxy_pass or "")
+            use_base_url = str(base_url or DEFAULT_BASE_URL).rstrip("/")
+            profile_dir = browser_profile_dir("quick", use_server, base=self.base_dir)
+
+        with self._lock:
+            for existing_job in self._login_jobs.values():
+                if existing_job.state == "running" and existing_job.target_key == target_key:
+                    raise ValueError("Đang có một cửa sổ đăng nhập trình duyệt mở cho tài khoản này.")
+            job_id = uuid.uuid4().hex[:12]
+            job = BrowserLoginJob(
+                job_id=job_id,
+                target_key=target_key,
+                state="running",
+                message="Đang mở trình duyệt...",
+            )
+            self._login_jobs[job_id] = job
+
+        def _update_status(msg: str) -> None:
+            with self._lock:
+                if job.state == "running":
+                    job.message = msg
+
+        def _worker() -> None:
+            try:
+                res: BrowserLoginResult = login_via_browser(
+                    base_url=use_base_url,
+                    server_id=use_server,
+                    expected_username=expected_username,
+                    profile_dir=profile_dir,
+                    proxy=use_proxy,
+                    proxy_user=use_proxy_user,
+                    proxy_pass=use_proxy_pass,
+                    browser_path=browser_path,
+                    timeout_seconds=timeout_seconds,
+                    cancel_event=job.cancel_event,
+                    on_status=_update_status,
+                )
+                target_sess = sess
+                if target_sess is None:
+                    detected_user = res.session_info.login or res.session_info.user_id
+                    target_sess = self.upsert_account(
+                        detected_user,
+                        use_server,
+                        proxy=use_proxy,
+                        proxy_user=use_proxy_user,
+                        proxy_pass=use_proxy_pass,
+                        base_url=use_base_url,
+                    )
+                info = target_sess.login(cookie=res.cookie_header)
+                with self._lock:
+                    job.state = "succeeded"
+                    job.account_key = target_sess.key
+                    job.user_id = info.user_id
+                    job.login = info.login or target_sess.entry.username
+                    job.message = f"Đăng nhập thành công: {job.login} ({target_sess.entry.server_id})."
+            except BrowserLoginCancelledError as exc:
+                with self._lock:
+                    job.state = "cancelled"
+                    job.error = str(exc)
+                    job.message = str(exc)
+            except (LoginError, TurnstileRequiredError, ValueError, OSError) as exc:
+                with self._lock:
+                    job.state = "failed"
+                    job.error = str(exc)
+                    job.message = str(exc)
+                if sess is not None:
+                    sess.last_error = str(exc)
+            except Exception as exc:
+                with self._lock:
+                    job.state = "failed"
+                    job.error = f"Lỗi không mong đợi: {exc}"
+                    job.message = job.error
+
+        thread = threading.Thread(target=_worker, name=f"dthienha-browser-login-{job_id}", daemon=True)
+        thread.start()
+        return job.to_dict()
+
+    def get_browser_login_job(self, job_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            job = self._login_jobs.get(str(job_id))
+            return job.to_dict() if job is not None else None
+
+    def cancel_browser_login(self, job_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            job = self._login_jobs.get(str(job_id))
+            if job is None:
+                return None
+            if job.state == "running":
+                job.cancel_event.set()
+                job.message = "Đang hủy đăng nhập trình duyệt..."
+            return job.to_dict()
+
     def stop_all(self) -> None:
         with self._lock:
+            jobs = list(self._login_jobs.values())
             sessions = list(self.sessions.values())
+        for job in jobs:
+            if job.state == "running":
+                job.cancel_event.set()
         for sess in sessions:
             sess.stop_all()
 
@@ -444,7 +945,16 @@ class WorkspaceManager:
         return {
             "buildings": BUILDING_LABELS,
             "technologies": TECH_LABELS,
-            "campaigns": {k: v["title"] for k, v in CAMPAIGN_CATALOG.items()},
+            "campaigns": CAMPAIGN_LABELS,
+            "stage_modes": STAGE_MODES,
             "formations": FORMATIONS,
             "tactics": TACTICS,
+            "advisor_plans": ADVISOR_PLAN_OPTIONS,
+            "speedup_modes": SPEED_BUILD_MODES,
+            "civic_aids": CIVIC_AID_LABELS,
+            "train_morale_goals": TRAIN_MORALE_GOALS,
+            "target_modes": TARGET_MODES,
+            "battle_phases": BATTLE_PHASE_LABELS,
+            "tasks": TASK_LABELS,
+            "log_channels": LOG_CHANNEL_LABELS,
         }

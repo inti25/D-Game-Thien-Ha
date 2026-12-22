@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -34,8 +34,29 @@ class AccountLoginRequest(BaseModel):
     captcha_token: str = ""
 
 
+class BrowserLoginRequest(BaseModel):
+    server_id: str = "S1"
+    proxy: str = ""
+    proxy_user: str = ""
+    proxy_pass: str = ""
+    base_url: str = DEFAULT_BASE_URL
+    timeout_seconds: float = 300.0
+
+
 class TaskControlRequest(BaseModel):
     task_id: str
+
+
+class SyncRequest(BaseModel):
+    city_id: str = ""
+
+
+class ClearLogsRequest(BaseModel):
+    channel: str = ""
+
+
+class ManualFormationRequest(BaseModel):
+    formation: str
 
 
 def create_app(base_dir: Optional[Path] = None) -> FastAPI:
@@ -43,6 +64,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        manager.restore_saved_sessions_async()
         yield
         manager.stop_all()
 
@@ -114,6 +136,48 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except LoginError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/browser-login")
+    def start_quick_browser_login(req: BrowserLoginRequest) -> dict[str, Any]:
+        try:
+            job = manager.start_browser_login(
+                None,
+                server_id=req.server_id,
+                proxy=req.proxy,
+                proxy_user=req.proxy_user,
+                proxy_pass=req.proxy_pass,
+                base_url=req.base_url,
+                timeout_seconds=req.timeout_seconds,
+            )
+            return {"job": job}
+        except (ValueError, LoginError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/browser-login")
+    def start_account_browser_login(key: str, req: Optional[BrowserLoginRequest] = None) -> dict[str, Any]:
+        _require_session(key)
+        timeout = req.timeout_seconds if req is not None else 300.0
+        try:
+            job = manager.start_browser_login(key, timeout_seconds=timeout)
+            return {"job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, LoginError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/browser-login/{job_id}")
+    def get_browser_login_status(job_id: str) -> dict[str, Any]:
+        job = manager.get_browser_login_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ đăng nhập trình duyệt.")
+        return {"job": job}
+
+    @app.post("/api/browser-login/{job_id}/cancel")
+    def cancel_browser_login_job(job_id: str) -> dict[str, Any]:
+        job = manager.cancel_browser_login(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ đăng nhập trình duyệt.")
+        return {"job": job}
+
     @app.post("/api/accounts/{key}/logout")
     def logout_account(key: str) -> dict[str, Any]:
         sess = _require_session(key)
@@ -133,12 +197,43 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         sess = _require_session(key)
         return {"profile": sess.profile.to_dict()}
 
+    @app.get("/api/accounts/{key}/profile/export")
+    def export_profile(key: str) -> Response:
+        import json
+
+        sess = _require_session(key)
+        payload = json.dumps(sess.profile.to_dict(), ensure_ascii=False, indent=2)
+        filename = sess.profile_store.path.name
+        return Response(
+            content=payload,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     @app.put("/api/accounts/{key}/profile")
     def update_profile(key: str, payload: dict[str, Any]) -> dict[str, Any]:
         sess = _require_session(key)
         new_prof = Profile.from_dict(payload, username=sess.entry.username, server_id=sess.entry.server_id)
         sess.save_profile(new_prof)
         return {"profile": new_prof.to_dict()}
+
+    @app.post("/api/accounts/{key}/sync/buildings")
+    def sync_buildings(key: str, req: Optional[SyncRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        cid = (req.city_id if req is not None else "").strip() or None
+        try:
+            return sess.sync_city_buildings(city_id=cid)
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/sync/technologies")
+    def sync_technologies(key: str, req: Optional[SyncRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        cid = (req.city_id if req is not None else "").strip() or None
+        try:
+            return sess.sync_technologies(city_id=cid)
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
     @app.post("/api/accounts/{key}/tasks/start")
     def start_task(key: str, req: TaskControlRequest) -> dict[str, Any]:
@@ -159,6 +254,39 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
     def get_logs(key: str, channel: Optional[str] = None, limit: int = 200) -> dict[str, Any]:
         sess = _require_session(key)
         return {"logs": sess.get_logs(channel=channel, limit=limit)}
+
+    @app.post("/api/accounts/{key}/logs/clear")
+    def clear_logs(key: str, req: Optional[ClearLogsRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        ch = (req.channel if req is not None else "").strip() or None
+        sess.clear_logs(channel=ch)
+        return {"ok": True}
+
+    @app.get("/api/accounts/{key}/battles")
+    def get_battles(key: str, run_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.inspect_battles(run_id=run_id)
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/battles/{run_id}/formation")
+    def change_battle_formation(key: str, run_id: str, req: ManualFormationRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_change_formation(run_id, req.formation)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/battles/{run_id}/retreat")
+    def retreat_from_battle(key: str, run_id: str) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_retreat_battle(run_id)
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
     return app
 

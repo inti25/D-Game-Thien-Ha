@@ -31,9 +31,21 @@ def settings_path(base: Path | None = None) -> Path:
     return ensure_data_dir(base) / "gui_settings.json"
 
 
+def session_store_path(base: Path | None = None) -> Path:
+    return ensure_data_dir(base) / "session_store.json"
+
+
 def safe_filename_part(raw: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(raw or "").strip())
     return cleaned.strip("._") or "account"
+
+
+def browser_profile_dir(username: str, server_id: str = "S1", base: Path | None = None) -> Path:
+    u = safe_filename_part(username or "default")
+    s = safe_filename_part(server_id or "S1")
+    target = ensure_data_dir(base) / "browser_profiles" / f"{u}_{s}"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def profile_path(username: str, server_id: str, base: Path | None = None) -> Path:

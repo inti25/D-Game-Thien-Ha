@@ -1,11 +1,40 @@
-"""Tests for ProfileStore, CLI parser, and FastAPI Web Dashboard."""
+"""Tests for ProfileStore, SessionCookieStore, CLI parser, GUI labels, and FastAPI Web Dashboard."""
 
+import time
 from urllib.parse import quote
 
 from fastapi.testclient import TestClient
 
-from dthienha.cli import build_parser
-from dthienha.profile import BuildingCityConfig, BuildingPlan, Profile, ProfileStore, TechPlan
+from dthienha import cli, runtime
+from dthienha.auth import SessionInfo
+from dthienha.browser_login import BrowserLoginResult
+from dthienha.catalog import (
+    ADVISOR_PLAN_OPTIONS,
+    BUILDING_LABELS,
+    CAMPAIGN_LABELS,
+    CIVIC_AID_LABELS,
+    FORMATIONS,
+    LOG_CHANNEL_LABELS,
+    SPEED_BUILD_MODES,
+    STAGE_MODES,
+    TACTICS,
+    TASK_LABELS,
+    TECH_LABELS,
+    TRAIN_MORALE_GOALS,
+)
+from dthienha.gui import LabelMapping
+from dthienha.profile import (
+    BuildingCityConfig,
+    BuildingPlan,
+    BuildingProfile,
+    Profile,
+    ProfileStore,
+    TechPlan,
+    group_building_plans_by_type,
+    merge_city_building_plans,
+    merge_research_plans,
+)
+from dthienha.session_store import SessionCookieStore
 from dthienha.web.app import create_app
 
 
@@ -29,21 +58,107 @@ def test_profile_store_roundtrip(tmp_path):
 
 
 def test_cli_parser_subcommands():
-    parser = build_parser()
-    for cmd in ("inspect", "build", "research", "thao-phat", "run", "web"):
+    parser = cli.build_parser()
+    for cmd in ("login", "inspect", "build", "research", "thao-phat", "run", "web"):
         args = parser.parse_args([cmd])
         assert args.command == cmd
+    args_bl = parser.parse_args(["inspect", "--browser-login"])
+    assert args_bl.browser_login is True
 
 
-def test_web_api_accounts_and_profile(tmp_path):
+def test_cli_authenticate_uses_saved_cookie_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("DTHIENHA_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("DTHIENHA_COOKIE", raising=False)
+    monkeypatch.delenv("DTHIENHA_CONNECT_URL", raising=False)
+    monkeypatch.delenv("DTHIENHA_PASSWORD", raising=False)
+
+    cli._save_cli_session("quilia", "S1", "sid=saved123")
+    monkeypatch.setattr(
+        cli,
+        "login_with_cookie",
+        lambda _s, cookie, **_kw: SessionInfo(user_id="u1", login="quilia", play=True)
+        if cookie == "sid=saved123"
+        else None,
+    )
+    args = cli.build_parser().parse_args(["inspect"])
+    gw, username, server_id = cli._authenticate(args, {})
+    assert username == "quilia"
+    assert server_id == "S1"
+    assert gw.account_id == "u1"
+
+
+def test_account_session_persists_restores_and_clears_cookie(tmp_path, monkeypatch):
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+    monkeypatch.setattr(
+        runtime,
+        "login_with_cookie",
+        lambda _s, cookie, **_kw: SessionInfo(user_id="u1", login="quilia", play=True)
+        if "sid=abc" in cookie
+        else None,
+    )
+    info = sess.login(cookie="sid=abc")
+    assert info.user_id == "u1"
+    assert SessionCookieStore(base_dir=tmp_path).load_cookie("quilia @ S1") == "sid=abc"
+
+    # Tạo manager mới mô phỏng khởi động lại app
+    mgr2 = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess2 = mgr2.get_session("quilia @ S1")
+    assert sess2 is not None
+    assert sess2.restore_saved_session() is not None
+    assert sess2.logged_in is True
+
+    sess2.logout()
+    assert SessionCookieStore(base_dir=tmp_path).load_cookie("quilia @ S1") == ""
+
+
+def test_gui_label_mapping_roundtrip_all_catalogs():
+    for mapping in (
+        BUILDING_LABELS,
+        TECH_LABELS,
+        CAMPAIGN_LABELS,
+        STAGE_MODES,
+        FORMATIONS,
+        TACTICS,
+        ADVISOR_PLAN_OPTIONS,
+        SPEED_BUILD_MODES,
+        CIVIC_AID_LABELS,
+        TRAIN_MORALE_GOALS,
+        TASK_LABELS,
+        LOG_CHANNEL_LABELS,
+    ):
+        lm = LabelMapping(mapping)
+        for key, label in mapping.items():
+            assert lm.label_for(key) == label
+            assert lm.key_for(label) == key
+
+
+def test_web_api_accounts_catalogs_and_profile(tmp_path):
     app = create_app(base_dir=tmp_path)
     client = TestClient(app)
 
     assert client.get("/").status_code == 200
     cats = client.get("/api/catalogs").json()
-    assert "court" in cats["buildings"]
-    assert "logging" in cats["technologies"]
-    assert "grass-bandits" in cats["campaigns"]
+    expected_groups = {
+        "buildings",
+        "technologies",
+        "campaigns",
+        "stage_modes",
+        "formations",
+        "tactics",
+        "advisor_plans",
+        "speedup_modes",
+        "civic_aids",
+        "train_morale_goals",
+        "tasks",
+        "log_channels",
+    }
+    assert expected_groups.issubset(set(cats.keys()))
+    assert cats["buildings"]["court"] == "Quan Phủ"
+    assert cats["stage_modes"]["repeat_cleared"] == "Đánh lại ải đã qua"
+    assert cats["civic_aids"]["alms"] == "Phát chẩn"
+    assert cats["advisor_plans"]["flood"] == "Thủy công"
+    assert cats["tasks"]["thaophat"] == "Thảo phạt"
 
     res = client.post("/api/accounts", json={"username": "quilia", "server_id": "S1"})
     assert res.status_code == 200
@@ -61,3 +176,429 @@ def test_web_api_accounts_and_profile(tmp_path):
     assert client.get(f"/api/accounts/{enc}/logs").status_code == 200
     assert client.delete(f"/api/accounts/{enc}").status_code == 200
     assert client.get("/api/accounts").json()["accounts"] == []
+
+
+def test_web_api_browser_login_quick_and_account_cancel(tmp_path, monkeypatch):
+    app = create_app(base_dir=tmp_path)
+    client = TestClient(app)
+
+    monkeypatch.setattr(
+        runtime,
+        "login_via_browser",
+        lambda **_kw: BrowserLoginResult(
+            cookie_header="sid=browser99",
+            session_info=SessionInfo(user_id="u77", login="newbie", play=True),
+            cookies={"sid": "browser99"},
+            browser_path="chrome.exe",
+        ),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "login_with_cookie",
+        lambda _s, _cookie, **_kw: SessionInfo(user_id="u77", login="newbie", play=True),
+    )
+
+    start = client.post("/api/browser-login", json={"server_id": "S1"})
+    assert start.status_code == 200
+    job_id = start.json()["job"]["job_id"]
+
+    job = None
+    for _ in range(40):
+        poll = client.get(f"/api/browser-login/{job_id}")
+        assert poll.status_code == 200
+        job = poll.json()["job"]
+        if job["state"] != "running":
+            break
+        time.sleep(0.05)
+
+    assert job is not None
+    assert job["state"] == "succeeded"
+    assert job["account_key"] == "newbie @ S1"
+    assert SessionCookieStore(base_dir=tmp_path).load_cookie("newbie @ S1") == "sid=browser99"
+
+    # Kiểm tra cancel cho tài khoản có sẵn
+    def _blocking_login(**kwargs):
+        ev = kwargs["cancel_event"]
+        ev.wait(timeout=3.0)
+        raise runtime.BrowserLoginCancelledError("Đã hủy đăng nhập trình duyệt.")
+
+    monkeypatch.setattr(runtime, "login_via_browser", _blocking_login)
+    enc = quote("newbie @ S1", safe="")
+    start2 = client.post(f"/api/accounts/{enc}/browser-login")
+    assert start2.status_code == 200
+    job2_id = start2.json()["job"]["job_id"]
+    cancel = client.post(f"/api/browser-login/{job2_id}/cancel")
+    assert cancel.status_code == 200
+    for _ in range(40):
+        poll2 = client.get(f"/api/browser-login/{job2_id}").json()["job"]
+        if poll2["state"] != "running":
+            assert poll2["state"] == "cancelled"
+            break
+        time.sleep(0.05)
+
+
+def test_merge_city_building_plans_non_destructive():
+    existing = [
+        BuildingPlan(type="homes", copy=1, target_level=18, enabled=True),
+        BuildingPlan(type="court", copy=1, target_level=15, enabled=False),
+    ]
+    live = [
+        {"type": "court", "copy": 1, "level": 8},
+        {"type": "homes", "copy": 1, "level": 12},
+        {"type": "homes", "copy": 101, "level": 14},  # vượt default 10 -> target = 14
+        {"type": "barracks", "copy": 1, "level": 3},  # dưới default 10 -> target = 10
+    ]
+    merged = merge_city_building_plans(existing, live, default_target=10)
+    assert [(p.type, p.copy, p.target_level, p.enabled) for p in merged] == [
+        ("homes", 1, 18, True),
+        ("court", 1, 15, False),
+        ("homes", 101, 14, False),
+        ("barracks", 1, 10, False),
+    ]
+
+
+def test_merge_research_plans_all_21_techs():
+    existing = [
+        TechPlan(subject="logging", target_level=22, enabled=True),
+        TechPlan(subject="unknown_tech", target_level=99, enabled=True),
+        TechPlan(subject="farming", target_level=16, enabled=True),
+    ]
+    merged = merge_research_plans(existing, default_target=12)
+    assert len(merged) == len(TECH_LABELS) == 21
+    assert merged[0] == TechPlan(subject="logging", target_level=22, enabled=True)
+    assert merged[1] == TechPlan(subject="farming", target_level=16, enabled=True)
+    assert all(not p.enabled and p.target_level == 12 for p in merged[2:])
+
+
+def test_group_building_plans_by_type_preserves_order():
+    plans = [
+        BuildingPlan(type="court", copy=1, target_level=10),
+        BuildingPlan(type="homes", copy=1, target_level=10),
+        BuildingPlan(type="barracks", copy=1, target_level=10),
+        BuildingPlan(type="homes", copy=101, target_level=12),
+    ]
+    grouped = group_building_plans_by_type(plans)
+    assert [t for t, _ in grouped] == ["court", "homes", "barracks"]
+    assert [p.copy for p in grouped[1][1]] == [1, 101]
+
+
+def test_account_session_sync_buildings_and_technologies_multi_city(tmp_path):
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+    sess.logged_in = True
+    # Thiết lập sẵn quy hoạch cũ cho thành c2 để kiểm tra không bị xóa khi sync c1
+    sess.profile.building.cities["c2"] = BuildingCityConfig(
+        enabled=True,
+        name="Thành Phụ",
+        plans=[BuildingPlan(type="wall", copy=1, target_level=20, enabled=True)],
+    )
+    sess.profile.building.cities["c1"] = BuildingCityConfig(
+        enabled=True,
+        name="Thành Chính",
+        plans=[BuildingPlan(type="court", copy=1, target_level=19, enabled=True)],
+    )
+
+    class _FakeGateway:
+        def get_state(self, city_id=None, full_sync=False):
+            return {
+                "city": {
+                    "id": city_id or "c1",
+                    "title": "Lạc Dương",
+                    "level": 5,
+                    "main": True,
+                    "buildings": [
+                        {"type": "court", "copy": 1, "level": 6},
+                        {"type": "homes", "copy": 1, "level": 4},
+                    ],
+                    "quarter": {
+                        "plots": [
+                            {"id": 1, "type": "homes", "level": 3},  # copy = 101
+                        ]
+                    },
+                },
+                "colonies": {
+                    "main": {"id": "c1", "title": "Lạc Dương", "level": 5},
+                    "cities": [{"id": "c2", "title": "Hứa Xương", "level": 3}],
+                },
+                "services": {
+                    "technology": {"logging": 5, "farming": 2},
+                    "learned": {"logging": 5, "farming": 2},
+                    "research": [],
+                    "researchSlots": 2,
+                    "military": {"armies": []},
+                    "missions": {"camps": {}},
+                },
+                "resources": {"grain": 1000},
+                "lord": {"funds": {"coin": 50}},
+            }
+
+    sess.gateway = _FakeGateway()
+    res_b = sess.sync_city_buildings("c1")
+    assert res_b["city_id"] == "c1"
+    c1_plans = sess.profile.building.cities["c1"].plans
+    assert [(p.type, p.copy, p.target_level, p.enabled) for p in c1_plans] == [
+        ("court", 1, 19, True),
+        ("homes", 1, 10, False),
+        ("homes", 101, 10, False),
+    ]
+    assert res_b["state"]["building_levels"]["homes:101"] == 3
+    # Thành c2 phải còn nguyên kế hoạch và được cập nhật tên mới
+    assert sess.profile.building.cities["c2"].name == "Hứa Xương"
+    assert sess.profile.building.cities["c2"].plans[0] == BuildingPlan(type="wall", copy=1, target_level=20, enabled=True)
+
+    res_t = sess.sync_technologies()
+    assert len(sess.profile.research.plans) == 21
+    assert res_t["state"]["tech_levels"]["logging"] == 5
+
+    # Kiểm tra clear_logs theo kênh
+    sess._append_log("building", "log xây")
+    sess._append_log("thaophat", "log thảo phạt")
+    sess.clear_logs(channel="thaophat")
+    assert sess.get_logs(channel="thaophat") == []
+    assert len(sess.get_logs(channel="building")) == 1
+
+
+def test_web_api_sync_export_clear_logs_and_no_global_start_all(tmp_path):
+    app = create_app(base_dir=tmp_path)
+    client = TestClient(app)
+
+    html = client.get("/").text
+    assert "btn-start-all" not in html
+    assert "btn-stop-all" not in html
+    assert "Nội Chính &amp; Nghiên Cứu" in html
+    assert "Thảo Phạt" in html
+    assert "Tổng Quan &amp; Quân Đội" in html
+    assert "Nhật ký" in html
+
+    acc = client.post("/api/accounts", json={"username": "quilia", "server_id": "S1"}).json()["account"]
+    key = acc["key"]
+    enc = quote(key, safe="")
+    sess = app.state.manager.get_session(key)
+    sess.logged_in = True
+
+    class _FakeGateway:
+        def get_state(self, city_id=None, full_sync=False):
+            return {
+                "city": {
+                    "id": "c1",
+                    "title": "Lạc Dương",
+                    "level": 4,
+                    "main": True,
+                    "buildings": [{"type": "court", "copy": 1, "level": 4}],
+                },
+                "services": {
+                    "technology": {"logging": 3},
+                    "learned": {"logging": 3},
+                    "research": [],
+                    "military": {"armies": []},
+                    "missions": {"camps": {}},
+                },
+                "resources": {},
+            }
+
+    sess.gateway = _FakeGateway()
+
+    sb = client.post(f"/api/accounts/{enc}/sync/buildings", json={"city_id": "c1"})
+    assert sb.status_code == 200
+    assert sb.json()["state"]["building_levels"]["court:1"] == 4
+
+    st = client.post(f"/api/accounts/{enc}/sync/technologies", json={})
+    assert st.status_code == 200
+    assert len(st.json()["profile"]["research"]["plans"]) == 21
+
+    exp = client.get(f"/api/accounts/{enc}/profile/export")
+    assert exp.status_code == 200
+    assert "attachment;" in exp.headers.get("content-disposition", "")
+    assert exp.json()["username"] == "quilia"
+
+    sess._append_log("thaophat", "hello")
+    clr = client.post(f"/api/accounts/{enc}/logs/clear", json={"channel": "thaophat"})
+    assert clr.status_code == 200
+    assert sess.get_logs(channel="thaophat") == []
+
+
+def test_building_profile_drops_empty_main_placeholder_on_load():
+    bp = BuildingProfile.from_dict(
+        {
+            "cities": {
+                "main": {"enabled": False, "name": "", "plans": []},
+                "c1": {"enabled": True, "name": "Châu", "plans": []},
+            }
+        }
+    )
+    assert "main" not in bp.cities
+    assert "c1" in bp.cities
+
+    bp_with_plans = BuildingProfile.from_dict(
+        {
+            "cities": {
+                "main": {
+                    "enabled": True,
+                    "name": "",
+                    "plans": [{"type": "homes", "copy": 1, "target_level": 15, "enabled": True}],
+                }
+            }
+        }
+    )
+    assert "main" in bp_with_plans.cities
+    assert bp_with_plans.cities["main"].plans[0].target_level == 15
+
+
+def test_profile_battle_inherits_legacy_thao_phat_tactics():
+    prof = Profile.from_dict(
+        {
+            "username": "quilia",
+            "server_id": "S1",
+            "thao_phat": {
+                "formation": "cau",
+                "tactic": "assault",
+                "use_advisor_plan": "flood",
+                "retreat_below": 25,
+                "auto_counter_formation": False,
+            },
+        }
+    )
+    assert prof.battle.target_mode == "spread"
+    assert prof.battle.formation == "cau"
+    assert prof.battle.tactic == "assault"
+    assert prof.battle.use_advisor_plan == "flood"
+    assert prof.battle.retreat_below == 25
+    assert prof.battle.auto_counter_formation is False
+
+
+def test_cli_battle_subcommand_and_target_mode_flag():
+    parser = cli.build_parser()
+    args_bt = parser.parse_args(["battle", "--target-mode", "focus_strongest", "--once"])
+    assert args_bt.command == "battle"
+    assert args_bt.target_mode == "focus_strongest"
+    assert args_bt.once is True
+
+    args_tp = parser.parse_args(["thao-phat", "--target-mode", "spread"])
+    assert args_tp.target_mode == "spread"
+
+
+def test_web_api_battles_and_shared_tactics(tmp_path):
+    app = create_app(base_dir=tmp_path)
+    client = TestClient(app)
+
+    html = client.get("/").text
+    assert "Chiến Trường" in html
+
+    cats = client.get("/api/catalogs").json()
+    assert "target_modes" in cats
+    assert cats["target_modes"]["spread"] == "Phân bổ đồng đều"
+    assert "battle_phases" in cats
+    assert cats["tasks"]["battle"] == "Chiến trường"
+
+    acc = client.post("/api/accounts", json={"username": "quilia", "server_id": "S1"}).json()["account"]
+    key = acc["key"]
+    enc = quote(key, safe="")
+    sess = app.state.manager.get_session(key)
+    sess.logged_in = True
+
+    run = {
+        "command": "r-web-1",
+        "owner": "c1",
+        "camp": "grass-bandits",
+        "level": 2,
+        "arrived": 500,
+        "battle": {
+            "version": 3,
+            "marching": False,
+            "roundStart": 900,
+            "endsAt": 5000,
+            "rounds": [],
+            "armies": [
+                {"id": "a1", "side": "ally", "status": "ready", "units": 1000, "formation": "truy"},
+                {"id": "f1", "side": "foe", "status": "ready", "units": 900, "formation": "hac-duc"},
+            ],
+        },
+    }
+    sent_orders = []
+
+    class _FakeGW:
+        def get_state(self, city_id=None, full_sync=False):
+            return {
+                "world": {"clock": {"now": 1000}},
+                "city": {"id": "c1"},
+                "services": {"missions": {"active": run, "additional": []}},
+            }
+
+        def get_campaign_battle(self, run_id, owner_city_id=None):
+            return {"run": run, "at": 1000}
+
+        def send_campaign_order(self, run_id, round_num, formation, tactic, **kwargs):
+            sent_orders.append((run_id, formation, kwargs))
+            return {"ok": True}
+
+    sess.gateway = _FakeGW()
+
+    res = client.get(f"/api/accounts/{enc}/battles")
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["runs"]) == 1
+    assert body["selected"]["allies"][0]["planned_formation"] == "cau"
+    assert body["selected"]["allies"][0]["matchup_label"] == "✅ Khắc chế"
+
+    ch = client.post(f"/api/accounts/{enc}/battles/r-web-1/formation", json={"formation": "ngu-lan"})
+    assert ch.status_code == 200
+    assert ch.json()["updated"] == 1
+    assert sent_orders[0][1] == "ngu-lan"
+
+    rt = client.post(f"/api/accounts/{enc}/battles/r-web-1/retreat")
+    assert rt.status_code == 200
+    assert rt.json()["action"] == "retreat_ordered"
+    assert sent_orders[-1][2]["retreat_all"] is True
+
+
+def test_sync_city_buildings_removes_and_migrates_legacy_main_placeholder(tmp_path):
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+    sess.logged_in = True
+    sess.profile.building.cities["main"] = BuildingCityConfig(
+        enabled=True,
+        name="",
+        plans=[BuildingPlan(type="homes", copy=1, target_level=15, enabled=True)],
+    )
+    received_city_ids = []
+
+    class _FakeGateway:
+        def get_state(self, city_id=None, full_sync=False):
+            received_city_ids.append(city_id)
+            return {
+                "city": {
+                    "id": "c1",
+                    "title": "Châu",
+                    "level": 5,
+                    "main": True,
+                    "buildings": [
+                        {"type": "court", "copy": 1, "level": 5},
+                        {"type": "homes", "copy": 1, "level": 8},
+                    ],
+                },
+                "colonies": {
+                    "main": {"id": "c1", "title": "Châu", "level": 5},
+                    "cities": [{"id": "c2", "title": "Đồn", "level": 2}],
+                },
+                "services": {
+                    "technology": {},
+                    "learned": {},
+                    "research": [],
+                    "military": {"armies": []},
+                    "missions": {"camps": {}},
+                },
+                "resources": {},
+            }
+
+    sess.gateway = _FakeGateway()
+    res = sess.sync_city_buildings("main")
+
+    assert received_city_ids == [None]
+    assert "main" not in sess.profile.building.cities
+    assert "main" not in res["profile"]["building"]["cities"]
+    c1_cfg = sess.profile.building.cities["c1"]
+    assert c1_cfg.enabled is True
+    assert any(p.type == "homes" and p.copy == 1 and p.target_level == 15 and p.enabled for p in c1_cfg.plans)
+
+
+

@@ -1,23 +1,70 @@
-let catalogs = { buildings: {}, technologies: {}, campaigns: {}, formations: {}, tactics: {} };
-let currentKey = "";
-let currentProfile = null;
+const $ = (id) => document.getElementById(id);
 
-const $ = (sel) => document.querySelector(sel);
+const state = {
+  catalogs: {
+    buildings: {},
+    technologies: {},
+    campaigns: {},
+    stage_modes: {},
+    formations: {},
+    tactics: {},
+    advisor_plans: {},
+    speedup_modes: {},
+    civic_aids: {},
+    train_morale_goals: {},
+    target_modes: {},
+    battle_phases: {},
+    tasks: {},
+    log_channels: {},
+  },
+  accounts: [],
+  currentKey: "",
+  addingNew: false,
+  profile: null,
+  currentState: null,
+  stateByCity: {},
+  selectedBldCityId: "",
+  expandedBldGroups: new Set(),
+  selectedBldKey: "", // "group:<type>" | "plan:<type>:<copy>"
+  selectedBattleRunId: "",
+  battleData: { runs: [], selected: null },
+  activeTab: "internal",
+  logChannel: "",
+  saveTimer: null,
+  browserJobId: "",
+  browserPollTimer: null,
+  lastLogSig: "",
+};
 
-function toast(msg, isError = false) {
-  const el = $("#toast");
+function esc(raw) {
+  return String(raw ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function encKey(k) {
+  return encodeURIComponent(k);
+}
+
+function fmtNum(n) {
+  return Number(n || 0).toLocaleString("vi-VN");
+}
+
+function showToast(msg, kind = "info") {
+  const stack = $("toast-stack");
+  if (!stack) return;
+  const el = document.createElement("div");
+  el.className = `toast ${kind === "error" ? "error" : kind === "success" ? "success" : ""}`;
   el.textContent = msg;
-  el.classList.toggle("error", isError);
-  el.hidden = false;
-  clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(() => (el.hidden = true), 4500);
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
-  });
+  const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  const res = await fetch(url, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const detail = data?.detail;
@@ -27,309 +74,1474 @@ async function api(url, opts = {}) {
   return data;
 }
 
-function encKey(k) {
-  return encodeURIComponent(k);
+function taskLabel(taskId) {
+  return state.catalogs.tasks?.[taskId] || taskId;
 }
 
-function setBadge(el, text, kind) {
-  el.textContent = text;
-  el.className = `badge ${kind}`;
+function buildingLabel(btype) {
+  return state.catalogs.buildings?.[btype] || btype;
+}
+
+function techLabel(subj) {
+  return state.catalogs.technologies?.[subj] || subj;
+}
+
+function optsHtml(mapping, selected) {
+  const sel = String(selected ?? "");
+  return Object.entries(mapping || {})
+    .map(([k, v]) => `<option value="${esc(k)}" ${String(k) === sel ? "selected" : ""}>${esc(v)}</option>`)
+    .join("");
+}
+
+function currentAccount() {
+  return state.accounts.find((a) => a.key === state.currentKey) || null;
+}
+
+function runningTaskLabels(acc) {
+  if (!acc?.tasks) return "";
+  const active = ["building", "research", "thaophat", "battle"]
+    .filter((tid) => acc.tasks[tid]?.running)
+    .map((tid) => taskLabel(tid));
+  return active.length ? `Đang chạy: ${active.join(", ")}` : "";
+}
+
+function ensureAll21TechPlans(plans) {
+  const out = [];
+  const seen = new Set();
+  for (const p of plans || []) {
+    if (!p?.subject || !state.catalogs.technologies[p.subject] || seen.has(p.subject)) continue;
+    seen.add(p.subject);
+    out.push({
+      subject: p.subject,
+      target_level: Math.max(1, Math.min(35, Number(p.target_level || 10))),
+      enabled: !!p.enabled,
+    });
+  }
+  for (const subj of Object.keys(state.catalogs.technologies || {})) {
+    if (seen.has(subj)) continue;
+    seen.add(subj);
+    out.push({ subject: subj, target_level: 10, enabled: false });
+  }
+  return out;
+}
+
+function renderSidebar() {
+  const box = $("account-list");
+  if (!box) return;
+  if (!state.accounts.length) {
+    box.innerHTML = `<div class="hint" style="padding:10px;text-align:center;">Chưa có tài khoản nào. Bấm "Thêm tài khoản" để bắt đầu.</div>`;
+    return;
+  }
+  box.innerHTML = state.accounts
+    .map((a) => {
+      const active = !state.addingNew && a.key === state.currentKey;
+      const tasksTxt = runningTaskLabels(a);
+      return `<div class="account-card ${active ? "active" : ""}" data-key="${esc(a.key)}">
+        <div class="account-card-top">
+          <span>${esc(a.username)}</span>
+          <span class="pill">${esc(a.server_id)}</span>
+        </div>
+        <div class="account-card-badge ${a.logged_in ? "ok" : ""}">
+          ${a.logged_in ? "🟢 Online" : "⚪ Chưa đăng nhập"}
+        </div>
+        ${tasksTxt ? `<div class="account-card-tasks">${esc(tasksTxt)}</div>` : ""}
+      </div>`;
+    })
+    .join("");
+  box.querySelectorAll(".account-card").forEach((el) => {
+    el.onclick = () => {
+      $("sidebar")?.classList.remove("open");
+      selectAccount(el.dataset.key);
+    };
+  });
+}
+
+function renderTopbar() {
+  const acc = currentAccount();
+  const titleEl = $("ws-title");
+  const pillEl = $("ws-status-pill");
+  if (state.addingNew || !acc) {
+    titleEl.textContent = "Thêm tài khoản mới";
+    pillEl.textContent = "⚪ Chờ đăng nhập";
+    pillEl.className = "pill";
+    return;
+  }
+  titleEl.textContent = acc.key;
+  if (acc.logged_in) {
+    pillEl.textContent = `🟢 Online: ${acc.user_id || acc.username}`;
+    pillEl.className = "pill ok";
+  } else {
+    pillEl.textContent = "⚪ Chưa đăng nhập";
+    pillEl.className = "pill";
+  }
+}
+
+function showLoginView(acc = null) {
+  $("game-login-view").classList.remove("hidden");
+  $("dashboard-view").classList.add("hidden");
+  $("profile-header-bar").classList.add("hidden");
+  $("btn-refresh").classList.add("hidden");
+  $("btn-account-logout").classList.add("hidden");
+  $("btn-delete-account").classList.toggle("hidden", !acc);
+  $("game-login-title").textContent = acc ? `🔑 Đăng Nhập: ${acc.key}` : "➕ Thêm & Đăng Nhập Tài Khoản";
+  $("gl-user").value = acc ? acc.username : "";
+  $("gl-server").value = acc ? acc.server_id : "S1";
+  $("gl-proxy").value = acc ? acc.proxy || "" : "";
+  renderTopbar();
+}
+
+function showDashboardView() {
+  const acc = currentAccount();
+  $("game-login-view").classList.add("hidden");
+  $("dashboard-view").classList.remove("hidden");
+  $("profile-header-bar").classList.remove("hidden");
+  $("btn-refresh").classList.remove("hidden");
+  $("btn-account-logout").classList.remove("hidden");
+  $("hdr-profile-name").textContent = acc?.profile_filename || "-";
+  $("hdr-profile-export").href = `/api/accounts/${encKey(state.currentKey)}/profile/export`;
+  renderTopbar();
+  renderActiveTab();
+}
+
+function scheduleProfileSave() {
+  if (!state.currentKey || !state.profile) return;
+  clearTimeout(state.saveTimer);
+  state.saveTimer = setTimeout(async () => {
+    try {
+      await saveProfileNow({ silent: true });
+    } catch (err) {
+      showToast(`Lỗi lưu cấu hình: ${err.message}`, "error");
+    }
+  }, 300);
+}
+
+async function saveProfileNow({ silent = false } = {}) {
+  clearTimeout(state.saveTimer);
+  state.saveTimer = null;
+  if (!state.currentKey || !state.profile) return;
+  const res = await api(`/api/accounts/${encKey(state.currentKey)}/profile`, {
+    method: "PUT",
+    body: JSON.stringify(state.profile),
+  });
+  state.profile = res.profile;
+  if (!silent) showToast("Đã lưu cấu hình.", "success");
+}
+
+function updateRunningButtonsOnly() {
+  const acc = currentAccount();
+  const tasks = acc?.tasks || {};
+  const setToggle = (id, running, label) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = running ? `⏹️ Dừng ${label}` : `▶️ Bắt đầu ${label}`;
+    el.className = running ? "btn-danger btn-sm" : "btn-success btn-sm";
+  };
+  setToggle("btn-tgl-bld", !!tasks.building?.running, "Xây dựng");
+  setToggle("btn-tgl-res", !!tasks.research?.running, "Nghiên cứu");
+  setToggle("btn-tgl-tp", !!tasks.thaophat?.running, "Thảo phạt");
+  setToggle("btn-tgl-battle", !!tasks.battle?.running, "Giám sát");
+  renderTopbar();
+  renderSidebar();
+}
+
+async function toggleTask(taskId) {
+  const acc = currentAccount();
+  if (!acc) return;
+  const running = !!acc.tasks?.[taskId]?.running;
+  try {
+    if (!running) await saveProfileNow({ silent: true });
+    const action = running ? "stop" : "start";
+    const res = await api(`/api/accounts/${encKey(state.currentKey)}/tasks/${action}`, {
+      method: "POST",
+      body: JSON.stringify({ task_id: taskId }),
+    });
+    const idx = state.accounts.findIndex((a) => a.key === res.account.key);
+    if (idx >= 0) state.accounts[idx] = res.account;
+    updateRunningButtonsOnly();
+    showToast(`${running ? "Đã dừng" : "Đã bắt đầu"} ${taskLabel(taskId)}.`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
 }
 
 async function loadCatalogs() {
-  catalogs = await api("/api/catalogs");
-  const fmtSel = $("#tp-formation");
-  const tacSel = $("#tp-tactic");
-  fmtSel.innerHTML = Object.entries(catalogs.formations)
-    .map(([k, v]) => `<option value="${k}">${v}</option>`)
-    .join("");
-  tacSel.innerHTML = Object.entries(catalogs.tactics)
-    .map(([k, v]) => `<option value="${k}">${v}</option>`)
-    .join("");
+  state.catalogs = await api("/api/catalogs");
 }
 
-async function loadAccounts() {
+async function loadAccounts({ keepSelection = true } = {}) {
   const { accounts } = await api("/api/accounts");
-  const sel = $("#account-select");
-  sel.innerHTML = accounts
-    .map((a) => `<option value="${a.key}">${a.key}${a.logged_in ? " ●" : ""}</option>`)
-    .join("");
-  if (accounts.length === 0) {
-    currentKey = "";
-    setBadge($("#login-badge"), "Chưa có tài khoản", "off");
+  state.accounts = accounts;
+  if (!accounts.length) {
+    state.currentKey = "";
+    state.addingNew = true;
+    renderSidebar();
+    showLoginView(null);
     return;
   }
-  if (!currentKey || !accounts.some((a) => a.key === currentKey)) {
-    currentKey = accounts[0].key;
+  if (!keepSelection || !state.currentKey || !accounts.some((a) => a.key === state.currentKey)) {
+    state.currentKey = accounts[0].key;
   }
-  sel.value = currentKey;
-  const active = accounts.find((a) => a.key === currentKey);
-  updateStatusUI(active);
-  await loadProfile();
-  await loadLogs();
-}
-
-function updateStatusUI(acc) {
-  if (!acc) return;
-  setBadge($("#login-badge"), acc.logged_in ? `Online: ${acc.user_id}` : "Chưa đăng nhập", acc.logged_in ? "ok" : "off");
-  for (const tid of ["building", "research", "thaophat"]) {
-    const info = acc.tasks?.[tid] || { running: false, status: "Đã dừng" };
-    const el = $(`#status-${tid}`);
-    if (el) setBadge(el, info.status, info.running ? "ok" : "off");
+  renderSidebar();
+  const acc = currentAccount();
+  if (state.addingNew) {
+    showLoginView(null);
+  } else if (acc && acc.logged_in) {
+    const { profile } = await api(`/api/accounts/${encKey(state.currentKey)}/profile`);
+    state.profile = profile;
+    state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    if (!state.selectedBldCityId || state.selectedBldCityId === "main") {
+      state.selectedBldCityId = Object.keys(state.profile.building.cities || {}).find((k) => k !== "main") || "";
+    }
+    showDashboardView();
+  } else {
+    showLoginView(acc);
   }
 }
 
-function renderPlanRow(container, opts, item, isBuilding) {
-  const row = document.createElement("div");
-  row.className = "plan-row";
-  const keyOpts = Object.entries(opts)
-    .map(([k, v]) => `<option value="${k}" ${k === (isBuilding ? item.type : item.subject) ? "selected" : ""}>${v}</option>`)
-    .join("");
-  row.innerHTML = `
-    <select data-field="key">${keyOpts}</select>
-    ${isBuilding ? `<input data-field="copy" type="number" min="1" value="${item.copy || 1}" title="Copy">` : `<span></span>`}
-    <input data-field="target_level" type="number" min="1" max="35" value="${item.target_level || 10}" title="Cấp đích">
-    <label><input data-field="enabled" type="checkbox" ${item.enabled !== false ? "checked" : ""}> Bật</label>
-    <button class="btn danger" type="button">×</button>
-  `;
-  row.querySelector("button").onclick = () => row.remove();
-  container.appendChild(row);
-}
+async function selectAccount(key) {
+  if (state.saveTimer && state.currentKey && state.profile) {
+    await saveProfileNow({ silent: true }).catch(() => {});
+  }
+  state.addingNew = false;
+  state.currentKey = key;
+  state.currentState = null;
+  state.stateByCity = {};
+  state.selectedBldCityId = "";
+  state.expandedBldGroups.clear();
+  state.selectedBldKey = "";
+  renderSidebar();
 
-async function loadProfile() {
-  if (!currentKey) return;
-  const { profile } = await api(`/api/accounts/${encKey(currentKey)}/profile`);
-  currentProfile = profile;
-
-  const bp = profile.building;
-  $("#bld-even").checked = !!bp.even_upgrade;
-  $("#bld-queue").checked = !!bp.use_queue;
-  $("#bld-speedup").checked = !!bp.auto_speedup;
-  $("#bld-speedup-mode").value = bp.speedup_mode || "half";
-  $("#bld-civic").checked = !!bp.auto_civic_aid;
-  $("#bld-anger").value = bp.civic_aid_anger_threshold ?? 20;
-  $("#bld-interval").value = bp.interval_seconds ?? 20;
-  const firstCity = Object.keys(bp.cities || {})[0] || "";
-  $("#bld-city").value = firstCity;
-  const bldBox = $("#bld-plans");
-  bldBox.innerHTML = "";
-  const bPlans = firstCity ? bp.cities[firstCity].plans || [] : [];
-  bPlans.forEach((p) => renderPlanRow(bldBox, catalogs.buildings, p, true));
-
-  const rp = profile.research;
-  $("#res-even").checked = !!rp.even_research;
-  $("#res-queue").checked = !!rp.use_queue;
-  $("#res-interval").value = rp.interval_seconds ?? 25;
-  $("#res-city").value = rp.city_id || "";
-  const resBox = $("#res-plans");
-  resBox.innerHTML = "";
-  (rp.plans || []).forEach((p) => renderPlanRow(resBox, catalogs.technologies, p, false));
-
-  const tp = profile.thao_phat;
-  $("#tp-camp").value = tp.camp_id || "grass-bandits";
-  $("#tp-stage-mode").value = tp.stage_mode || "auto_next";
-  $("#tp-stage").value = tp.stage_level || 1;
-  $("#tp-formation").value = tp.formation || "auto";
-  $("#tp-tactic").value = tp.tactic || "auto";
-  $("#tp-retreat").value = tp.retreat_below ?? "";
-  $("#tp-max-runs").value = tp.max_runs ?? 0;
-  $("#tp-train").checked = !!tp.auto_train_morale;
-  $("#tp-train-goal").value = String(tp.train_morale_goal || 60);
-  $("#tp-interval").value = tp.interval_seconds ?? 10;
-}
-
-async function saveProfile() {
-  if (!currentKey || !currentProfile) return toast("Chưa chọn tài khoản.", true);
-  const cityId = $("#bld-city").value.trim() || "main";
-  const bPlans = Array.from($("#bld-plans").querySelectorAll(".plan-row")).map((row) => ({
-    type: row.querySelector('[data-field="key"]').value,
-    copy: Number(row.querySelector('[data-field="copy"]')?.value || 1),
-    target_level: Number(row.querySelector('[data-field="target_level"]').value || 10),
-    enabled: row.querySelector('[data-field="enabled"]').checked,
-  }));
-  currentProfile.building = {
-    even_upgrade: $("#bld-even").checked,
-    use_queue: $("#bld-queue").checked,
-    auto_speedup: $("#bld-speedup").checked,
-    speedup_mode: $("#bld-speedup-mode").value,
-    speedup_min_seconds: currentProfile.building.speedup_min_seconds || 3600,
-    speedup_min_coin: currentProfile.building.speedup_min_coin || 10,
-    auto_build_pass: currentProfile.building.auto_build_pass || false,
-    auto_civic_aid: $("#bld-civic").checked,
-    civic_aid_id: currentProfile.building.civic_aid_id || "alms",
-    civic_aid_anger_threshold: Number($("#bld-anger").value || 20),
-    interval_seconds: Number($("#bld-interval").value || 20),
-    cities: { [cityId]: { enabled: true, plans: bPlans } },
-  };
-
-  const rPlans = Array.from($("#res-plans").querySelectorAll(".plan-row")).map((row) => ({
-    subject: row.querySelector('[data-field="key"]').value,
-    target_level: Number(row.querySelector('[data-field="target_level"]').value || 10),
-    enabled: row.querySelector('[data-field="enabled"]').checked,
-  }));
-  currentProfile.research = {
-    city_id: $("#res-city").value.trim(),
-    even_research: $("#res-even").checked,
-    use_queue: $("#res-queue").checked,
-    interval_seconds: Number($("#res-interval").value || 25),
-    plans: rPlans,
-  };
-
-  const rawRetreat = $("#tp-retreat").value.trim();
-  currentProfile.thao_phat = {
-    ...currentProfile.thao_phat,
-    camp_id: $("#tp-camp").value,
-    stage_mode: $("#tp-stage-mode").value,
-    stage_level: Number($("#tp-stage").value || 1),
-    formation: $("#tp-formation").value,
-    tactic: $("#tp-tactic").value,
-    retreat_below: rawRetreat === "" ? null : Number(rawRetreat),
-    max_runs: Number($("#tp-max-runs").value || 0),
-    auto_train_morale: $("#tp-train").checked,
-    train_morale_goal: Number($("#tp-train-goal").value || 60),
-    interval_seconds: Number($("#tp-interval").value || 10),
-  };
-
-  await api(`/api/accounts/${encKey(currentKey)}/profile`, {
-    method: "PUT",
-    body: JSON.stringify(currentProfile),
-  });
-  toast("Đã lưu cấu hình.");
-}
-
-async function refreshState() {
-  if (!currentKey) return;
+  const acc = currentAccount();
+  if (!acc || !acc.logged_in) {
+    showLoginView(acc);
+    return;
+  }
   try {
-    const s = await api(`/api/accounts/${encKey(currentKey)}/state`);
-    if (!$("#bld-city").value.trim()) $("#bld-city").value = s.city.id;
-    if (!$("#res-city").value.trim()) $("#res-city").value = s.city.id;
-    const lines = [
-      `Thành: ${s.city.title} (id=${s.city.id}, Lv.${s.city.level}) | Dân nộ: ${s.city.anger} | Dân rảnh: ${s.city.available_pop}`,
-      `Tài nguyên: Lương ${s.resources.grain} | Gỗ ${s.resources.wood} | Đá ${s.resources.stone} | KL ${s.resources.iron} | Vàng ${s.resources.gold} | Coin ${s.coin}`,
-      `Công trình đang thi công: ${s.city.works.length} | Hàng đợi: ${s.city.queued.length}`,
-      `Nghiên cứu đang chạy: ${s.research_active.length} / ${s.research_slots} suất`,
-      `Đội quân sẵn sàng: ${s.armies.filter((a) => a.ready).length} / ${s.armies.length}`,
-      `Chiến dịch đang chạy: ${s.active_runs.length}`,
-    ];
-    $("#state-summary").textContent = lines.join("\n");
+    const { profile } = await api(`/api/accounts/${encKey(key)}/profile`);
+    state.profile = profile;
+    state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    state.selectedBldCityId = Object.keys(state.profile.building.cities || {}).find((k) => k !== "main") || "";
+    await syncBuildings(state.selectedBldCityId, { silent: true, skipRender: true });
+    await syncTechnologies({ silent: true, skipRender: true });
+    showDashboardView();
   } catch (err) {
-    $("#state-summary").textContent = `Không đọc được trạng thái: ${err.message}`;
+    showToast(err.message, "error");
+    showDashboardView();
   }
 }
 
-async function loadLogs() {
-  if (!currentKey) return;
-  const ch = $("#log-channel").value;
-  const qs = ch ? `?channel=${encodeURIComponent(ch)}` : "";
-  const { logs } = await api(`/api/accounts/${encKey(currentKey)}/logs${qs}`);
-  $("#log-box").textContent = logs.map((l) => `[${l.ts}] [${l.channel}] ${l.message}`).join("\n");
+async function syncBuildings(cityId = "", { silent = false, skipRender = false } = {}) {
+  if (!state.currentKey) return;
+  try {
+    const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/buildings`, {
+      method: "POST",
+      body: JSON.stringify({ city_id: cityId || "" }),
+    });
+    state.profile = res.profile;
+    state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    state.selectedBldCityId = res.city_id;
+    state.currentState = res.state;
+    state.stateByCity[res.city_id] = res.state;
+    if (!silent) showToast(`Đã tải công trình cho ${res.state.city.title}.`, "success");
+    if (!skipRender) renderActiveTab();
+  } catch (err) {
+    if (!silent) showToast(`Lỗi tải công trình: ${err.message}`, "error");
+  }
 }
 
-function bindEvents() {
-  document.querySelectorAll(".tab").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      $(`#tab-${btn.dataset.tab}`).classList.add("active");
+async function syncTechnologies({ silent = false, skipRender = false } = {}) {
+  if (!state.currentKey) return;
+  try {
+    const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/technologies`, {
+      method: "POST",
+      body: JSON.stringify({ city_id: state.profile?.research?.city_id || "" }),
+    });
+    state.profile = res.profile;
+    state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+    state.currentState = res.state;
+    if (res.state?.city?.id) state.stateByCity[res.state.city.id] = res.state;
+    if (!silent) showToast("Đã tải dữ liệu 21 khoa kỹ.", "success");
+    if (!skipRender) renderActiveTab();
+  } catch (err) {
+    if (!silent) showToast(`Lỗi tải khoa kỹ: ${err.message}`, "error");
+  }
+}
+
+function getKnownCities() {
+  const liveCities = state.currentState?.cities || [];
+  if (liveCities.length > 0) {
+    return liveCities.map((c) => ({
+      id: String(c.id),
+      title: c.title || c.id,
+      level: c.level || 1,
+      main: !!c.main,
+    }));
+  }
+  const list = [];
+  for (const [cid, cfg] of Object.entries(state.profile?.building?.cities || {})) {
+    if (cid === "main") continue;
+    list.push({ id: String(cid), title: cfg.name || cid, level: 0, main: false });
+  }
+  return list;
+}
+
+function groupPlansByType(plans) {
+  const order = [];
+  const buckets = {};
+  for (const p of plans || []) {
+    if (!buckets[p.type]) {
+      order.push(p.type);
+      buckets[p.type] = [];
+    }
+    buckets[p.type].push(p);
+  }
+  return order.map((type) => [type, buckets[type]]);
+}
+
+function moveGroupInPlans(plans, btype, delta) {
+  const groups = groupPlansByType(plans);
+  const idx = groups.findIndex(([t]) => t === btype);
+  const target = idx + delta;
+  if (idx < 0 || target < 0 || target >= groups.length) return plans;
+  const [moved] = groups.splice(idx, 1);
+  groups.splice(target, 0, moved);
+  return groups.flatMap(([, items]) => items);
+}
+
+function movePlanWithinGroup(plans, btype, copy, delta) {
+  const groups = groupPlansByType(plans);
+  const g = groups.find(([t]) => t === btype);
+  if (!g) return plans;
+  const items = g[1];
+  const idx = items.findIndex((p) => Number(p.copy) === Number(copy));
+  const target = idx + delta;
+  if (idx < 0 || target < 0 || target >= items.length) return plans;
+  const [moved] = items.splice(idx, 1);
+  items.splice(target, 0, moved);
+  return groups.flatMap(([, list]) => list);
+}
+
+// ---------------------------------------------------------------------------
+// TAB 1: NỘI CHÍNH & NGHIÊN CỨU
+// ---------------------------------------------------------------------------
+function renderInternalTab(root) {
+  const prof = state.profile;
+  if (!prof) return;
+  const bp = prof.building;
+  const rp = prof.research;
+  rp.plans = ensureAll21TechPlans(rp.plans);
+  const cities = getKnownCities();
+  if (!state.selectedBldCityId && cities.length) {
+    state.selectedBldCityId = cities[0].id;
+  }
+  const curCid = state.selectedBldCityId;
+  const curCityObj = cities.find((c) => c.id === curCid);
+  if (curCid && !bp.cities[curCid]) {
+    bp.cities[curCid] = { enabled: false, name: curCityObj?.title || curCid, plans: [] };
+  }
+  const curCfg = curCid ? bp.cities[curCid] : { enabled: false, plans: [] };
+  const plans = curCfg.plans || [];
+  const bldLevels = state.stateByCity[curCid]?.building_levels || state.currentState?.building_levels || {};
+  const techLevels = state.currentState?.tech_levels || {};
+
+  const groups = groupPlansByType(plans);
+  let bldRowsHtml = "";
+  for (const [btype, items] of groups) {
+    const lbl = buildingLabel(btype);
+    if (items.length === 1) {
+      const p = items[0];
+      const lv = bldLevels[`${p.type}:${p.copy}`];
+      const curLv = lv !== undefined ? lv : "-";
+      const done = lv !== undefined && lv >= Number(p.target_level || 1);
+      const rowKey = `plan:${p.type}:${p.copy}`;
+      bldRowsHtml += `<tr class="row-clickable bld-row ${done ? "row-done" : ""} ${state.selectedBldKey === rowKey ? "selected" : ""}" data-row-key="${esc(rowKey)}">
+        <td class="center"><input type="checkbox" class="bld-chk" data-type="${esc(p.type)}" data-copy="${p.copy}" ${p.enabled ? "checked" : ""}></td>
+        <td>${esc(lbl)}</td>
+        <td class="center">#${p.copy}</td>
+        <td class="center">${curLv}</td>
+        <td class="center"><input type="number" class="num-sm bld-tgt" data-type="${esc(p.type)}" data-copy="${p.copy}" min="1" max="35" value="${p.target_level}"></td>
+      </tr>`;
+    } else {
+      const allEn = items.every((x) => x.enabled);
+      const lvNums = items.map((x) => bldLevels[`${x.type}:${x.copy}`]).filter((x) => x !== undefined);
+      const lvTxt = lvNums.length ? `${Math.min(...lvNums)}-${Math.max(...lvNums)}` : "-";
+      const maxTgt = Math.max(...items.map((x) => Number(x.target_level || 1)));
+      const grpKey = `group:${btype}`;
+      const isOpen = state.expandedBldGroups.has(btype);
+      bldRowsHtml += `<tr class="row-clickable group-row ${state.selectedBldKey === grpKey ? "selected" : ""}" data-row-key="${esc(grpKey)}">
+        <td class="center"><input type="checkbox" class="bld-grp-chk" data-type="${esc(btype)}" ${allEn ? "checked" : ""}></td>
+        <td><button type="button" class="btn-sm bld-grp-exp" data-type="${esc(btype)}">${isOpen ? "▾" : "▸"}</button> <strong>${esc(lbl)} (${items.length} ô)</strong></td>
+        <td class="center">Nhóm</td>
+        <td class="center">${lvTxt}</td>
+        <td class="center"><input type="number" class="num-sm bld-grp-tgt" data-type="${esc(btype)}" min="1" max="35" value="${maxTgt}"></td>
+      </tr>`;
+      if (isOpen) {
+        for (const p of items) {
+          const lv = bldLevels[`${p.type}:${p.copy}`];
+          const curLv = lv !== undefined ? lv : "-";
+          const done = lv !== undefined && lv >= Number(p.target_level || 1);
+          const rowKey = `plan:${p.type}:${p.copy}`;
+          bldRowsHtml += `<tr class="row-clickable bld-row ${done ? "row-done" : ""} ${state.selectedBldKey === rowKey ? "selected" : ""}" data-row-key="${esc(rowKey)}">
+            <td class="center"><input type="checkbox" class="bld-chk" data-type="${esc(p.type)}" data-copy="${p.copy}" ${p.enabled ? "checked" : ""}></td>
+            <td style="padding-left:28px;">↳ ${esc(lbl)}</td>
+            <td class="center">#${p.copy}</td>
+            <td class="center">${curLv}</td>
+            <td class="center"><input type="number" class="num-sm bld-tgt" data-type="${esc(p.type)}" data-copy="${p.copy}" min="1" max="35" value="${p.target_level}"></td>
+          </tr>`;
+        }
+      }
+    }
+  }
+
+  const activeResearch = state.currentState?.research_active || [];
+  const activeResTxt = activeResearch.length
+    ? activeResearch
+        .map((r) => `${techLabel(r.subject)} Lv.${r.level ?? "?"}${r.queued ? " (chờ)" : ""}`)
+        .join(", ")
+    : "";
+
+  const techRowsHtml = rp.plans
+    .map((t, idx) => {
+      const lv = techLevels[t.subject];
+      const curLv = lv !== undefined ? lv : "-";
+      const done = lv !== undefined && lv >= Number(t.target_level || 1);
+      return `<tr class="${done ? "row-done" : ""}">
+        <td class="center"><input type="checkbox" class="res-chk" data-idx="${idx}" ${t.enabled ? "checked" : ""}></td>
+        <td>${esc(techLabel(t.subject))}</td>
+        <td class="center">${curLv}</td>
+        <td class="center"><input type="number" class="num-sm res-tgt" data-idx="${idx}" min="1" max="35" value="${t.target_level}"></td>
+        <td class="center">
+          <button type="button" class="btn-sm res-up" data-idx="${idx}">⬆️</button>
+          <button type="button" class="btn-sm res-down" data-idx="${idx}">⬇️</button>
+        </td>
+      </tr>`;
+    })
+    .join("");
+
+  root.innerHTML = `
+    <div class="grid-internal">
+      <div>
+        <div class="card">
+          <div class="card-title">⚙️ Điều khiển Nội Chính</div>
+          <div class="ctrl-stack">
+            <button id="btn-tgl-bld" type="button" class="btn-success btn-sm">▶️ Bắt đầu Xây dựng</button>
+            <button id="btn-tgl-res" type="button" class="btn-success btn-sm">▶️ Bắt đầu Nghiên cứu</button>
+          </div>
+          <div class="form-row" style="margin-top:8px;margin-bottom:0;">
+            <button id="btn-cities-all" type="button" class="btn-sm" style="flex:1;">☑ Chọn hết thành</button>
+            <button id="btn-cities-none" type="button" class="btn-sm" style="flex:1;">☐ Bỏ hết</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🏰 Danh sách Thành trì</div>
+          <div class="table-wrap" style="max-height:380px;">
+            <table>
+              <thead><tr><th>Thành</th><th class="center">Xây</th><th class="center">NC</th></tr></thead>
+              <tbody>
+                ${
+                  cities.length
+                    ? cities
+                        .map((c) => {
+                          const cCfg = bp.cities[c.id] || {};
+                          const isNc = (rp.city_id || "") === c.id;
+                          return `<tr class="row-clickable city-row ${c.id === curCid ? "selected" : ""}" data-cid="${esc(c.id)}">
+                            <td>${esc(c.title)}${c.level ? ` <span class="hint">(Lv.${c.level})</span>` : ""}</td>
+                            <td class="center"><input type="checkbox" class="city-bld-chk" data-cid="${esc(c.id)}" ${cCfg.enabled ? "checked" : ""}></td>
+                            <td class="center"><input type="radio" name="nc-city" class="city-nc-rad" data-cid="${esc(c.id)}" ${isNc ? "checked" : ""}></td>
+                          </tr>`;
+                        })
+                        .join("")
+                    : `<tr><td colspan="3" class="hint" style="text-align:center;">Bấm "Tải công trình" để nạp danh sách thành.</td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <div class="card-title">
+            <span>🏗️ Xây Dựng (${esc(curCityObj?.title || curCid || "Chưa chọn thành")})</span>
+            <button id="btn-sync-bld" type="button" class="btn-primary btn-sm">🔄 Tải công trình</button>
+          </div>
+          <div class="form-row">
+            <label><input id="bld-even" type="checkbox" ${bp.even_upgrade ? "checked" : ""}> Nâng đồng đều</label>
+            <label><input id="bld-queue" type="checkbox" ${bp.use_queue ? "checked" : ""}> Dùng hàng đợi</label>
+            <label><input id="bld-speedup" type="checkbox" ${bp.auto_speedup ? "checked" : ""}> Tự tăng tốc</label>
+            <select id="bld-speedup-mode">${optsHtml(state.catalogs.speedup_modes, bp.speedup_mode || "half")}</select>
+            <label><input id="bld-civic" type="checkbox" ${bp.auto_civic_aid ? "checked" : ""}> Tự an dân</label>
+            <select id="bld-civic-id">${optsHtml(state.catalogs.civic_aids, bp.civic_aid_id || "alms")}</select>
+            <label>Ngưỡng dân nộ <input id="bld-anger" class="num-sm" type="number" min="1" max="100" value="${bp.civic_aid_anger_threshold ?? 20}"></label>
+            <label>Chu kỳ <input id="bld-interval" class="num-sm" type="number" min="3" value="${bp.interval_seconds ?? 20}">s</label>
+          </div>
+          <div class="form-row">
+            <button id="btn-bld-all" type="button" class="btn-sm">☑ Chọn tất cả</button>
+            <button id="btn-bld-none" type="button" class="btn-sm">☐ Bỏ chọn</button>
+            <label>Cấp MT <input id="bld-batch-lvl" class="num-sm" type="number" min="1" max="35" value="10"></label>
+            <button id="btn-bld-set-all" type="button" class="btn-sm">🌟 Đặt tất cả</button>
+            <button id="btn-bld-up" type="button" class="btn-sm" title="Ưu tiên cao hơn">↑</button>
+            <button id="btn-bld-down" type="button" class="btn-sm" title="Ưu tiên thấp hơn">↓</button>
+          </div>
+          <div class="table-wrap" style="max-height:300px;">
+            <table>
+              <thead><tr><th class="center">Chạy</th><th>Công trình</th><th class="center">Ô (#)</th><th class="center">Cấp HT</th><th class="center">Cấp MT</th></tr></thead>
+              <tbody>${bldRowsHtml || `<tr><td colspan="5" class="hint" style="text-align:center;">Bấm "Tải công trình" để nạp danh sách công trình thực tế của thành.</td></tr>`}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>🔬 Nghiên Cứu Khoa Kỹ (21 Khoa Kỹ)${activeResTxt ? ` <small style="color:var(--info);font-weight:400;">• Đang NC: ${esc(activeResTxt)}</small>` : ""}</span>
+            <button id="btn-sync-res" type="button" class="btn-primary btn-sm">🔄 Tải khoa kỹ</button>
+          </div>
+          <div class="form-row">
+            <label><input id="res-even" type="checkbox" ${rp.even_research ? "checked" : ""}> Nghiên cứu đồng đều</label>
+            <label><input id="res-queue" type="checkbox" ${rp.use_queue ? "checked" : ""}> Dùng hàng đợi (tối đa 3)</label>
+            <label>Chu kỳ <input id="res-interval" class="num-sm" type="number" min="3" value="${rp.interval_seconds ?? 25}">s</label>
+            <button id="btn-res-all" type="button" class="btn-sm">☑ Tất cả</button>
+            <button id="btn-res-none" type="button" class="btn-sm">☐ Bỏ</button>
+            <label>Cấp MT <input id="res-batch-lvl" class="num-sm" type="number" min="1" max="35" value="10"></label>
+            <button id="btn-res-set-all" type="button" class="btn-sm">🌟 Đặt tất cả</button>
+          </div>
+          <div class="table-wrap" style="max-height:310px;">
+            <table>
+              <thead><tr><th class="center">Chạy</th><th>Khoa kỹ</th><th class="center">Cấp HT</th><th class="center">Cấp MT</th><th class="center">Ưu tiên</th></tr></thead>
+              <tbody>${techRowsHtml}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  // Bind controls
+  $("btn-tgl-bld").onclick = () => toggleTask("building");
+  $("btn-tgl-res").onclick = () => toggleTask("research");
+  $("btn-sync-bld").onclick = () => syncBuildings(curCid);
+  $("btn-sync-res").onclick = () => syncTechnologies();
+
+  $("btn-cities-all").onclick = () => {
+    for (const c of cities) {
+      bp.cities[c.id] = bp.cities[c.id] || { enabled: false, name: c.title, plans: [] };
+      bp.cities[c.id].enabled = true;
+    }
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+  $("btn-cities-none").onclick = () => {
+    for (const cfg of Object.values(bp.cities)) cfg.enabled = false;
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+
+  root.querySelectorAll(".city-row").forEach((row) => {
+    row.onclick = async (e) => {
+      if (e.target.matches("input")) return;
+      const cid = row.dataset.cid;
+      state.selectedBldCityId = cid;
+      state.selectedBldKey = "";
+      if (!state.stateByCity[cid]) {
+        await syncBuildings(cid, { silent: true });
+      } else {
+        state.currentState = state.stateByCity[cid];
+        renderInternalTab(root);
+      }
     };
   });
-
-  $("#account-select").onchange = async (e) => {
-    currentKey = e.target.value;
-    await loadProfile();
-    await loadLogs();
-    await refreshState();
-  };
-
-  $("#form-add-account").onsubmit = async (e) => {
-    e.preventDefault();
-    const fd = Object.fromEntries(new FormData(e.target));
-    try {
-      const { account } = await api("/api/accounts", { method: "POST", body: JSON.stringify(fd) });
-      currentKey = account.key;
-      toast(`Đã lưu tài khoản ${account.key}.`);
-      await loadAccounts();
-    } catch (err) {
-      toast(err.message, true);
-    }
-  };
-
-  $("#form-login").onsubmit = async (e) => {
-    e.preventDefault();
-    if (!currentKey) return toast("Hãy tạo tài khoản trước.", true);
-    const fd = Object.fromEntries(new FormData(e.target));
-    try {
-      await api(`/api/accounts/${encKey(currentKey)}/login`, { method: "POST", body: JSON.stringify(fd) });
-      toast("Đăng nhập thành công!");
-      await loadAccounts();
-      await refreshState();
-    } catch (err) {
-      toast(err.message, true);
-    }
-  };
-
-  $("#btn-logout").onclick = async () => {
-    if (!currentKey) return;
-    await api(`/api/accounts/${encKey(currentKey)}/logout`, { method: "POST" });
-    toast("Đã đăng xuất.");
-    await loadAccounts();
-  };
-
-  $("#btn-refresh").onclick = async () => {
-    await loadAccounts();
-    await refreshState();
-  };
-
-  $("#btn-add-bld").onclick = () => renderPlanRow($("#bld-plans"), catalogs.buildings, { type: "homes", copy: 1, target_level: 10, enabled: true }, true);
-  $("#btn-add-res").onclick = () => renderPlanRow($("#res-plans"), catalogs.technologies, { subject: "logging", target_level: 10, enabled: true }, false);
-  $("#btn-save-bld").onclick = () => saveProfile().catch((e) => toast(e.message, true));
-  $("#btn-save-res").onclick = () => saveProfile().catch((e) => toast(e.message, true));
-  $("#btn-save-tp").onclick = () => saveProfile().catch((e) => toast(e.message, true));
-
-  document.querySelectorAll("[data-start]").forEach((btn) => {
-    btn.onclick = async () => {
-      if (!currentKey) return toast("Chưa chọn tài khoản.", true);
-      try {
-        await saveProfile();
-        const { account } = await api(`/api/accounts/${encKey(currentKey)}/tasks/start`, {
-          method: "POST",
-          body: JSON.stringify({ task_id: btn.dataset.start }),
-        });
-        updateStatusUI(account);
-        toast(`Đã khởi chạy ${btn.dataset.start}.`);
-      } catch (err) {
-        toast(err.message, true);
+  root.querySelectorAll(".city-bld-chk").forEach((chk) => {
+    chk.onchange = () => {
+      const cid = chk.dataset.cid;
+      bp.cities[cid] = bp.cities[cid] || { enabled: false, name: cid, plans: [] };
+      bp.cities[cid].enabled = chk.checked;
+      scheduleProfileSave();
+    };
+  });
+  root.querySelectorAll(".city-nc-rad").forEach((rad) => {
+    rad.onchange = () => {
+      if (rad.checked) {
+        rp.city_id = rad.dataset.cid;
+        scheduleProfileSave();
+        syncTechnologies({ silent: true });
       }
     };
   });
 
-  document.querySelectorAll("[data-stop]").forEach((btn) => {
-    btn.onclick = async () => {
-      if (!currentKey) return;
-      const { account } = await api(`/api/accounts/${encKey(currentKey)}/tasks/stop`, {
-        method: "POST",
-        body: JSON.stringify({ task_id: btn.dataset.stop }),
-      });
-      updateStatusUI(account);
-      toast(`Đã dừng ${btn.dataset.stop}.`);
+  // Building options
+  const syncBldOpts = () => {
+    bp.even_upgrade = $("bld-even").checked;
+    bp.use_queue = $("bld-queue").checked;
+    bp.auto_speedup = $("bld-speedup").checked;
+    bp.speedup_mode = $("bld-speedup-mode").value;
+    bp.auto_civic_aid = $("bld-civic").checked;
+    bp.civic_aid_id = $("bld-civic-id").value;
+    bp.civic_aid_anger_threshold = Math.max(1, Math.min(100, Number($("bld-anger").value || 20)));
+    bp.interval_seconds = Math.max(3, Number($("bld-interval").value || 20));
+    scheduleProfileSave();
+  };
+  ["bld-even", "bld-queue", "bld-speedup", "bld-speedup-mode", "bld-civic", "bld-civic-id", "bld-anger", "bld-interval"].forEach(
+    (id) => ($(id).onchange = syncBldOpts),
+  );
+
+  // Building batch actions
+  $("btn-bld-all").onclick = () => {
+    curCfg.plans.forEach((p) => (p.enabled = true));
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+  $("btn-bld-none").onclick = () => {
+    curCfg.plans.forEach((p) => (p.enabled = false));
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+  $("btn-bld-set-all").onclick = () => {
+    const lv = Math.max(1, Math.min(35, Number($("bld-batch-lvl").value || 10)));
+    curCfg.plans.forEach((p) => (p.target_level = lv));
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+  const moveSelectedBld = (delta) => {
+    if (!state.selectedBldKey) return showToast("Hãy chọn một dòng công trình hoặc nhóm để đổi thứ tự.");
+    if (state.selectedBldKey.startsWith("group:")) {
+      const btype = state.selectedBldKey.slice(6);
+      curCfg.plans = moveGroupInPlans(curCfg.plans, btype, delta);
+    } else if (state.selectedBldKey.startsWith("plan:")) {
+      const [, btype, copyStr] = state.selectedBldKey.split(":");
+      const grp = curCfg.plans.filter((p) => p.type === btype);
+      if (grp.length === 1) {
+        curCfg.plans = moveGroupInPlans(curCfg.plans, btype, delta);
+      } else {
+        curCfg.plans = movePlanWithinGroup(curCfg.plans, btype, Number(copyStr), delta);
+      }
+    }
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+  $("btn-bld-up").onclick = () => moveSelectedBld(-1);
+  $("btn-bld-down").onclick = () => moveSelectedBld(1);
+
+  // Building rows interactions
+  root.querySelectorAll(".bld-row, .group-row").forEach((row) => {
+    row.onclick = (e) => {
+      if (e.target.matches("input, button")) return;
+      state.selectedBldKey = row.dataset.rowKey;
+      root.querySelectorAll(".bld-row.selected, .group-row.selected").forEach((x) => x.classList.remove("selected"));
+      row.classList.add("selected");
+    };
+  });
+  root.querySelectorAll(".bld-grp-exp").forEach((btn) => {
+    btn.onclick = () => {
+      const t = btn.dataset.type;
+      if (state.expandedBldGroups.has(t)) state.expandedBldGroups.delete(t);
+      else state.expandedBldGroups.add(t);
+      renderInternalTab(root);
+    };
+  });
+  root.querySelectorAll(".bld-grp-chk").forEach((chk) => {
+    chk.onchange = () => {
+      const t = chk.dataset.type;
+      curCfg.plans.filter((p) => p.type === t).forEach((p) => (p.enabled = chk.checked));
+      scheduleProfileSave();
+      renderInternalTab(root);
+    };
+  });
+  root.querySelectorAll(".bld-grp-tgt").forEach((inp) => {
+    inp.onchange = () => {
+      const lv = Math.max(1, Math.min(35, Number(inp.value || 1)));
+      inp.value = String(lv);
+      const t = inp.dataset.type;
+      curCfg.plans.filter((p) => p.type === t).forEach((p) => (p.target_level = lv));
+      scheduleProfileSave();
+      if (state.expandedBldGroups.has(t)) renderInternalTab(root);
+    };
+  });
+  root.querySelectorAll(".bld-chk").forEach((chk) => {
+    chk.onchange = () => {
+      const p = curCfg.plans.find((x) => x.type === chk.dataset.type && Number(x.copy) === Number(chk.dataset.copy));
+      if (p) p.enabled = chk.checked;
+      scheduleProfileSave();
+    };
+  });
+  root.querySelectorAll(".bld-tgt").forEach((inp) => {
+    inp.onchange = () => {
+      const lv = Math.max(1, Math.min(35, Number(inp.value || 1)));
+      inp.value = String(lv);
+      const p = curCfg.plans.find((x) => x.type === inp.dataset.type && Number(x.copy) === Number(inp.dataset.copy));
+      if (p) p.target_level = lv;
+      scheduleProfileSave();
+      const row = inp.closest("tr");
+      const curLv = bldLevels[`${inp.dataset.type}:${inp.dataset.copy}`];
+      if (row && curLv !== undefined) row.classList.toggle("row-done", curLv >= lv);
     };
   });
 
-  $("#log-channel").onchange = () => loadLogs();
+  // Research controls
+  const syncResOpts = () => {
+    rp.even_research = $("res-even").checked;
+    rp.use_queue = $("res-queue").checked;
+    rp.interval_seconds = Math.max(3, Number($("res-interval").value || 25));
+    scheduleProfileSave();
+  };
+  ["res-even", "res-queue", "res-interval"].forEach((id) => ($(id).onchange = syncResOpts));
+  $("btn-res-all").onclick = () => {
+    rp.plans.forEach((p) => (p.enabled = true));
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+  $("btn-res-none").onclick = () => {
+    rp.plans.forEach((p) => (p.enabled = false));
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+  $("btn-res-set-all").onclick = () => {
+    const lv = Math.max(1, Math.min(35, Number($("res-batch-lvl").value || 10)));
+    rp.plans.forEach((p) => (p.target_level = lv));
+    scheduleProfileSave();
+    renderInternalTab(root);
+  };
+  root.querySelectorAll(".res-chk").forEach((chk) => {
+    chk.onchange = () => {
+      rp.plans[Number(chk.dataset.idx)].enabled = chk.checked;
+      scheduleProfileSave();
+    };
+  });
+  root.querySelectorAll(".res-tgt").forEach((inp) => {
+    inp.onchange = () => {
+      const idx = Number(inp.dataset.idx);
+      const lv = Math.max(1, Math.min(35, Number(inp.value || 1)));
+      inp.value = String(lv);
+      rp.plans[idx].target_level = lv;
+      scheduleProfileSave();
+      const row = inp.closest("tr");
+      const curLv = techLevels[rp.plans[idx].subject];
+      if (row && curLv !== undefined) row.classList.toggle("row-done", curLv >= lv);
+    };
+  });
+  root.querySelectorAll(".res-up").forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.idx);
+      if (idx <= 0) return;
+      const [item] = rp.plans.splice(idx, 1);
+      rp.plans.splice(idx - 1, 0, item);
+      scheduleProfileSave();
+      renderInternalTab(root);
+    };
+  });
+  root.querySelectorAll(".res-down").forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.idx);
+      if (idx >= rp.plans.length - 1) return;
+      const [item] = rp.plans.splice(idx, 1);
+      rp.plans.splice(idx + 1, 0, item);
+      scheduleProfileSave();
+      renderInternalTab(root);
+    };
+  });
+
+  updateRunningButtonsOnly();
+}
+
+// ---------------------------------------------------------------------------
+// TAB 2: THẢO PHẠT
+// ---------------------------------------------------------------------------
+function renderThaoPhatTab(root) {
+  const tp = state.profile?.thao_phat;
+  if (!tp) return;
+  const cities = getKnownCities();
+  const cityOpts = [
+    `<option value="" ${!tp.city_id ? "selected" : ""}>Mặc định (Thành chính)</option>`,
+    ...cities.map((c) => `<option value="${esc(c.id)}" ${tp.city_id === c.id ? "selected" : ""}>${esc(c.title)}</option>`),
+  ].join("");
+  const campInfoMap = Object.fromEntries((state.currentState?.campaigns || []).map((c) => [c.id, c]));
+  const campOpts = Object.entries(state.catalogs.campaigns || {})
+    .map(([k, v]) => {
+      const info = campInfoMap[k];
+      const suffix = info ? ` (đã qua ${info.cleared})` : "";
+      return `<option value="${esc(k)}" ${tp.camp_id === k ? "selected" : ""}>${esc(v + suffix)}</option>`;
+    })
+    .join("");
+  const armies = state.currentState?.armies || [];
+  const selectedIds = new Set((tp.army_ids || []).map(String));
+  const bt = state.profile?.battle || {};
+  const btModeLbl = state.catalogs.target_modes?.[bt.target_mode || "spread"] || "Phân bổ đồng đều";
+  const btCounterLbl = bt.auto_counter_formation !== false ? "Tự khắc chế đội hình" : "Giữ trận mặc định";
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-title">
+        <span>⚔️ Cấu hình Thảo Phạt</span>
+        <div class="form-row" style="margin:0;">
+          <button id="btn-tp-refresh" type="button" class="btn-primary btn-sm">🔄 Tải quân</button>
+          <button id="btn-tgl-tp" type="button" class="btn-success btn-sm">▶️ Bắt đầu Thảo phạt</button>
+        </div>
+      </div>
+      <div class="form-row">
+        <label>Thành trì <select id="tp-city">${cityOpts}</select></label>
+        <label>Chiến dịch <select id="tp-camp">${campOpts}</select></label>
+        <label>Chế độ ải <select id="tp-stage-mode">${optsHtml(state.catalogs.stage_modes, tp.stage_mode)}</select></label>
+        <label>Số ải <input id="tp-stage" class="num-sm" type="number" min="1" max="500" value="${tp.stage_level || 1}"></label>
+        <label>Giới hạn lượt <input id="tp-max-runs" class="num-sm" type="number" min="0" value="${tp.max_runs ?? 0}"></label>
+        <label><input id="tp-train" type="checkbox" ${tp.auto_train_morale ? "checked" : ""}> Tự luyện sĩ khí</label>
+        <label>Mục tiêu sĩ khí <select id="tp-train-goal">${optsHtml(state.catalogs.train_morale_goals, String(tp.train_morale_goal ?? 60))}</select></label>
+        <label>Chu kỳ <input id="tp-interval" class="num-sm" type="number" min="2" value="${tp.interval_seconds ?? 10}">s</label>
+      </div>
+      <div class="hint" style="margin:4px 0 0;">
+        💡 Chiến thuật giao chiến đang dùng chung từ lõi <b>Chiến Trường</b>:
+        <strong>${esc(btModeLbl)}</strong> · <strong>${esc(btCounterLbl)}</strong>.
+        <button id="btn-go-battle-tab" type="button" class="btn-sm" style="margin-left:6px;">🎯 Chỉnh chiến thuật</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>🛡️ Đội quân xuất kích</span>
+        <span class="hint" style="margin:0;">(Không tick đội nào = tự dùng toàn bộ đội sẵn sàng)</span>
+      </div>
+      <div class="table-wrap" style="max-height:240px;">
+        <table>
+          <thead><tr><th class="center">Chọn</th><th>Tướng</th><th class="num">Quân số</th><th class="center">Sĩ khí</th><th>Trạng thái</th></tr></thead>
+          <tbody>
+            ${
+              armies.length
+                ? armies
+                    .map(
+                      (a) => `<tr>
+                        <td class="center"><input type="checkbox" class="tp-army-chk" value="${esc(a.id)}" ${selectedIds.has(String(a.id)) ? "checked" : ""}></td>
+                        <td>${esc(a.officerTitle || a.id)}</td>
+                        <td class="num">${fmtNum(a.units)}</td>
+                        <td class="center">${a.morale}</td>
+                        <td>${a.ready ? "Sẵn sàng" : esc(a.status || "Bận")}</td>
+                      </tr>`,
+                    )
+                    .join("")
+                : `<tr><td colspan="5" class="hint" style="text-align:center;">Bấm "Tải quân" để nạp danh sách đội quân hiện có.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>📜 Nhật ký Thảo Phạt</span>
+        <button id="btn-clr-tp" type="button" class="btn-sm">🗑️ Xóa</button>
+      </div>
+      <pre id="log-thaophat" class="log-box">Đang tải nhật ký...</pre>
+    </div>`;
+
+  const syncTp = () => {
+    tp.city_id = $("tp-city").value;
+    tp.camp_id = $("tp-camp").value;
+    tp.stage_mode = $("tp-stage-mode").value;
+    tp.stage_level = Math.max(1, Math.min(500, Number($("tp-stage").value || 1)));
+    tp.max_runs = Math.max(0, Number($("tp-max-runs").value || 0));
+    tp.auto_train_morale = $("tp-train").checked;
+    tp.train_morale_goal = Number($("tp-train-goal").value || 0);
+    tp.interval_seconds = Math.max(2, Number($("tp-interval").value || 10));
+    tp.army_ids = Array.from(root.querySelectorAll(".tp-army-chk:checked")).map((c) => c.value);
+    scheduleProfileSave();
+  };
+  ["tp-city", "tp-camp", "tp-stage-mode", "tp-stage", "tp-max-runs", "tp-train", "tp-train-goal", "tp-interval"].forEach(
+    (id) => ($(id).onchange = syncTp),
+  );
+  root.querySelectorAll(".tp-army-chk").forEach((c) => (c.onchange = syncTp));
+  $("btn-go-battle-tab").onclick = () => {
+    state.activeTab = "battle";
+    renderActiveTab();
+  };
+  $("btn-tgl-tp").onclick = () => toggleTask("thaophat");
+  $("btn-tp-refresh").onclick = () => refreshActiveState();
+  $("btn-clr-tp").onclick = async () => {
+    await api(`/api/accounts/${encKey(state.currentKey)}/logs/clear`, {
+      method: "POST",
+      body: JSON.stringify({ channel: "thaophat" }),
+    });
+    loadLogsInto("log-thaophat", "thaophat");
+  };
+
+  updateRunningButtonsOnly();
+  loadLogsInto("log-thaophat", "thaophat");
+}
+
+// ---------------------------------------------------------------------------
+// TAB 2B: GIÁM SÁT CHIẾN TRƯỜNG (LÕI CHIẾN THUẬT CHUNG)
+// ---------------------------------------------------------------------------
+function renderBattleTab(root) {
+  const bt = (state.profile.battle = state.profile.battle || {
+    target_mode: "spread",
+    auto_counter_formation: true,
+    formation: "auto",
+    tactic: "auto",
+    use_advisor_plan: "",
+    retreat_below: null,
+    interval_seconds: 3,
+  });
+  const manualFormations = Object.fromEntries(
+    Object.entries(state.catalogs.formations || {}).filter(([k]) => k !== "auto"),
+  );
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-title">
+        <span>🎯 Giám Sát Chiến Trường &amp; Chiến Thuật Chung</span>
+        <div class="form-row" style="margin:0;">
+          <button id="btn-bt-refresh" type="button" class="btn-primary btn-sm">🔄 Tải trận</button>
+          <button id="btn-tgl-battle" type="button" class="btn-success btn-sm">▶️ Bắt đầu Giám sát</button>
+        </div>
+      </div>
+      <div class="form-row">
+        <label>Phân bổ mục tiêu <select id="bt-target-mode">${optsHtml(state.catalogs.target_modes, bt.target_mode || "spread")}</select></label>
+        <label><input id="bt-counter" type="checkbox" ${bt.auto_counter_formation !== false ? "checked" : ""}> Tự chỉnh đội hình khắc chế</label>
+        <label>Trận mặc định <select id="bt-formation">${optsHtml(state.catalogs.formations, bt.formation || "auto")}</select></label>
+        <label>Lệnh <select id="bt-tactic">${optsHtml(state.catalogs.tactics, bt.tactic || "auto")}</select></label>
+        <label>Mưu kế Mưu sĩ <select id="bt-plan">${optsHtml(state.catalogs.advisor_plans, bt.use_advisor_plan || "")}</select></label>
+        <label>Rút khi &lt;= % <input id="bt-retreat" class="num-sm" type="number" min="0" max="90" value="${bt.retreat_below ?? ""}" placeholder="Tắt"></label>
+        <label>Chu kỳ <input id="bt-interval" class="num-sm" type="number" min="2" max="120" value="${bt.interval_seconds ?? 3}">s</label>
+      </div>
+      <div class="form-row" style="margin-bottom:0;">
+        <label>Trận đang xem <select id="bt-run-select" style="min-width:220px;"><option value="">Đang tải...</option></select></label>
+        <span id="bt-status-lbl" class="pill">Chưa có trận</span>
+        <label style="margin-left:auto;">Đổi trận thủ công
+          <select id="bt-manual-fmt">${optsHtml(manualFormations, "truy")}</select>
+        </label>
+        <button id="btn-bt-apply-fmt" type="button" class="btn-sm">🔄 Đổi trận ngay</button>
+        <button id="btn-bt-retreat" type="button" class="btn-danger btn-sm">🏳️ Rút quân</button>
+      </div>
+    </div>
+
+    <div id="bt-live-area" class="grid-2">
+      <div class="card">
+        <div class="card-title">🛡️ Phe Ta</div>
+        <div class="table-wrap"><table id="bt-allies-tbl"><thead><tr><th>Tướng</th><th class="num">Quân số</th><th class="center">Sĩ khí</th><th>Trận hình</th><th>Lệnh / Kế</th><th>Mục tiêu</th><th>Ưu thế</th></tr></thead><tbody><tr><td colspan="7" class="hint" style="text-align:center;">Không có trận đấu nào đang diễn ra.</td></tr></tbody></table></div>
+      </div>
+      <div class="card">
+        <div class="card-title">🎯 Phe Địch</div>
+        <div class="table-wrap"><table id="bt-foes-tbl"><thead><tr><th>Địch</th><th class="num">Quân số</th><th class="center">Sĩ khí</th><th>Trận hình</th><th>Trạng thái</th></tr></thead><tbody><tr><td colspan="5" class="hint" style="text-align:center;">Không có dữ liệu phe địch.</td></tr></tbody></table></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>📜 Nhật ký Chiến trường</span>
+        <button id="btn-clr-bt" type="button" class="btn-sm">🗑️ Xóa</button>
+      </div>
+      <pre id="log-battle" class="log-box">Đang tải nhật ký...</pre>
+    </div>`;
+
+  const syncBt = () => {
+    const rawRet = $("bt-retreat").value.trim();
+    bt.target_mode = $("bt-target-mode").value;
+    bt.auto_counter_formation = $("bt-counter").checked;
+    bt.formation = $("bt-formation").value;
+    bt.tactic = $("bt-tactic").value;
+    bt.use_advisor_plan = $("bt-plan").value;
+    bt.retreat_below = rawRet === "" ? null : Math.max(0, Math.min(90, Number(rawRet)));
+    bt.interval_seconds = Math.max(2, Math.min(120, Number($("bt-interval").value || 3)));
+    scheduleProfileSave();
+    refreshBattleLive();
+  };
+  ["bt-target-mode", "bt-counter", "bt-formation", "bt-tactic", "bt-plan", "bt-retreat", "bt-interval"].forEach(
+    (id) => ($(id).onchange = syncBt),
+  );
+  $("bt-run-select").onchange = () => {
+    state.selectedBattleRunId = $("bt-run-select").value;
+    refreshBattleLive();
+  };
+  $("btn-tgl-battle").onclick = () => toggleTask("battle");
+  $("btn-bt-refresh").onclick = () => refreshBattleLive();
+  $("btn-bt-apply-fmt").onclick = async () => {
+    const rid = state.selectedBattleRunId || state.battleData?.selected?.run_id;
+    if (!rid) return showToast("Chưa có trận đấu nào được chọn.", "error");
+    try {
+      const fmt = $("bt-manual-fmt").value;
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/battles/${encodeURIComponent(rid)}/formation`, {
+        method: "POST",
+        body: JSON.stringify({ formation: fmt }),
+      });
+      showToast(`Đã đổi trận hình cho ${res.updated} đạo quân.`, "success");
+      refreshBattleLive();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  $("btn-bt-retreat").onclick = async () => {
+    const rid = state.selectedBattleRunId || state.battleData?.selected?.run_id;
+    if (!rid) return showToast("Chưa có trận đấu nào được chọn.", "error");
+    if (!confirm("Xác nhận gửi lệnh rút quân cho trận này?")) return;
+    try {
+      await api(`/api/accounts/${encKey(state.currentKey)}/battles/${encodeURIComponent(rid)}/retreat`, {
+        method: "POST",
+      });
+      showToast("Đã gửi lệnh rút quân.", "success");
+      refreshBattleLive();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  $("btn-clr-bt").onclick = async () => {
+    await api(`/api/accounts/${encKey(state.currentKey)}/logs/clear`, {
+      method: "POST",
+      body: JSON.stringify({ channel: "battle" }),
+    });
+    loadLogsInto("log-battle", "battle");
+  };
+
+  updateRunningButtonsOnly();
+  refreshBattleLive();
+  loadLogsInto("log-battle", "battle");
+}
+
+async function refreshBattleLive() {
+  if (!state.currentKey || state.activeTab !== "battle") return;
+  try {
+    const qs = state.selectedBattleRunId ? `?run_id=${encodeURIComponent(state.selectedBattleRunId)}` : "";
+    const data = await api(`/api/accounts/${encKey(state.currentKey)}/battles${qs}`);
+    state.battleData = data;
+    const sel = $("bt-run-select");
+    const statusPill = $("bt-status-lbl");
+    const allyBody = $("bt-allies-tbl")?.querySelector("tbody");
+    const foeBody = $("bt-foes-tbl")?.querySelector("tbody");
+    if (!sel || !allyBody || !foeBody) return;
+
+    const runs = data.runs || [];
+    if (!runs.length) {
+      sel.innerHTML = `<option value="">Không có trận đang chạy</option>`;
+      state.selectedBattleRunId = "";
+      if (statusPill) statusPill.textContent = "Chưa có trận";
+      allyBody.innerHTML = `<tr><td colspan="7" class="hint" style="text-align:center;">Không có trận đấu nào đang diễn ra.</td></tr>`;
+      foeBody.innerHTML = `<tr><td colspan="5" class="hint" style="text-align:center;">Không có dữ liệu phe địch.</td></tr>`;
+      return;
+    }
+
+    const activeId = data.selected?.run_id || runs[0].run_id;
+    state.selectedBattleRunId = activeId;
+    sel.innerHTML = runs
+      .map(
+        (r) =>
+          `<option value="${esc(r.run_id)}" ${r.run_id === activeId ? "selected" : ""}>${esc(r.camp_title)} · Ải ${r.level} (${esc(r.phase_label)})</option>`,
+      )
+      .join("");
+
+    const s = data.selected;
+    if (statusPill && s) {
+      const rem = s.remaining_seconds !== null && s.remaining_seconds !== undefined ? ` · Còn ${s.remaining_seconds}s` : "";
+      statusPill.textContent = `Hiệp ${s.round || "-"} · ${s.phase_label}${rem}`;
+      statusPill.className = `pill ${s.phase === "orders" ? "warn" : "ok"}`;
+    }
+
+    allyBody.innerHTML = (s?.allies || []).length
+      ? s.allies
+          .map(
+            (a) => `<tr>
+              <td>${esc(a.title)}</td>
+              <td class="num">${fmtNum(a.troops)}</td>
+              <td class="center">${a.morale}</td>
+              <td>${esc(a.planned_formation_label)}</td>
+              <td>${esc(a.tactic_label)}</td>
+              <td>${esc(a.target_title)}</td>
+              <td>${esc(a.matchup_label)}</td>
+            </tr>`,
+          )
+          .join("")
+      : `<tr><td colspan="7" class="hint" style="text-align:center;">Chưa có dữ liệu phe ta (đang hành quân/khởi tạo).</td></tr>`;
+
+    foeBody.innerHTML = (s?.foes || []).length
+      ? s.foes
+          .map(
+            (f) => `<tr>
+              <td>${esc(f.title)}</td>
+              <td class="num">${fmtNum(f.troops)}</td>
+              <td class="center">${f.morale}</td>
+              <td>${esc(f.formation_label)}</td>
+              <td>${f.status === "ready" ? "Còn sống" : esc(f.status || "—")}</td>
+            </tr>`,
+          )
+          .join("")
+      : `<tr><td colspan="5" class="hint" style="text-align:center;">Chưa có dữ liệu phe địch.</td></tr>`;
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// TAB 3: TỔNG QUAN & QUÂN ĐỘI
+// ---------------------------------------------------------------------------
+function renderOverviewTab(root) {
+  const s = state.currentState;
+  if (!s) {
+    root.innerHTML = `<div class="card"><p class="hint">Chưa có dữ liệu trạng thái thành trì.</p><button id="btn-ov-refresh" type="button" class="btn-primary btn-sm">🔄 Làm mới trạng thái</button></div>`;
+    $("btn-ov-refresh").onclick = () => refreshActiveState();
+    return;
+  }
+  const r = s.resources || {};
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-title">
+        <span>💰 Tài nguyên &amp; Dân sinh (${esc(s.city.title)} · Lv.${s.city.level})</span>
+        <button id="btn-ov-refresh" type="button" class="btn-primary btn-sm">🔄 Làm mới</button>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-box"><div class="stat-label">Lương thực</div><div class="stat-value">${fmtNum(r.grain)}</div></div>
+        <div class="stat-box"><div class="stat-label">Gỗ</div><div class="stat-value">${fmtNum(r.wood)}</div></div>
+        <div class="stat-box"><div class="stat-label">Đá</div><div class="stat-value">${fmtNum(r.stone)}</div></div>
+        <div class="stat-box"><div class="stat-label">Kim loại</div><div class="stat-value">${fmtNum(r.iron)}</div></div>
+        <div class="stat-box"><div class="stat-label">Vàng</div><div class="stat-value">${fmtNum(r.gold)}</div></div>
+        <div class="stat-box"><div class="stat-label">Coin</div><div class="stat-value">${fmtNum(s.coin)}</div></div>
+        <div class="stat-box"><div class="stat-label">Dân nộ</div><div class="stat-value">${s.city.anger}</div></div>
+        <div class="stat-box"><div class="stat-label">Dân rảnh</div><div class="stat-value">${fmtNum(s.city.available_pop)}</div></div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title">🏰 Danh sách Thành trì</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Tên thành</th><th class="center">Cấp</th><th class="center">Loại</th></tr></thead>
+            <tbody>
+              ${(s.cities || [])
+                .map((c) => `<tr><td>${esc(c.title)}</td><td class="center">${c.level}</td><td class="center">${c.main ? "Thành chính" : "Thành phụ"}</td></tr>`)
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">⚔️ Tiến độ Chiến dịch Thảo Phạt</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Chiến dịch</th><th class="center">Đã qua</th><th class="center">Trạng thái</th></tr></thead>
+            <tbody>
+              ${(s.campaigns || [])
+                .map((c) => `<tr><td>${esc(c.title)}</td><td class="center">${c.cleared}</td><td class="center">${c.unlocked ? "Đã mở" : "Chưa mở"}</td></tr>`)
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+        ${
+          (s.active_runs || []).length
+            ? `<div class="hint" style="margin-top:8px;">Đang diễn ra: ${s.active_runs.map((ar) => `${esc(state.catalogs.campaigns[ar.camp] || ar.camp)} ải ${ar.level} (${esc(ar.phase)})`).join(" · ")}</div>`
+            : ""
+        }
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">🛡️ Danh sách Đội quân (${(s.armies || []).length})</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tướng</th><th class="num">Quân số</th><th class="center">Sĩ khí</th><th>Trạng thái</th></tr></thead>
+          <tbody>
+            ${
+              (s.armies || []).length
+                ? s.armies
+                    .map(
+                      (a) => `<tr><td>${esc(a.officerTitle || a.id)}</td><td class="num">${fmtNum(a.units)}</td><td class="center">${a.morale}</td><td>${a.ready ? "Sẵn sàng" : esc(a.status || "Bận")}</td></tr>`,
+                    )
+                    .join("")
+                : `<tr><td colspan="4" class="hint" style="text-align:center;">Chưa có đội quân nào.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+  $("btn-ov-refresh").onclick = () => refreshActiveState();
+}
+
+// ---------------------------------------------------------------------------
+// TAB 4: NHẬT KÝ
+// ---------------------------------------------------------------------------
+function renderLogsTab(root) {
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-title">
+        <span>📜 Nhật ký hoạt động</span>
+        <div class="form-row" style="margin:0;">
+          <select id="log-channel">${optsHtml(state.catalogs.log_channels, state.logChannel)}</select>
+          <button id="btn-log-clear" type="button" class="btn-sm">🗑️ Xóa</button>
+        </div>
+      </div>
+      <pre id="log-box-main" class="log-box">Đang tải nhật ký...</pre>
+    </div>`;
+  $("log-channel").onchange = () => {
+    state.logChannel = $("log-channel").value;
+    loadLogsInto("log-box-main", state.logChannel);
+  };
+  $("btn-log-clear").onclick = async () => {
+    await api(`/api/accounts/${encKey(state.currentKey)}/logs/clear`, {
+      method: "POST",
+      body: JSON.stringify({ channel: state.logChannel }),
+    });
+    loadLogsInto("log-box-main", state.logChannel);
+  };
+  loadLogsInto("log-box-main", state.logChannel);
+}
+
+async function loadLogsInto(elementId, channel = "") {
+  const el = $(elementId);
+  if (!el || !state.currentKey) return;
+  try {
+    const qs = channel ? `?channel=${encodeURIComponent(channel)}` : "";
+    const { logs } = await api(`/api/accounts/${encKey(state.currentKey)}/logs${qs}`);
+    const chLabel = (ch) => state.catalogs.log_channels?.[ch] || ch;
+    const text = logs.map((l) => `[${l.ts}] [${chLabel(l.channel)}] ${l.message}`).join("\n");
+    const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+    el.textContent = text || "Chưa có nhật ký.";
+    if (stick) el.scrollTop = el.scrollHeight;
+  } catch {}
+}
+
+function renderActiveTab() {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
+  });
+  const root = $("tab-content");
+  if (!root || !state.profile) return;
+  if (state.activeTab === "internal") renderInternalTab(root);
+  else if (state.activeTab === "thaophat") renderThaoPhatTab(root);
+  else if (state.activeTab === "battle") renderBattleTab(root);
+  else if (state.activeTab === "overview") renderOverviewTab(root);
+  else renderLogsTab(root);
+}
+
+async function refreshActiveState() {
+  if (!state.currentKey) return;
+  try {
+    const s = await api(`/api/accounts/${encKey(state.currentKey)}/state`);
+    state.currentState = s;
+    if (s.city?.id) state.stateByCity[s.city.id] = s;
+    renderActiveTab();
+  } catch (err) {
+    showToast(`Không đọc được trạng thái: ${err.message}`, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// BROWSER LOGIN
+// ---------------------------------------------------------------------------
+function setBrowserLoginUI(running, msg = "") {
+  $("btn-browser-login").disabled = !!running;
+  $("btn-browser-cancel").hidden = !running;
+  const st = $("browser-login-status");
+  st.textContent = msg;
+  st.hidden = !msg;
+}
+
+function stopBrowserPolling() {
+  if (state.browserPollTimer) {
+    clearInterval(state.browserPollTimer);
+    state.browserPollTimer = null;
+  }
+}
+
+async function startBrowserLogin() {
+  try {
+    const user = $("gl-user").value.trim();
+    const server = $("gl-server").value.trim() || "S1";
+    const proxy = $("gl-proxy").value.trim();
+    let res;
+    if (!state.addingNew && state.currentKey && !user) {
+      res = await api(`/api/accounts/${encKey(state.currentKey)}/browser-login`, {
+        method: "POST",
+        body: JSON.stringify({ timeout_seconds: 300 }),
+      });
+    } else if (!state.addingNew && state.currentKey && user === currentAccount()?.username && server.toUpperCase() === currentAccount()?.server_id) {
+      res = await api(`/api/accounts/${encKey(state.currentKey)}/browser-login`, {
+        method: "POST",
+        body: JSON.stringify({ timeout_seconds: 300 }),
+      });
+    } else {
+      res = await api("/api/browser-login", {
+        method: "POST",
+        body: JSON.stringify({ server_id: server, proxy, timeout_seconds: 300 }),
+      });
+    }
+    state.browserJobId = res.job.job_id;
+    setBrowserLoginUI(true, res.job.message || "Đang mở trình duyệt...");
+    stopBrowserPolling();
+    state.browserPollTimer = setInterval(async () => {
+      if (!state.browserJobId) return stopBrowserPolling();
+      try {
+        const { job } = await api(`/api/browser-login/${encodeURIComponent(state.browserJobId)}`);
+        if (job.state === "running") {
+          setBrowserLoginUI(true, job.message);
+          return;
+        }
+        stopBrowserPolling();
+        state.browserJobId = "";
+        setBrowserLoginUI(false, job.message);
+        if (job.state === "succeeded") {
+          state.addingNew = false;
+          state.currentKey = job.account_key || state.currentKey;
+          showToast(job.message || "Đăng nhập thành công!", "success");
+          await loadAccounts({ keepSelection: true });
+          await selectAccount(state.currentKey);
+        } else if (job.state === "failed") {
+          showToast(job.error || job.message || "Đăng nhập thất bại.", "error");
+        } else {
+          showToast(job.message || "Đã hủy đăng nhập trình duyệt.");
+        }
+      } catch (err) {
+        stopBrowserPolling();
+        state.browserJobId = "";
+        setBrowserLoginUI(false, err.message);
+        showToast(err.message, "error");
+      }
+    }, 1000);
+  } catch (err) {
+    setBrowserLoginUI(false, err.message);
+    showToast(err.message, "error");
+  }
+}
+
+async function cancelBrowserLogin() {
+  if (!state.browserJobId) return;
+  try {
+    await api(`/api/browser-login/${encodeURIComponent(state.browserJobId)}/cancel`, { method: "POST" });
+    setBrowserLoginUI(true, "Đang hủy đăng nhập trình duyệt...");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// BOOTSTRAP & GLOBAL EVENTS
+// ---------------------------------------------------------------------------
+function bindEvents() {
+  $("btn-mobile-menu").onclick = () => $("sidebar").classList.toggle("open");
+  $("btn-add-account").onclick = () => {
+    state.addingNew = true;
+    renderSidebar();
+    showLoginView(null);
+  };
+  $("btn-refresh").onclick = async () => {
+    await syncBuildings(state.selectedBldCityId, { silent: true, skipRender: true });
+    await syncTechnologies({ silent: true, skipRender: true });
+    await refreshActiveState();
+  };
+  $("btn-account-logout").onclick = async () => {
+    if (!state.currentKey) return;
+    await api(`/api/accounts/${encKey(state.currentKey)}/logout`, { method: "POST" });
+    state.currentState = null;
+    state.stateByCity = {};
+    showToast("Đã đăng xuất.");
+    await loadAccounts({ keepSelection: true });
+  };
+
+  $("hdr-profile-save").onclick = () => saveProfileNow({ silent: false }).catch((e) => showToast(e.message, "error"));
+  $("hdr-profile-import").onchange = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !state.currentKey) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/profile`, {
+        method: "PUT",
+        body: JSON.stringify(parsed),
+      });
+      state.profile = res.profile;
+      state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+      renderActiveTab();
+      showToast("Đã nạp hồ sơ JSON.", "success");
+    } catch (err) {
+      showToast(`Không nạp được JSON: ${err.message}`, "error");
+    }
+  };
+
+  $("form-account-meta").onsubmit = async (e) => {
+    e.preventDefault();
+    const user = $("gl-user").value.trim();
+    const server = $("gl-server").value.trim() || "S1";
+    const proxy = $("gl-proxy").value.trim();
+    if (!user) return showToast("Nhập tên tài khoản để lưu, hoặc bấm Mở trình duyệt đăng nhập.", "error");
+    try {
+      const { account } = await api("/api/accounts", {
+        method: "POST",
+        body: JSON.stringify({ username: user, server_id: server, proxy }),
+      });
+      state.addingNew = false;
+      state.currentKey = account.key;
+      showToast(`Đã lưu tài khoản ${account.key}.`, "success");
+      await loadAccounts({ keepSelection: true });
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  $("btn-delete-account").onclick = async () => {
+    if (!state.currentKey || !confirm(`Xóa tài khoản '${state.currentKey}'?`)) return;
+    await api(`/api/accounts/${encKey(state.currentKey)}`, { method: "DELETE" });
+    state.currentKey = "";
+    showToast("Đã xóa tài khoản.");
+    await loadAccounts({ keepSelection: false });
+  };
+
+  $("btn-browser-login").onclick = () => startBrowserLogin();
+  $("btn-browser-cancel").onclick = () => cancelBrowserLogin();
+
+  $("form-manual-login").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      let key = state.currentKey;
+      if (state.addingNew || !key) {
+        const user = $("gl-user").value.trim();
+        const server = $("gl-server").value.trim() || "S1";
+        const proxy = $("gl-proxy").value.trim();
+        if (!user) return showToast("Vui lòng nhập Tên tài khoản trước khi đăng nhập thủ công.", "error");
+        const { account } = await api("/api/accounts", {
+          method: "POST",
+          body: JSON.stringify({ username: user, server_id: server, proxy }),
+        });
+        key = account.key;
+        state.addingNew = false;
+        state.currentKey = key;
+      }
+      await api(`/api/accounts/${encKey(key)}/login`, {
+        method: "POST",
+        body: JSON.stringify({
+          cookie: $("gl-cookie").value,
+          connect_url: $("gl-connect").value,
+        }),
+      });
+      showToast("Đăng nhập thành công!", "success");
+      await loadAccounts({ keepSelection: true });
+      await selectAccount(key);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.onclick = () => {
+      state.activeTab = btn.dataset.tab;
+      renderActiveTab();
+    };
+  });
 }
 
 (async () => {
   bindEvents();
   await loadCatalogs();
-  await loadAccounts();
+  await loadAccounts({ keepSelection: false });
+  if (state.currentKey && currentAccount()?.logged_in) {
+    await selectAccount(state.currentKey);
+  }
   setInterval(async () => {
-    if (!currentKey) return;
+    if (!state.accounts.length && !state.currentKey) return;
     try {
       const { accounts } = await api("/api/accounts");
-      const acc = accounts.find((a) => a.key === currentKey);
-      if (acc) updateStatusUI(acc);
-      if ($("#tab-logs").classList.contains("active")) await loadLogs();
+      state.accounts = accounts;
+      if (!state.addingNew && currentAccount()?.logged_in) {
+        updateRunningButtonsOnly();
+        if (state.activeTab === "logs") await loadLogsInto("log-box-main", state.logChannel);
+        if (state.activeTab === "thaophat") await loadLogsInto("log-thaophat", "thaophat");
+        if (state.activeTab === "battle") {
+          await refreshBattleLive();
+          await loadLogsInto("log-battle", "battle");
+        }
+      } else {
+        renderSidebar();
+      }
     } catch {}
   }, 3000);
 })();

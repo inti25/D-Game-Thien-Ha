@@ -75,16 +75,70 @@ class BuildingPlan:
 @dataclass
 class BuildingCityConfig:
     enabled: bool = True
+    name: str = ""
     plans: list[BuildingPlan] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"enabled": self.enabled, "plans": [p.to_dict() for p in self.plans]}
+        return {
+            "enabled": self.enabled,
+            "name": self.name,
+            "plans": [p.to_dict() for p in self.plans],
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BuildingCityConfig":
         raw_plans = data.get("plans") or []
         plans = [BuildingPlan.from_dict(p) for p in raw_plans if isinstance(p, dict) and p.get("type")]
-        return cls(enabled=bool(data.get("enabled", True)), plans=plans)
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            name=str(data.get("name") or ""),
+            plans=plans,
+        )
+
+
+def merge_city_building_plans(
+    existing_plans: list[BuildingPlan],
+    live_buildings: list[dict[str, Any]],
+    *,
+    default_target: int = 10,
+) -> list[BuildingPlan]:
+    """Hợp nhất bảo toàn danh sách công trình thực tế của 1 thành vào kế hoạch hiện có."""
+    merged: list[BuildingPlan] = []
+    seen: set[tuple[str, int]] = set()
+    for p in existing_plans or []:
+        key = (p.type, int(p.copy))
+        if not p.type or key in seen:
+            continue
+        seen.add(key)
+        merged.append(BuildingPlan(type=p.type, copy=p.copy, target_level=p.target_level, enabled=p.enabled))
+
+    for b in live_buildings or []:
+        if not isinstance(b, dict):
+            continue
+        btype = str(b.get("type") or "").strip()
+        if not btype:
+            continue
+        copy_num = _to_int(b.get("copy"), 1, min_val=1)
+        key = (btype, copy_num)
+        if key in seen:
+            continue
+        seen.add(key)
+        cur_lv = _to_int(b.get("level"), 0, min_val=0)
+        tgt = max(1, min(35, max(cur_lv, int(default_target))))
+        merged.append(BuildingPlan(type=btype, copy=copy_num, target_level=tgt, enabled=False))
+    return merged
+
+
+def group_building_plans_by_type(plans: list[BuildingPlan]) -> list[tuple[str, list[BuildingPlan]]]:
+    """Gom nhóm công trình theo `type`, bảo toàn thứ tự xuất hiện đầu tiên."""
+    order: list[str] = []
+    buckets: dict[str, list[BuildingPlan]] = {}
+    for p in plans or []:
+        if p.type not in buckets:
+            order.append(p.type)
+            buckets[p.type] = []
+        buckets[p.type].append(p)
+    return [(btype, buckets[btype]) for btype in order]
 
 
 @dataclass
@@ -134,8 +188,14 @@ class BuildingProfile:
         raw_cities = data.get("cities")
         if isinstance(raw_cities, dict):
             for cid, cdata in raw_cities.items():
-                if isinstance(cdata, dict):
-                    cities[str(cid)] = BuildingCityConfig.from_dict(cdata)
+                if not isinstance(cdata, dict):
+                    continue
+                cid_str = str(cid)
+                cfg = BuildingCityConfig.from_dict(cdata)
+                # Loại bỏ khóa placeholder 'main' rỗng còn sót từ phiên bản cũ
+                if cid_str == "main" and not cfg.plans and not cfg.name:
+                    continue
+                cities[cid_str] = cfg
         return cls(
             even_upgrade=bool(data.get("even_upgrade", False)),
             use_queue=bool(data.get("use_queue", True)),
@@ -177,6 +237,30 @@ class TechPlan:
             target_level=data.get("target_level", 10),
             enabled=bool(data.get("enabled", True)),
         )
+
+
+def merge_research_plans(
+    existing_plans: list[TechPlan],
+    *,
+    default_target: int = 10,
+) -> list[TechPlan]:
+    """Hợp nhất bảo toàn quy hoạch nghiên cứu để luôn đủ toàn bộ 21 khoa kỹ."""
+    merged: list[TechPlan] = []
+    seen: set[str] = set()
+    for p in existing_plans or []:
+        subj = str(p.subject or "").strip()
+        if not subj or subj not in TECH_LABELS or subj in seen:
+            continue
+        seen.add(subj)
+        merged.append(TechPlan(subject=subj, target_level=p.target_level, enabled=p.enabled))
+
+    tgt = max(1, min(MAX_TECH_LEVEL, int(default_target)))
+    for subj in TECH_LABELS:
+        if subj in seen:
+            continue
+        seen.add(subj)
+        merged.append(TechPlan(subject=subj, target_level=tgt, enabled=False))
+    return merged
 
 
 @dataclass
@@ -290,6 +374,59 @@ class ThaoPhatProfile:
 
 
 @dataclass
+class BattleProfile:
+    target_mode: str = "spread"  # spread | focus_weakest | focus_strongest
+    auto_counter_formation: bool = True
+    formation: str = "auto"
+    tactic: str = "auto"
+    use_advisor_plan: str = ""
+    retreat_below: Optional[int] = None
+    interval_seconds: float = 3.0
+
+    def __post_init__(self) -> None:
+        if self.target_mode not in ("spread", "focus_weakest", "focus_strongest"):
+            self.target_mode = "spread"
+        self.auto_counter_formation = bool(self.auto_counter_formation)
+        self.formation = str(self.formation or "auto").strip() or "auto"
+        self.tactic = str(self.tactic or "auto").strip() or "auto"
+        self.use_advisor_plan = str(self.use_advisor_plan or "").strip()
+        if self.retreat_below is not None:
+            self.retreat_below = _to_int(self.retreat_below, 0, min_val=0, max_val=90)
+        self.interval_seconds = _to_float(self.interval_seconds, 3.0, min_val=2.0, max_val=120.0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any, *, fallback_thao_phat: Optional[dict[str, Any]] = None) -> "BattleProfile":
+        src = data if isinstance(data, dict) else None
+        fb = fallback_thao_phat if isinstance(fallback_thao_phat, dict) else {}
+        if src is None:
+            raw_retreat = fb.get("retreat_below")
+            retreat_val = None if raw_retreat in (None, "", "auto") else _to_int(raw_retreat, 0, min_val=0, max_val=90)
+            return cls(
+                target_mode="spread",
+                auto_counter_formation=bool(fb.get("auto_counter_formation", True)),
+                formation=str(fb.get("formation") or "auto"),
+                tactic=str(fb.get("tactic") or "auto"),
+                use_advisor_plan=str(fb.get("use_advisor_plan") or ""),
+                retreat_below=retreat_val,
+                interval_seconds=3.0,
+            )
+        raw_retreat = src.get("retreat_below")
+        retreat_val = None if raw_retreat in (None, "", "auto") else _to_int(raw_retreat, 0, min_val=0, max_val=90)
+        return cls(
+            target_mode=str(src.get("target_mode") or "spread"),
+            auto_counter_formation=bool(src.get("auto_counter_formation", True)),
+            formation=str(src.get("formation") or "auto"),
+            tactic=str(src.get("tactic") or "auto"),
+            use_advisor_plan=str(src.get("use_advisor_plan") or ""),
+            retreat_below=retreat_val,
+            interval_seconds=_to_float(src.get("interval_seconds"), 3.0, min_val=2.0, max_val=120.0),
+        )
+
+
+@dataclass
 class Profile:
     version: int = PROFILE_SCHEMA_VERSION
     username: str = ""
@@ -297,6 +434,7 @@ class Profile:
     building: BuildingProfile = field(default_factory=BuildingProfile)
     research: ResearchProfile = field(default_factory=ResearchProfile)
     thao_phat: ThaoPhatProfile = field(default_factory=ThaoPhatProfile)
+    battle: BattleProfile = field(default_factory=BattleProfile)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -306,19 +444,22 @@ class Profile:
             "building": self.building.to_dict(),
             "research": self.research.to_dict(),
             "thao_phat": self.thao_phat.to_dict(),
+            "battle": self.battle.to_dict(),
         }
 
     @classmethod
     def from_dict(cls, data: Any, *, username: str = "", server_id: str = "S1") -> "Profile":
         if not isinstance(data, dict):
             return cls(username=username, server_id=server_id)
+        tp_raw = data.get("thao_phat")
         return cls(
             version=PROFILE_SCHEMA_VERSION,
             username=str(data.get("username") or username),
             server_id=str(data.get("server_id") or server_id),
             building=BuildingProfile.from_dict(data.get("building")),
             research=ResearchProfile.from_dict(data.get("research")),
-            thao_phat=ThaoPhatProfile.from_dict(data.get("thao_phat")),
+            thao_phat=ThaoPhatProfile.from_dict(tp_raw),
+            battle=BattleProfile.from_dict(data.get("battle"), fallback_thao_phat=tp_raw if isinstance(tp_raw, dict) else None),
         )
 
 

@@ -1,0 +1,77 @@
+# Auto D-Game: Thiên Hạ
+
+Ngôn ngữ miền cho công cụ tự động hóa quản lý thành trì, nghiên cứu khoa kỹ và thảo phạt trong trò chơi web **D-Game: Thiên Hạ**.
+
+## Tài khoản & Xác thực
+
+**Hồ sơ Tài khoản**:
+Bản ghi định danh người chơi theo tên đăng nhập và máy chủ, đi kèm tùy chọn kết nối riêng để công cụ tách biệt cấu hình và lịch sử hoạt động giữa các nhân vật.
+_Avoid_: Account object, cấu hình đăng nhập, acc
+
+**Phiên Trình duyệt**:
+Quá trình người chơi trực tiếp đăng nhập trên cửa sổ trình duyệt thật để công cụ tự động tiếp nhận cookie hợp lệ mà không can thiệp hay vượt qua bước kiểm tra người thật.
+_Avoid_: Auto-login, bypass Turnstile, bot browser
+
+**Kho Phiên cục bộ**:
+Nơi lưu trữ tách biệt và được bảo vệ các cookie đã đăng nhập trên máy người dùng, giúp công cụ tự khôi phục phiên làm việc ở những lần mở sau và xóa sạch khi đăng xuất.
+_Avoid_: File mật khẩu, token cache trong settings
+
+## Quản trị Thành trì
+
+**Thành trì**:
+Một đơn vị hành chính thuộc quyền kiểm soát của người chơi, gồm thành chính và các thành phụ, mỗi nơi sở hữu công trình, dân số, dân nộ và hàng đợi riêng.
+_Avoid_: City ID, làng, map node
+
+**Quy hoạch Công trình**:
+Danh sách các công trình và cấp đích mong muốn cho từng **Thành trì** để công cụ tự động nâng cấp, xếp hàng đợi và tùy chọn tăng tốc.
+_Avoid_: Build list, danh sách xây thô
+
+**An dân**:
+Các nghi thức giảm dân nộ tại **Thành trì** (*Phát chẩn*, *Cầu phúc*, *Tế thiên*) được kích hoạt khi dân nộ vượt ngưỡng an toàn.
+_Avoid_: Buff dân, civic action
+
+**Quy hoạch Khoa kỹ**:
+Danh sách các khoa kỹ và cấp đích cần nghiên cứu tại Đại Học Điện, áp dụng cơ chế xếp hàng chờ tối đa theo năng lực của điện.
+_Avoid_: Tech tree config, danh sách tech
+
+**Cấp Hiện Tại**:
+Cấp độ thực tế mới nhất của công trình hoặc khoa kỹ đọc trực tiếp từ máy chủ trò chơi (`Cấp HT`).
+_Avoid_: Level cũ, raw level
+
+**Cấp Mục Tiêu**:
+Cấp độ mong muốn (từ 1 đến 35) mà người chơi đặt trong **Quy hoạch Công trình** hoặc **Quy hoạch Khoa kỹ** để công cụ tự động nâng cấp tới mức đó (`Cấp MT`).
+_Avoid_: Level cap, max config
+
+**Đồng bộ Bảo toàn**:
+Cơ chế cập nhật **Cấp Hiện Tại** và công trình mới xây từ máy chủ vào hồ sơ mà không làm mất **Cấp Mục Tiêu**, trạng thái bật/tắt hay thứ tự ưu tiên người chơi đã thiết lập.
+_Avoid_: Ghi đè danh sách, reset profile
+
+## Chiến sự & Thảo phạt
+
+**Chiến dịch Thảo phạt**:
+Một tuyến ải PvE theo chương (*Sơn tặc*, *Đổng Trác*, *Quan Độ*) mà đội quân được cử đi đánh liên tục theo chế độ tiến ải, đánh lại ải đã qua hoặc cố định ải.
+_Avoid_: Farm map, dungeon, mission ID
+
+**Trận hình**:
+Sơ đồ dàn quân có quan hệ khắc chế vòng tròn (*Trùy hình*, *Câu hình*, *Cơ hình*, *Hạc Dực*, *Ngư Lân*), hoặc chọn *Từng đội* theo mặc định của từng đạo quân.
+_Avoid_: Đội hình thô, formation code
+
+**Lệnh chiến thuật**:
+Chỉ thị hành động áp dụng cho mỗi hiệp giao chiến (*Từng đội*, *Đánh thường*, *Mãnh kích*, *Cố thủ*, *Đơn đấu*).
+_Avoid_: Skill, action code, tactic ID
+
+**Mưu kế Mưu sĩ**:
+Kế sách đặc biệt do mưu sĩ thi triển trong trận (*Đột kích*, *Mãnh công*, *Thủy công*, *Hỏa tiễn*, *Phản kế*) khi đủ điểm thể lực mưu sĩ.
+_Avoid_: Buff tướng, spell, plan code
+
+**Giám sát Chiến trường**:
+Tác vụ theo dõi mọi trận đánh đang diễn ra theo từng hiệp để tự động phân bổ mục tiêu, điều chỉnh **Trận hình** khắc chế và gửi **Lệnh chiến thuật** hoặc **Mưu kế Mưu sĩ**.
+_Avoid_: Auto battle, combat watcher
+
+**Phân bổ Mục tiêu**:
+Quy tắc gán từng đạo quân phe ta vào các đạo quân phe địch trong hiệp đấu (*Phân bổ đồng đều*, *Dồn địch ít quân nhất*, hoặc *Dồn địch đông quân nhất*).
+_Avoid_: Focus fire config, target rule
+
+**Ưu thế Trận hình**:
+Mức tương khắc giữa **Trận hình** của đạo quân phe ta và đạo địch mục tiêu trên vòng khắc chế 5 chiều (*Khắc chế*, *Ưu thế*, *Hòa*, *Hơi yếu*, *Bị khắc*).
+_Avoid_: Formation bonus, hệ số trận

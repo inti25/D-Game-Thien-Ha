@@ -10,6 +10,8 @@ build/
 logs/
 data/
 gui_settings.json
+session_store.json
+browser_profiles/
 auto_profile_*.json
 config.json
 .env

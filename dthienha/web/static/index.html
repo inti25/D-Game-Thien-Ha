@@ -7,191 +7,107 @@
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <header class="topbar">
-    <h1>Auto D-Game: Thiên Hạ</h1>
-    <div id="account-bar" class="account-bar">
-      <select id="account-select"></select>
-      <span id="login-badge" class="badge off">Chưa đăng nhập</span>
-      <button id="btn-refresh" class="btn secondary" type="button">Làm mới</button>
-    </div>
-  </header>
-
-  <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="accounts" type="button">Tài khoản</button>
-    <button class="tab" data-tab="building" type="button">Xây dựng</button>
-    <button class="tab" data-tab="research" type="button">Nghiên cứu</button>
-    <button class="tab" data-tab="thaophat" type="button">Thảo phạt</button>
-    <button class="tab" data-tab="logs" type="button">Nhật ký</button>
-  </nav>
-
-  <main>
-    <div id="toast" class="toast" hidden></div>
-
-    <section id="tab-accounts" class="panel active">
-      <div class="grid-2">
-        <div class="card">
-          <h2>Thêm / Cập nhật Tài khoản</h2>
-          <form id="form-add-account" class="form-stack">
-            <label>Tên tài khoản <input name="username" required placeholder="quilia"></label>
-            <label>Máy chủ <input name="server_id" value="S1" required></label>
-            <label>Proxy (tùy chọn) <input name="proxy" placeholder="http://ip:port hoặc socks5://..."></label>
-            <button class="btn primary" type="submit">Lưu tài khoản</button>
-          </form>
+  <div class="app-shell">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-row">
+          <span>⚔️ Auto D-Game: Thiên Hạ</span>
         </div>
+        <button id="btn-add-account" class="btn-primary" type="button" style="width:100%;">➕ Thêm tài khoản</button>
+      </div>
+      <div id="account-list" class="account-list"></div>
+    </aside>
 
-        <div class="card">
-          <h2>Đăng nhập phiên</h2>
-          <p class="hint">
-            Cổng đăng nhập game dùng Cloudflare Turnstile. Hãy đăng nhập bình thường trên trình duyệt,
-            sau đó dán <b>Cookie</b> của <code>play.dgamethienha.xyz</code> hoặc URL <code>/connect#...</code>.
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-mobile-menu" class="mobile-menu-btn btn-sm" type="button">☰ Tài khoản</button>
+          <strong id="ws-title">Chưa chọn tài khoản</strong>
+          <span id="ws-status-pill" class="pill">⚪ Chờ</span>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-refresh" class="btn-sm hidden" type="button">🔄 Làm mới</button>
+          <button id="btn-account-logout" class="btn-danger btn-sm hidden" type="button">🚪 Đăng xuất</button>
+        </div>
+      </header>
+
+      <div id="profile-header-bar" class="profile-bar hidden">
+        <div class="profile-bar-left">
+          <span>📁 Hồ sơ: <strong id="hdr-profile-name">-</strong></span>
+        </div>
+        <div class="profile-bar-right">
+          <button id="hdr-profile-save" class="btn-sm" type="button">💾 Lưu</button>
+          <a id="hdr-profile-export" class="btn btn-sm" href="#" target="_blank">💾 Tải JSON</a>
+          <label class="btn btn-sm" style="margin:0;cursor:pointer;">📂 Nạp JSON <input id="hdr-profile-import" type="file" accept=".json" class="hidden"></label>
+        </div>
+      </div>
+
+      <!-- Khung Đăng nhập tài khoản cục bộ -->
+      <div id="game-login-view" class="center-card-wrap">
+        <div class="login-card">
+          <h2 id="game-login-title">🔑 Đăng Nhập Tài Khoản</h2>
+          <p class="hint" style="text-align:center;">
+            Cổng đăng nhập game dùng Cloudflare Turnstile. Bấm nút bên dưới để mở trình duyệt thật,
+            đăng nhập bình thường để công cụ tự trích xuất cookie và lưu mã hóa cục bộ.
           </p>
-          <form id="form-login" class="form-stack">
-            <label>Cookie header <textarea name="cookie" rows="3" placeholder="session=..."></textarea></label>
-            <label>Hoặc Connect URL / token 64-hex <input name="connect_url" placeholder="https://play.dgamethienha.xyz/connect#..."></label>
-            <div class="row">
-              <button class="btn primary" type="submit">Đăng nhập</button>
-              <button id="btn-logout" class="btn secondary" type="button">Đăng xuất</button>
+          <form id="form-account-meta">
+            <div class="grid-2" style="gap:8px;">
+              <div class="field">
+                <label>Tên tài khoản (tùy chọn khi mở trình duyệt)</label>
+                <input id="gl-user" name="username" placeholder="Để trống để tự nhận diện">
+              </div>
+              <div class="field">
+                <label>Máy chủ</label>
+                <input id="gl-server" name="server_id" value="S1" required>
+              </div>
+            </div>
+            <div class="field">
+              <label>Proxy (tùy chọn)</label>
+              <input id="gl-proxy" name="proxy" placeholder="http://ip:port hoặc socks5://...">
+            </div>
+            <div class="form-row">
+              <button id="btn-browser-login" class="btn-primary" type="button" style="flex:1;">🌐 Mở trình duyệt đăng nhập</button>
+              <button id="btn-browser-cancel" class="btn-danger" type="button" hidden>Hủy</button>
+            </div>
+            <p id="browser-login-status" class="hint" hidden></p>
+            <div class="form-row" style="margin-top:8px;">
+              <button id="btn-save-account" class="btn-sm" type="submit">💾 Lưu tài khoản</button>
+              <button id="btn-delete-account" class="btn-danger btn-sm hidden" type="button">🗑️ Xóa tài khoản</button>
             </div>
           </form>
+
+          <details style="margin-top:12px;">
+            <summary class="hint" style="cursor:pointer;">Đăng nhập thủ công bằng Cookie hoặc Connect URL</summary>
+            <form id="form-manual-login" style="margin-top:8px;">
+              <div class="field">
+                <label>Cookie header</label>
+                <textarea id="gl-cookie" name="cookie" rows="3" placeholder="session=..."></textarea>
+              </div>
+              <div class="field">
+                <label>Hoặc Connect URL / token 64-hex</label>
+                <input id="gl-connect" name="connect_url" placeholder="https://play.dgamethienha.xyz/connect#...">
+              </div>
+              <button class="btn-success btn-sm" type="submit">🔑 Đăng nhập thủ công</button>
+            </form>
+          </details>
         </div>
       </div>
 
-      <div class="card">
-        <h2>Trạng thái thành hiện tại</h2>
-        <div id="state-summary" class="summary">Chưa có dữ liệu. Hãy đăng nhập và bấm Làm mới.</div>
+      <!-- Khung 4 Tab Dashboard -->
+      <div id="dashboard-view" class="dashboard-view hidden">
+        <nav class="tab-bar" id="tab-bar">
+          <button class="tab-btn active" data-tab="internal" type="button">🏛️ Nội Chính &amp; Nghiên Cứu</button>
+          <button class="tab-btn" data-tab="thaophat" type="button">⚔️ Thảo Phạt</button>
+          <button class="tab-btn" data-tab="battle" type="button">🎯 Chiến Trường</button>
+          <button class="tab-btn" data-tab="overview" type="button">🏰 Tổng Quan &amp; Quân Đội</button>
+          <button class="tab-btn" data-tab="logs" type="button">📜 Nhật ký</button>
+        </nav>
+        <div id="tab-content" class="ws-body"></div>
       </div>
-    </section>
+    </main>
+  </div>
 
-    <section id="tab-building" class="panel">
-      <div class="card">
-        <div class="card-head">
-          <h2>Tự động Xây dựng</h2>
-          <div class="row">
-            <span id="status-building" class="badge off">Đã dừng</span>
-            <button class="btn primary" data-start="building" type="button">Bắt đầu</button>
-            <button class="btn danger" data-stop="building" type="button">Dừng</button>
-          </div>
-        </div>
-        <div class="form-grid">
-          <label><input type="checkbox" id="bld-even"> Nâng đồng đều</label>
-          <label><input type="checkbox" id="bld-queue" checked> Dùng hàng đợi thi công</label>
-          <label><input type="checkbox" id="bld-speedup"> Tự tăng tốc (Coin)</label>
-          <label>Kiểu tăng tốc
-            <select id="bld-speedup-mode">
-              <option value="half">Giảm 50%</option>
-              <option value="hour">Giảm 1 giờ</option>
-            </select>
-          </label>
-          <label><input type="checkbox" id="bld-civic"> Tự an dân khi dân nộ cao</label>
-          <label>Ngưỡng dân nộ <input type="number" id="bld-anger" value="20" min="1" max="100"></label>
-          <label>Chu kỳ (giây) <input type="number" id="bld-interval" value="20" min="3"></label>
-          <label>ID thành <input type="text" id="bld-city" placeholder="Tự động điền khi tải state"></label>
-        </div>
-        <div class="subhead">
-          <h3>Danh sách công trình</h3>
-          <button id="btn-add-bld" class="btn secondary" type="button">+ Thêm công trình</button>
-        </div>
-        <div id="bld-plans" class="plan-list"></div>
-        <div class="row mt">
-          <button id="btn-save-bld" class="btn primary" type="button">Lưu cấu hình Xây dựng</button>
-        </div>
-      </div>
-    </section>
-
-    <section id="tab-research" class="panel">
-      <div class="card">
-        <div class="card-head">
-          <h2>Tự động Nghiên cứu</h2>
-          <div class="row">
-            <span id="status-research" class="badge off">Đã dừng</span>
-            <button class="btn primary" data-start="research" type="button">Bắt đầu</button>
-            <button class="btn danger" data-stop="research" type="button">Dừng</button>
-          </div>
-        </div>
-        <div class="form-grid">
-          <label><input type="checkbox" id="res-even"> Nghiên cứu đồng đều</label>
-          <label><input type="checkbox" id="res-queue" checked> Dùng hàng đợi (tối đa 3)</label>
-          <label>Chu kỳ (giây) <input type="number" id="res-interval" value="25" min="3"></label>
-          <label>ID thành nghiên cứu <input type="text" id="res-city" placeholder="Mặc định thành chính"></label>
-        </div>
-        <div class="subhead">
-          <h3>Danh sách khoa kỹ</h3>
-          <button id="btn-add-res" class="btn secondary" type="button">+ Thêm khoa kỹ</button>
-        </div>
-        <div id="res-plans" class="plan-list"></div>
-        <div class="row mt">
-          <button id="btn-save-res" class="btn primary" type="button">Lưu cấu hình Nghiên cứu</button>
-        </div>
-      </div>
-    </section>
-
-    <section id="tab-thaophat" class="panel">
-      <div class="card">
-        <div class="card-head">
-          <h2>Tự động Thảo phạt</h2>
-          <div class="row">
-            <span id="status-thaophat" class="badge off">Đã dừng</span>
-            <button class="btn primary" data-start="thaophat" type="button">Bắt đầu</button>
-            <button class="btn danger" data-stop="thaophat" type="button">Dừng</button>
-          </div>
-        </div>
-        <div class="form-grid">
-          <label>Chiến dịch
-            <select id="tp-camp">
-              <option value="grass-bandits">Sơn tặc</option>
-              <option value="raiders">Đổng Trác</option>
-              <option value="mountain-bandits">Quan Độ</option>
-            </select>
-          </label>
-          <label>Chế độ ải
-            <select id="tp-stage-mode">
-              <option value="auto_next">Tự tiến ải mới nhất</option>
-              <option value="repeat_cleared">Đánh lại ải đã qua</option>
-              <option value="fixed">Cố định số ải</option>
-            </select>
-          </label>
-          <label>Số ải (fixed) <input type="number" id="tp-stage" value="1" min="1" max="500"></label>
-          <label>Trận hình
-            <select id="tp-formation"></select>
-          </label>
-          <label>Lệnh chiến thuật
-            <select id="tp-tactic"></select>
-          </label>
-          <label>Rút khi quân &lt;= % (trống = tắt) <input type="number" id="tp-retreat" min="0" max="90"></label>
-          <label>Giới hạn lượt (0 = vô hạn) <input type="number" id="tp-max-runs" value="0" min="0"></label>
-          <label><input type="checkbox" id="tp-train"> Tự luyện sĩ khí trước khi đi</label>
-          <label>Mục tiêu sĩ khí
-            <select id="tp-train-goal">
-              <option value="60">60</option>
-              <option value="80">80</option>
-              <option value="100">100</option>
-            </select>
-          </label>
-          <label>Chu kỳ (giây) <input type="number" id="tp-interval" value="10" min="2"></label>
-        </div>
-        <div class="row mt">
-          <button id="btn-save-tp" class="btn primary" type="button">Lưu cấu hình Thảo phạt</button>
-        </div>
-      </div>
-    </section>
-
-    <section id="tab-logs" class="panel">
-      <div class="card">
-        <div class="card-head">
-          <h2>Nhật ký hoạt động</h2>
-          <select id="log-channel">
-            <option value="">Tất cả kênh</option>
-            <option value="building">Xây dựng</option>
-            <option value="research">Nghiên cứu</option>
-            <option value="thaophat">Thảo phạt</option>
-            <option value="system">Hệ thống</option>
-          </select>
-        </div>
-        <pre id="log-box" class="log-box"></pre>
-      </div>
-    </section>
-  </main>
-
+  <div id="toast-stack" class="toast-stack"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

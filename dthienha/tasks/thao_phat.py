@@ -19,56 +19,26 @@ import json
 import logging
 from typing import Callable, Optional
 
+from ..battle import (
+    BattleTacticsConfig,
+    OrderGuard,
+    determine_campaign_phase,
+    execute_battle_orders,
+    get_active_campaign_runs,
+)
 from ..catalog import (
-    ADVISOR_PLAN_HP_COST,
-    ADVISOR_PLANS,
     CAMPAIGN_CATALOG,
     MAX_CAMPAIGN_ARMIES,
+    TARGET_MODES,
+    allowed_campaign_stages,
     barracks_training_slots,
     calc_train_morale,
-    counter_formation,
     effective_train_goal,
 )
-from ..catalog import allowed_campaign_stages
 from ..gateway import DThienHaGateway, GatewayError
 from .base import format_duration_s, is_army_combat_ready, now_ms_from_state
 
 logger = logging.getLogger("dthienha.tasks.thao_phat")
-
-
-def determine_campaign_phase(run: dict, now_ms: int) -> str:
-    """Xác định pha hiện tại của một chuyến Thảo phạt (khớp hàm `Xe` trong `play-ANGR2TOV.js`)."""
-    if run.get("returned"):
-        return "done"
-    battle = run.get("battle")
-    if isinstance(battle, dict) and battle.get("recalledAt") is not None:
-        return "return"
-    arrived = run.get("arrived")
-    if arrived is not None and now_ms < int(arrived):
-        return "march"
-    report = run.get("report")
-    if report:
-        ended_at = int(report.get("endedAt") or 0)
-        return "play" if (battle and now_ms < ended_at + 4000) else "return"
-    if not battle or battle.get("marching"):
-        return "wait"
-    ends_at = battle.get("endsAt")
-    if ends_at is not None and now_ms >= int(ends_at):
-        return "wait"
-    round_start = battle.get("roundStart")
-    if round_start is not None and now_ms < int(round_start):
-        return "play"
-    return "orders"
-
-
-def get_active_campaign_runs(missions: dict) -> list[dict]:
-    runs: list[dict] = []
-    if isinstance(missions.get("active"), dict):
-        runs.append(missions["active"])
-    for extra in missions.get("additional") or []:
-        if isinstance(extra, dict):
-            runs.append(extra)
-    return runs
 
 
 def build_launch_option(
@@ -135,6 +105,9 @@ class ThaoPhatTask:
         train_morale_goal: int = 60,
         auto_counter_formation: bool = True,
         use_advisor_plan: str = "",
+        target_mode: str = "spread",
+        order_guard: Optional[OrderGuard] = None,
+        battle_config_getter: Optional[Callable[[], BattleTacticsConfig]] = None,
         auto_recruit: bool = False,
         recruit_unit_id: str = "",
         recruit_target_count: int = 0,
@@ -156,6 +129,9 @@ class ThaoPhatTask:
         self.train_morale_goal = train_morale_goal if train_morale_goal in (0, 60, 80, 100) else 60
         self.auto_counter_formation = bool(auto_counter_formation)
         self.use_advisor_plan = str(use_advisor_plan or "").strip()
+        self.target_mode = target_mode if target_mode in TARGET_MODES else "spread"
+        self.order_guard = order_guard if order_guard is not None else OrderGuard()
+        self._battle_config_getter = battle_config_getter
         self.auto_recruit = bool(auto_recruit)
         self.recruit_unit_id = str(recruit_unit_id or "")
         self.recruit_target_count = max(0, int(recruit_target_count))
@@ -163,13 +139,24 @@ class ThaoPhatTask:
         self.notify = notify
 
         self.runs_completed: int = 0
-        self._ordered_rounds: set[tuple[str, int, str]] = set()
         self._logged_rounds: set[tuple[str, int]] = set()
         self._last_active_cmd: Optional[str] = None
         self._next_wait_s: Optional[float] = None
 
+    def _battle_config(self) -> BattleTacticsConfig:
+        if self._battle_config_getter is not None:
+            return self._battle_config_getter()
+        return BattleTacticsConfig(
+            target_mode=self.target_mode,
+            auto_counter_formation=self.auto_counter_formation,
+            formation=self.formation,
+            tactic=self.tactic,
+            use_advisor_plan=self.use_advisor_plan or self.plan,
+            retreat_below=self.retreat_below,
+        )
+
     def reset(self) -> None:
-        self._ordered_rounds.clear()
+        self.order_guard.clear()
         self._logged_rounds.clear()
         self._last_active_cmd = None
         self._next_wait_s = None
@@ -388,8 +375,6 @@ class ThaoPhatTask:
         self.notify(f"Kết quả Thảo phạt {camp_title} · Ải {level}: {outcome} sau {rounds_cnt} hiệp.")
 
     def _handle_active_run(self, run: dict, now_ms: int) -> str:
-        run_id = str(run.get("command") or "")
-        owner = str(run.get("owner") or self.city_id or "")
         phase = determine_campaign_phase(run, now_ms)
 
         if phase == "march":
@@ -408,113 +393,32 @@ class ThaoPhatTask:
             self._next_wait_s = 2.0
             return "done"
 
-        if run_id:
-            try:
-                detail = self.gateway.get_campaign_battle(run_id, owner_city_id=owner or None)
-            except GatewayError as exc:
-                self.notify(f"Lỗi đọc chiến trường Thảo phạt: {exc}")
-                self._next_wait_s = 4.0
-                return "battle_poll_error"
-            if isinstance(detail.get("run"), dict):
-                run = detail["run"]
-            if detail.get("finished"):
-                self._log_battle_report(run)
-                self.runs_completed += 1
-                self._last_active_cmd = None
-                self.notify(f"Trận Thảo phạt kết thúc (tổng hoàn thành: {self.runs_completed}).")
-                self._next_wait_s = 3.0
-                return "battle_finished"
-            if detail.get("at") is not None:
-                now_ms = int(detail["at"])
-            phase = determine_campaign_phase(run, now_ms)
-
-        if phase != "orders":
-            self._next_wait_s = 2.5
-            return f"battle_{phase}"
-
-        battle = run.get("battle") or {}
-        round_num = len(battle.get("rounds") or []) + 1
-        version = int(battle.get("version") or 3)
-        allies = [
-            a for a in (battle.get("armies") or [])
-            if a.get("side") == "ally" and a.get("status") == "ready"
-        ]
-        foes = [
-            a for a in (battle.get("armies") or [])
-            if a.get("side") == "foe" and a.get("status") == "ready"
-        ]
-
-        # Focus-fire đội địch ít quân nhất còn sống để giảm sát thương địch sớm
-        foes_sorted = sorted(foes, key=lambda f: (_army_troops(f), int(f.get("index") or 0)))
-        target_foe_obj = foes_sorted[0] if foes_sorted else None
-        target_foe = str(target_foe_obj.get("id") or "") if target_foe_obj else ""
-        target_foe_fmt = _foe_formation(target_foe_obj, battle) if target_foe_obj else ""
-
-        if (run_id, round_num) not in self._logged_rounds:
-            self._logged_rounds.add((run_id, round_num))
-            ally_desc = ", ".join(f"{_army_title(a)}({_army_troops(a)})" for a in allies)
-            foe_desc = ", ".join(
-                f"{_army_title(f)}({_army_troops(f)},{_foe_formation(f, battle) or '?'})" for f in foes_sorted
-            )
-            self.notify(f"Giám sát Hiệp {round_num} | Ta: [{ally_desc}] | Địch: [{foe_desc}]")
-
-        if not allies:
-            self._next_wait_s = 2.5
-            return "waiting_round"
-
-        sent_count = 0
-        for ally in allies:
-            aid = str(ally.get("id") or "")
-            key = (run_id, round_num, aid)
-            if key in self._ordered_rounds:
-                continue
-
-            base_fmt = (
-                (ally.get("formation") or ally.get("defaultFormation") or "truy")
-                if self.formation == "auto"
-                else self.formation
-            )
-            if self.auto_counter_formation and target_foe_fmt:
-                chosen_fmt = counter_formation(target_foe_fmt, fallback=base_fmt)
-            else:
-                chosen_fmt = base_fmt
-
-            chosen_plan = self._resolve_advisor_plan(ally, round_num)
-            if chosen_plan:
-                chosen_tac = ""
-            else:
-                chosen_tac = (
-                    (ally.get("tactic") or ally.get("defaultTactic") or "balanced")
-                    if self.tactic == "auto"
-                    else self.tactic
-                )
-
-            retreat = self.retreat_below if self.retreat_below is not None else int(ally.get("retreatBelow") or 0)
-            try:
-                self.gateway.send_campaign_order(
-                    run_id,
-                    round_num,
-                    chosen_fmt,
-                    chosen_tac,
-                    army_id=aid,
-                    target=target_foe,
-                    plan=chosen_plan,
-                    retreat_below=retreat,
-                    battle_version=version,
-                    owner_city_id=owner or None,
-                )
-                self._ordered_rounds.add(key)
-                sent_count += 1
-                action_label = f"kế={chosen_plan}" if chosen_plan else f"lệnh={chosen_tac}"
-                self.notify(
-                    f"  → Lệnh Hiệp {round_num} | {_army_title(ally)}: trận={chosen_fmt} "
-                    f"(địch {target_foe_fmt or '?'}), {action_label}, mục tiêu={target_foe}"
-                )
-            except GatewayError as exc:
-                self.notify(f"Lỗi gửi lệnh hiệp {round_num} cho đội {aid}: {exc}")
-
-        self._next_wait_s = 3.0 if sent_count else 2.5
-        return "orders_sent"
+        status, sent_count, detail = execute_battle_orders(
+            self.gateway,
+            run,
+            now_ms,
+            self._battle_config(),
+            order_guard=self.order_guard,
+            logged_rounds=self._logged_rounds,
+            notify=self.notify,
+            city_fallback=self.city_id,
+        )
+        if status == "battle_finished":
+            eff_run = detail["run"] if isinstance(detail.get("run"), dict) else run
+            self._log_battle_report(eff_run)
+            self.runs_completed += 1
+            self._last_active_cmd = None
+            self.notify(f"Trận Thảo phạt kết thúc (tổng hoàn thành: {self.runs_completed}).")
+            self._next_wait_s = 3.0
+            return "battle_finished"
+        if status == "battle_poll_error":
+            self._next_wait_s = 4.0
+            return status
+        if status == "orders_sent":
+            self._next_wait_s = 3.0 if sent_count else 2.5
+            return "orders_sent"
+        self._next_wait_s = 2.5
+        return status
 
     def run_step(self) -> str:
         self._next_wait_s = None

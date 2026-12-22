@@ -146,6 +146,36 @@ def parse_cookie_header(cookie_str: str) -> dict[str, str]:
     return cookies
 
 
+def format_cookie_header(cookies: Any) -> str:
+    """Chuyển dict, RequestsCookieJar hoặc danh sách cookie CDP thành chuỗi header `name=value; ...`."""
+    pairs: dict[str, str] = {}
+    if isinstance(cookies, dict):
+        for name, value in cookies.items():
+            k = str(name or "").strip()
+            if k:
+                pairs[k] = str(value if value is not None else "")
+    elif isinstance(cookies, (list, tuple)):
+        for item in cookies:
+            if isinstance(item, dict):
+                k = str(item.get("name") or "").strip()
+                if k:
+                    pairs[k] = str(item.get("value") if item.get("value") is not None else "")
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                k = str(item[0] or "").strip()
+                if k:
+                    pairs[k] = str(item[1] if item[1] is not None else "")
+    else:
+        # RequestsCookieJar hoặc iterable các đối tượng có .name/.value
+        try:
+            for c in cookies or []:
+                k = str(getattr(c, "name", "") or "").strip()
+                if k:
+                    pairs[k] = str(getattr(c, "value", "") or "")
+        except TypeError:
+            pass
+    return "; ".join(f"{k}={v}" for k, v in pairs.items())
+
+
 def extract_connect_token(token_or_url: str) -> str:
     """Trích xuất token 64 ký tự hex từ URL `/connect#<hex>` hoặc chuỗi token thô."""
     raw = str(token_or_url or "").strip()
@@ -245,6 +275,25 @@ def exchange_connect_token(
 ) -> dict[str, Any]:
     token = extract_connect_token(token_or_url)
     return _post_account(session, {"op": "exchange", "token": token}, base_url=base_url, timeout=timeout)
+
+
+def ensure_gameplay_session(
+    session: requests.Session,
+    info: SessionInfo,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    server_id: str = "S1",
+    timeout: float = 20.0,
+) -> SessionInfo:
+    """Đảm bảo phiên đã vào đúng máy chủ game (`play=True`) để gọi `/api/*`."""
+    if info.play:
+        return info
+    connect_url = enter_server(session, server_id=server_id, base_url=base_url, timeout=timeout)
+    exchange_connect_token(session, connect_url, base_url=base_url, timeout=timeout)
+    refreshed = fetch_account_me(session, base_url=base_url, server_id=server_id, timeout=timeout)
+    if not refreshed.user_id:
+        raise LoginError("Đã chọn máy chủ nhưng không xác minh được thông tin tài khoản.")
+    return refreshed
 
 
 def login_with_cookie(

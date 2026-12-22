@@ -1,256 +1,1630 @@
-"""Giao diện Desktop (Tkinter) cho Auto D-Game: Thiên Hạ."""
+"""Giao diện Desktop (Tkinter) theo bố cục & bảng màu tối của auto-linhvuong-tq."""
 
+import json
+import threading
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
-from typing import Optional
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Mapping, Optional
 
 from .auth import LoginError, TurnstileRequiredError
-from .catalog import BUILDING_LABELS, CAMPAIGN_CATALOG, FORMATIONS, TACTICS, TECH_LABELS
+from .browser_login import BrowserLoginCancelledError, login_via_browser
+from .catalog import (
+    ADVISOR_PLAN_OPTIONS,
+    BUILDING_LABELS,
+    CAMPAIGN_LABELS,
+    CIVIC_AID_LABELS,
+    FORMATIONS,
+    LOG_CHANNEL_LABELS,
+    SPEED_BUILD_MODES,
+    STAGE_MODES,
+    TACTICS,
+    TARGET_MODES,
+    TASK_LABELS,
+    TECH_LABELS,
+    TRAIN_MORALE_GOALS,
+)
 from .gateway import GatewayError
-from .profile import BuildingCityConfig, BuildingPlan, TechPlan
+from .paths import browser_profile_dir
+from .profile import (
+    BuildingCityConfig,
+    BuildingPlan,
+    Profile,
+    TechPlan,
+    group_building_plans_by_type,
+    merge_research_plans,
+)
 from .runtime import AccountSession, WorkspaceManager
+
+BG = "#14161f"
+BG_DEEP = "#0d0e15"
+CARD = "#1e2130"
+CARD_2 = "#25293d"
+BORDER = "#2f354d"
+FG = "#e8eaf2"
+MUTED = "#8a90b0"
+ACCENT = "#6c7bff"
+SUCCESS = "#28a745"
+DANGER = "#dc3545"
+INFO = "#38bdf8"
+
+
+class LabelMapping:
+    """Ánh xạ 2 chiều giữa mã kỹ thuật nội bộ và nhãn tiếng Việt hiển thị trên dropbox."""
+
+    def __init__(self, mapping: Mapping[str, str]):
+        self._key_to_label: dict[str, str] = {}
+        self._label_to_key: dict[str, str] = {}
+        self.set_options(mapping)
+
+    def set_options(self, mapping: Mapping[str, str]) -> list[str]:
+        self._key_to_label = {str(k): str(v) for k, v in mapping.items()}
+        self._label_to_key = {v: k for k, v in self._key_to_label.items()}
+        return list(self._key_to_label.values())
+
+    @property
+    def labels(self) -> list[str]:
+        return list(self._key_to_label.values())
+
+    def label_for(self, key: str, default: str = "") -> str:
+        k = str(key if key is not None else "")
+        if k in self._key_to_label:
+            return self._key_to_label[k]
+        if default in self._key_to_label:
+            return self._key_to_label[default]
+        return next(iter(self._key_to_label.values()), "")
+
+    def key_for(self, label: str, default: str = "") -> str:
+        lbl = str(label if label is not None else "")
+        if lbl in self._label_to_key:
+            return self._label_to_key[lbl]
+        if lbl in self._key_to_label:
+            return lbl
+        if default in self._key_to_label:
+            return default
+        return next(iter(self._key_to_label.keys()), default)
+
+
+class _LabeledCombobox:
+    """Wrapper `ttk.Combobox(state='readonly')` hiển thị thuần tiếng Việt, đọc/ghi bằng mã kỹ thuật."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        mapping: Mapping[str, str],
+        *,
+        initial_key: Optional[str] = None,
+        width: Optional[int] = None,
+        on_change=None,
+    ):
+        self.mapping = LabelMapping(mapping)
+        self.var = tk.StringVar()
+        kwargs: dict = {"textvariable": self.var, "values": self.mapping.labels, "state": "readonly"}
+        if width is not None:
+            kwargs["width"] = width
+        self.widget = ttk.Combobox(parent, **kwargs)
+        if initial_key is not None:
+            self.set_key(initial_key)
+        elif self.mapping.labels:
+            self.var.set(self.mapping.labels[0])
+        if on_change is not None:
+            self.widget.bind("<<ComboboxSelected>>", lambda _e: on_change())
+
+    def set_options(self, mapping: Mapping[str, str], selected_key: Optional[str] = None) -> None:
+        cur = self.get_key() if selected_key is None else str(selected_key)
+        labels = self.mapping.set_options(mapping)
+        self.widget.configure(values=labels)
+        if labels:
+            self.set_key(cur)
+        else:
+            self.var.set("")
+
+    def get_key(self) -> str:
+        return self.mapping.key_for(self.var.get())
+
+    def set_key(self, key: str) -> None:
+        self.var.set(self.mapping.label_for(key))
+
+
+def _clamp_level(raw: str | int, default: int = 10, lo: int = 1, hi: int = 35) -> int:
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        val = default
+    return max(lo, min(hi, val))
 
 
 class DThienHaApp(tk.Tk):
     def __init__(self, manager: Optional[WorkspaceManager] = None):
         super().__init__()
         self.title("Auto D-Game: Thiên Hạ")
-        self.geometry("920x660")
+        self.geometry("1220x780")
+        self.minsize(980, 640)
+        self.configure(bg=BG)
+
         self.manager = manager or WorkspaceManager()
         self.current_session: Optional[AccountSession] = None
+        self._adding_new: bool = False
+        self._current_state: Optional[dict] = None
+        self._state_by_city: dict[str, dict] = {}
+        self._selected_bld_city_id: str = ""
+        self._selected_army_ids: set[str] = set()
+        self._selected_battle_run_id: str = ""
+        self._battle_run_labels: dict[str, str] = {}
+        self._save_timer_id: Optional[str] = None
+        self._syncing_ui: bool = False
+        self._browser_cancel: Optional[threading.Event] = None
+        self._browser_running: bool = False
 
-        self._build_ui()
-        self._load_existing_account()
-        self.after(1500, self._poll_logs)
+        self._setup_styles()
+        self._build_shell()
+        self._refresh_sidebar()
+        self._load_initial_selection()
+        self.after(2000, self._poll_ui)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    def _build_ui(self) -> None:
-        top = ttk.LabelFrame(self, text="Tài khoản & Phiên đăng nhập", padding=8)
-        top.pack(fill="x", padx=10, pady=8)
+    def _setup_styles(self) -> None:
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
 
-        ttk.Label(top, text="Tài khoản:").grid(row=0, column=0, sticky="w")
-        self.var_user = tk.StringVar(value="quilia")
-        ttk.Entry(top, textvariable=self.var_user, width=18).grid(row=0, column=1, padx=4)
+        style.configure(".", background=BG, foreground=FG, fieldbackground=BG_DEEP)
+        style.configure("TFrame", background=BG)
+        style.configure("Card.TFrame", background=CARD)
+        style.configure("TLabel", background=BG, foreground=FG, font=("Segoe UI", 9))
+        style.configure("Muted.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9))
+        style.configure("Title.TLabel", background=CARD, foreground=FG, font=("Segoe UI", 13, "bold"))
+        style.configure("TCheckbutton", background=CARD, foreground=FG)
+        style.map("TCheckbutton", background=[("active", CARD)])
+        style.configure("Card.TLabelframe", background=CARD, bordercolor=BORDER, relief="solid")
+        style.configure(
+            "Card.TLabelframe.Label",
+            background=CARD,
+            foreground=FG,
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.configure("TEntry", fieldbackground=BG_DEEP, foreground=FG, bordercolor=BORDER)
+        style.configure("TCombobox", fieldbackground=BG_DEEP, foreground=FG, background=CARD_2)
+        style.map("TCombobox", fieldbackground=[("readonly", BG_DEEP)], foreground=[("readonly", FG)])
 
-        ttk.Label(top, text="Server:").grid(row=0, column=2, sticky="w")
+        style.configure("Action.TButton", background=CARD_2, foreground=FG, bordercolor=BORDER, padding=(8, 4))
+        style.map("Action.TButton", background=[("active", "#323854")])
+        style.configure("Primary.TButton", background=ACCENT, foreground="#ffffff", bordercolor=ACCENT, padding=(8, 4))
+        style.map("Primary.TButton", background=[("active", "#8591ff")])
+        style.configure("Success.TButton", background=SUCCESS, foreground="#ffffff", bordercolor=SUCCESS, padding=(8, 4))
+        style.map("Success.TButton", background=[("active", "#31bd52")])
+        style.configure("Danger.TButton", background=DANGER, foreground="#ffffff", bordercolor=DANGER, padding=(8, 4))
+        style.map("Danger.TButton", background=[("active", "#e84858")])
+
+        style.configure("TNotebook", background=BG, borderwidth=0)
+        style.configure("TNotebook.Tab", background=CARD, foreground=MUTED, padding=(12, 6), font=("Segoe UI", 9, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", BG)], foreground=[("selected", ACCENT)])
+
+        style.configure(
+            "Treeview",
+            background=BG_DEEP,
+            foreground=FG,
+            fieldbackground=BG_DEEP,
+            bordercolor=BORDER,
+            rowheight=24,
+        )
+        style.configure("Treeview.Heading", background="#1a1d2b", foreground=MUTED, font=("Segoe UI", 9, "bold"))
+        style.map("Treeview", background=[("selected", "#2e3556")], foreground=[("selected", "#ffffff")])
+
+    # -----------------------------------------------------------------------
+    # SHELL: SIDEBAR + WORKSPACE
+    # -----------------------------------------------------------------------
+    def _build_shell(self) -> None:
+        shell = tk.Frame(self, bg=BG)
+        shell.pack(fill="both", expand=True)
+
+        # Sidebar trái (không có nút tổng Chạy/Dừng tất cả)
+        sidebar = tk.Frame(shell, bg=CARD, width=230, highlightbackground=BORDER, highlightthickness=1)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+
+        tk.Label(
+            sidebar,
+            text="⚔️ Auto D-Game: Thiên Hạ",
+            bg=CARD,
+            fg=ACCENT,
+            font=("Segoe UI", 11, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(12, 8))
+
+        ttk.Button(
+            sidebar,
+            text="➕ Thêm tài khoản",
+            style="Primary.TButton",
+            command=self._on_add_account_click,
+        ).pack(fill="x", padx=10, pady=(0, 8))
+
+        self.acc_tree = ttk.Treeview(sidebar, columns=("status",), show="tree headings", selectmode="browse")
+        self.acc_tree.heading("#0", text="Tài khoản")
+        self.acc_tree.heading("status", text="TT")
+        self.acc_tree.column("#0", width=150)
+        self.acc_tree.column("status", width=60, anchor="center")
+        self.acc_tree.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.acc_tree.bind("<<TreeviewSelect>>", self._on_account_selected)
+
+        # Workspace phải
+        self.workspace = tk.Frame(shell, bg=BG)
+        self.workspace.pack(side="left", fill="both", expand=True)
+
+        # Topbar
+        topbar = tk.Frame(self.workspace, bg="#181b27", highlightbackground=BORDER, highlightthickness=1)
+        topbar.pack(fill="x")
+        self.lbl_ws_title = tk.Label(topbar, text="Chưa chọn tài khoản", bg="#181b27", fg=FG, font=("Segoe UI", 11, "bold"))
+        self.lbl_ws_title.pack(side="left", padx=12, pady=8)
+        self.lbl_ws_status = tk.Label(topbar, text="⚪ Chờ", bg="#181b27", fg=MUTED, font=("Segoe UI", 9, "bold"))
+        self.lbl_ws_status.pack(side="left", padx=6)
+
+        self.btn_logout = ttk.Button(topbar, text="🚪 Đăng xuất", style="Danger.TButton", command=self._on_logout)
+        self.btn_refresh = ttk.Button(topbar, text="🔄 Làm mới", style="Action.TButton", command=self._on_refresh_all)
+
+        # Profile bar (chỉ hiện khi vào Dashboard)
+        self.profile_bar = tk.Frame(self.workspace, bg="#141724", highlightbackground=BORDER, highlightthickness=1)
+        self.lbl_profile_name = tk.Label(self.profile_bar, text="📁 Hồ sơ: -", bg="#141724", fg=MUTED, font=("Segoe UI", 9))
+        self.lbl_profile_name.pack(side="left", padx=12, pady=5)
+        ttk.Button(self.profile_bar, text="📂 Nạp JSON", style="Action.TButton", command=self._import_profile_json).pack(
+            side="right", padx=(4, 10), pady=3
+        )
+        ttk.Button(self.profile_bar, text="💾 Tải JSON", style="Action.TButton", command=self._export_profile_json).pack(
+            side="right", padx=4, pady=3
+        )
+        ttk.Button(self.profile_bar, text="💾 Lưu", style="Action.TButton", command=self._save_profile_manual).pack(
+            side="right", padx=4, pady=3
+        )
+
+        # Container chứa Login View hoặc Dashboard View
+        self.content_holder = tk.Frame(self.workspace, bg=BG)
+        self.content_holder.pack(fill="both", expand=True)
+
+        self._build_login_view(self.content_holder)
+        self._build_dashboard_view(self.content_holder)
+
+    def _build_login_view(self, parent: tk.Misc) -> None:
+        self.login_view = tk.Frame(parent, bg=BG)
+        card = tk.Frame(self.login_view, bg=CARD, padx=28, pady=22, highlightbackground=BORDER, highlightthickness=1)
+        card.place(relx=0.5, rely=0.5, anchor="center")
+
+        self.lbl_login_title = ttk.Label(card, text="🔑 Đăng Nhập Tài Khoản", style="Title.TLabel")
+        self.lbl_login_title.grid(row=0, column=0, columnspan=2, pady=(0, 8))
+
+        tk.Label(
+            card,
+            text="Cổng đăng nhập game dùng Cloudflare Turnstile.\nBấm Mở trình duyệt đăng nhập để tool tự lấy cookie và lưu mã hóa cục bộ.",
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            justify="center",
+        ).grid(row=1, column=0, columnspan=2, pady=(0, 12))
+
+        self.var_user = tk.StringVar()
         self.var_server = tk.StringVar(value="S1")
-        ttk.Entry(top, textvariable=self.var_server, width=8).grid(row=0, column=3, padx=4)
-
-        ttk.Label(top, text="Proxy:").grid(row=0, column=4, sticky="w")
         self.var_proxy = tk.StringVar()
-        ttk.Entry(top, textvariable=self.var_proxy, width=24).grid(row=0, column=5, padx=4)
-
-        ttk.Label(top, text="Cookie:").grid(row=1, column=0, sticky="w", pady=4)
         self.var_cookie = tk.StringVar()
-        ttk.Entry(top, textvariable=self.var_cookie, width=60).grid(row=1, column=1, columnspan=5, sticky="ew", padx=4, pady=4)
-
-        ttk.Label(top, text="Connect URL:").grid(row=2, column=0, sticky="w")
         self.var_connect = tk.StringVar()
-        ttk.Entry(top, textvariable=self.var_connect, width=60).grid(row=2, column=1, columnspan=5, sticky="ew", padx=4)
 
-        btns = ttk.Frame(top)
-        btns.grid(row=3, column=0, columnspan=6, sticky="w", pady=6)
-        ttk.Button(btns, text="Đăng nhập", command=self._on_login).pack(side="left", padx=4)
-        ttk.Button(btns, text="Tải trạng thái", command=self._on_refresh_state).pack(side="left", padx=4)
-        ttk.Button(btns, text="Đăng xuất", command=self._on_logout).pack(side="left", padx=4)
-        self.lbl_status = ttk.Label(btns, text="Chưa đăng nhập")
-        self.lbl_status.pack(side="left", padx=12)
+        for row, (label, var) in enumerate(
+            [
+                ("Tài khoản (tùy chọn):", self.var_user),
+                ("Máy chủ:", self.var_server),
+                ("Proxy (tùy chọn):", self.var_proxy),
+                ("Cookie (thủ công):", self.var_cookie),
+                ("Connect URL (thủ công):", self.var_connect),
+            ],
+            start=2,
+        ):
+            tk.Label(card, text=label, bg=CARD, fg=MUTED, font=("Segoe UI", 9)).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 10))
+            ttk.Entry(card, textvariable=var, width=38).grid(row=row, column=1, sticky="ew", pady=4)
 
-        top.columnconfigure(5, weight=1)
+        b_row = tk.Frame(card, bg=CARD)
+        b_row.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(12, 6))
+        self.btn_browser_login = ttk.Button(
+            b_row,
+            text="🌐 Mở trình duyệt đăng nhập",
+            style="Primary.TButton",
+            command=self._on_browser_login,
+        )
+        self.btn_browser_login.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.btn_browser_cancel = ttk.Button(
+            b_row,
+            text="Hủy",
+            style="Danger.TButton",
+            command=self._on_browser_cancel,
+            state="disabled",
+        )
+        self.btn_browser_cancel.pack(side="left", padx=(4, 0))
 
-        nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True, padx=10, pady=4)
+        m_row = tk.Frame(card, bg=CARD)
+        m_row.grid(row=8, column=0, columnspan=2, sticky="ew", pady=4)
+        ttk.Button(m_row, text="🔑 Đăng nhập thủ công", style="Success.TButton", command=self._on_login).pack(side="left", padx=(0, 4))
+        ttk.Button(m_row, text="💾 Lưu tài khoản", style="Action.TButton", command=self._on_save_account_only).pack(side="left", padx=4)
+        self.btn_delete_acc = ttk.Button(m_row, text="🗑️ Xóa", style="Danger.TButton", command=self._on_delete_account)
+        self.btn_delete_acc.pack(side="right")
 
-        self._build_tab_building(nb)
-        self._build_tab_research(nb)
-        self._build_tab_thaophat(nb)
-        self._build_tab_logs(nb)
+        self.lbl_login_status = tk.Label(card, text="", bg=CARD, fg=INFO, font=("Segoe UI", 9), wraplength=400)
+        self.lbl_login_status.grid(row=9, column=0, columnspan=2, pady=(8, 0))
 
-    def _build_tab_building(self, nb: ttk.Notebook) -> None:
-        frame = ttk.Frame(nb, padding=10)
-        nb.add(frame, text="Xây dựng")
+    def _build_dashboard_view(self, parent: tk.Misc) -> None:
+        self.dashboard_view = tk.Frame(parent, bg=BG)
+        self.notebook = ttk.Notebook(self.dashboard_view)
+        self.notebook.pack(fill="both", expand=True, padx=8, pady=8)
 
-        self.var_bld_city = tk.StringVar()
+        self._build_tab_internal(self.notebook)
+        self._build_tab_thaophat(self.notebook)
+        self._build_tab_battle(self.notebook)
+        self._build_tab_overview(self.notebook)
+        self._build_tab_logs(self.notebook)
+
+    # -----------------------------------------------------------------------
+    # TAB 1: NỘI CHÍNH & NGHIÊN CỨU
+    # -----------------------------------------------------------------------
+    def _build_tab_internal(self, nb: ttk.Notebook) -> None:
+        tab = tk.Frame(nb, bg=BG)
+        nb.add(tab, text="🏛️ Nội Chính & Nghiên Cứu")
+        tab.columnconfigure(0, weight=0, minsize=255)
+        tab.columnconfigure(1, weight=1)
+        tab.rowconfigure(0, weight=1)
+
+        # Cột trái
+        col_l = tk.Frame(tab, bg=BG)
+        col_l.grid(row=0, column=0, sticky="nsew", padx=(4, 6), pady=4)
+
+        f_ctrl = ttk.LabelFrame(col_l, text="⚙️ Điều khiển Nội Chính", style="Card.TLabelframe")
+        f_ctrl.pack(fill="x", pady=(0, 6))
+        self.btn_tgl_bld = ttk.Button(f_ctrl, text="▶️ Bắt đầu Xây dựng", style="Success.TButton", command=lambda: self._toggle_task("building"))
+        self.btn_tgl_bld.pack(fill="x", padx=6, pady=(6, 3))
+        self.btn_tgl_res = ttk.Button(f_ctrl, text="▶️ Bắt đầu Nghiên cứu", style="Success.TButton", command=lambda: self._toggle_task("research"))
+        self.btn_tgl_res.pack(fill="x", padx=6, pady=3)
+        c_row = tk.Frame(f_ctrl, bg=CARD)
+        c_row.pack(fill="x", padx=6, pady=(3, 6))
+        ttk.Button(c_row, text="☑ Chọn hết thành", style="Action.TButton", command=lambda: self._set_all_cities_enabled(True)).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(c_row, text="☐ Bỏ hết", style="Action.TButton", command=lambda: self._set_all_cities_enabled(False)).pack(side="left", fill="x", expand=True, padx=(2, 0))
+
+        f_cities = ttk.LabelFrame(col_l, text="🏰 Danh sách Thành trì", style="Card.TLabelframe")
+        f_cities.pack(fill="both", expand=True)
+        self.bld_bases_tree = ttk.Treeview(
+            f_cities,
+            columns=("build", "nc"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        self.bld_bases_tree.heading("#0", text="Thành")
+        self.bld_bases_tree.heading("build", text="Xây")
+        self.bld_bases_tree.heading("nc", text="NC")
+        self.bld_bases_tree.column("#0", width=140)
+        self.bld_bases_tree.column("build", width=42, anchor="center")
+        self.bld_bases_tree.column("nc", width=42, anchor="center")
+        self.bld_bases_tree.pack(fill="both", expand=True, padx=4, pady=4)
+        self.bld_bases_tree.bind("<ButtonRelease-1>", self._on_bld_bases_click)
+
+        # Cột phải (Xây dựng trên, Nghiên cứu dưới)
+        col_r = tk.Frame(tab, bg=BG)
+        col_r.grid(row=0, column=1, sticky="nsew", padx=(0, 4), pady=4)
+        col_r.rowconfigure(0, weight=1)
+        col_r.rowconfigure(1, weight=1)
+        col_r.columnconfigure(0, weight=1)
+
+        # 1. Xây dựng
+        self.f_bld = ttk.LabelFrame(col_r, text="🏗️ Xây Dựng", style="Card.TLabelframe")
+        self.f_bld.grid(row=0, column=0, sticky="nsew", pady=(0, 4))
+
         self.var_bld_even = tk.BooleanVar(value=False)
         self.var_bld_queue = tk.BooleanVar(value=True)
-        self.var_bld_type = tk.StringVar(value=next(iter(BUILDING_LABELS.keys())))
-        self.var_bld_target = tk.IntVar(value=10)
+        self.var_bld_speedup = tk.BooleanVar(value=False)
+        self.var_bld_civic = tk.BooleanVar(value=False)
+        self.var_bld_anger = tk.IntVar(value=20)
+        self.var_bld_interval = tk.IntVar(value=20)
+        self.var_bld_target = tk.StringVar(value="10")
 
-        row1 = ttk.Frame(frame)
-        row1.pack(fill="x", pady=4)
-        ttk.Label(row1, text="ID thành:").pack(side="left")
-        ttk.Entry(row1, textvariable=self.var_bld_city, width=18).pack(side="left", padx=6)
-        ttk.Checkbutton(row1, text="Nâng đồng đều", variable=self.var_bld_even).pack(side="left", padx=8)
-        ttk.Checkbutton(row1, text="Dùng hàng đợi", variable=self.var_bld_queue).pack(side="left", padx=8)
+        b_opt = tk.Frame(self.f_bld, bg=CARD)
+        b_opt.pack(fill="x", padx=6, pady=(4, 2))
+        ttk.Checkbutton(b_opt, text="Nâng đồng đều", variable=self.var_bld_even, command=self._schedule_auto_save).pack(side="left", padx=3)
+        ttk.Checkbutton(b_opt, text="Hàng đợi", variable=self.var_bld_queue, command=self._schedule_auto_save).pack(side="left", padx=3)
+        ttk.Checkbutton(b_opt, text="Tăng tốc:", variable=self.var_bld_speedup, command=self._schedule_auto_save).pack(side="left", padx=(6, 1))
+        self.cb_bld_speedup_mode = _LabeledCombobox(b_opt, SPEED_BUILD_MODES, initial_key="half", width=22, on_change=self._schedule_auto_save)
+        self.cb_bld_speedup_mode.widget.pack(side="left", padx=2)
+        ttk.Checkbutton(b_opt, text="An dân:", variable=self.var_bld_civic, command=self._schedule_auto_save).pack(side="left", padx=(6, 1))
+        self.cb_bld_civic_id = _LabeledCombobox(b_opt, CIVIC_AID_LABELS, initial_key="alms", width=11, on_change=self._schedule_auto_save)
+        self.cb_bld_civic_id.widget.pack(side="left", padx=2)
+        tk.Label(b_opt, text="Nộ:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
+        ttk.Spinbox(b_opt, from_=1, to=100, textvariable=self.var_bld_anger, width=4, command=self._schedule_auto_save).pack(side="left")
+        ttk.Button(b_opt, text="🔄 Tải công trình", style="Primary.TButton", command=lambda: self._sync_buildings_async(self._selected_bld_city_id)).pack(side="right", padx=2)
 
-        row2 = ttk.Frame(frame)
-        row2.pack(fill="x", pady=4)
-        ttk.Combobox(row2, textvariable=self.var_bld_type, values=list(BUILDING_LABELS.keys()), width=20, state="readonly").pack(side="left", padx=4)
-        ttk.Label(row2, text="Cấp đích:").pack(side="left")
-        ttk.Spinbox(row2, from_=1, to=35, textvariable=self.var_bld_target, width=6).pack(side="left", padx=4)
-        ttk.Button(row2, text="Thêm", command=self._add_bld_plan).pack(side="left", padx=4)
-        ttk.Button(row2, text="Xóa chọn", command=self._del_bld_plan).pack(side="left", padx=4)
+        b_bar = tk.Frame(self.f_bld, bg=CARD)
+        b_bar.pack(fill="x", padx=6, pady=2)
+        ttk.Button(b_bar, text="☑ Tất cả", style="Action.TButton", command=lambda: self._set_all_bld_checked(True)).pack(side="left", padx=2)
+        ttk.Button(b_bar, text="☐ Bỏ chọn", style="Action.TButton", command=lambda: self._set_all_bld_checked(False)).pack(side="left", padx=2)
+        tk.Label(b_bar, text="Cấp MT (1..35):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Entry(b_bar, textvariable=self.var_bld_target, width=5).pack(side="left", padx=2)
+        ttk.Button(b_bar, text="✏️ Đặt cấp", style="Action.TButton", command=self._apply_bld_target_selected).pack(side="left", padx=2)
+        ttk.Button(b_bar, text="🌟 Đặt tất cả", style="Action.TButton", command=self._apply_bld_target_all).pack(side="left", padx=2)
+        ttk.Button(b_bar, text="↑", style="Action.TButton", width=3, command=lambda: self._move_bld_selected(-1)).pack(side="left", padx=2)
+        ttk.Button(b_bar, text="↓", style="Action.TButton", width=3, command=lambda: self._move_bld_selected(1)).pack(side="left", padx=2)
+        tk.Label(b_bar, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="right", padx=(4, 2))
+        ttk.Spinbox(b_bar, from_=3, to=3600, textvariable=self.var_bld_interval, width=5, command=self._schedule_auto_save).pack(side="right")
 
-        self.lst_bld = tk.Listbox(frame, height=8)
-        self.lst_bld.pack(fill="both", expand=True, pady=6)
+        b_wrap = tk.Frame(self.f_bld, bg=CARD)
+        b_wrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        self.bld_tree = ttk.Treeview(
+            b_wrap,
+            columns=("copy", "cur", "target", "run"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        self.bld_tree.heading("#0", text="Công trình")
+        self.bld_tree.heading("copy", text="Ô (#)")
+        self.bld_tree.heading("cur", text="Cấp HT")
+        self.bld_tree.heading("target", text="Cấp MT")
+        self.bld_tree.heading("run", text="Chạy")
+        self.bld_tree.column("#0", width=210)
+        self.bld_tree.column("copy", width=65, anchor="center")
+        self.bld_tree.column("cur", width=70, anchor="center")
+        self.bld_tree.column("target", width=70, anchor="center")
+        self.bld_tree.column("run", width=55, anchor="center")
+        self.bld_tree.tag_configure("completed", background=CARD, foreground="#4ade80")
+        self.bld_tree.tag_configure("upgrade", background="#173322", foreground="#e8eaf2")
+        self.bld_tree.tag_configure("group", background="#1c2136", foreground="#93c5fd")
+        bsb = ttk.Scrollbar(b_wrap, orient="vertical", command=self.bld_tree.yview)
+        self.bld_tree.configure(yscrollcommand=bsb.set)
+        bsb.pack(side="right", fill="y")
+        self.bld_tree.pack(side="left", fill="both", expand=True)
+        self.bld_tree.bind("<ButtonRelease-1>", self._on_bld_tree_click)
 
-        ctrl = ttk.Frame(frame)
-        ctrl.pack(fill="x")
-        ttk.Button(ctrl, text="Bắt đầu Xây dựng", command=lambda: self._start_task("building")).pack(side="left", padx=4)
-        ttk.Button(ctrl, text="Dừng Xây dựng", command=lambda: self._stop_task("building")).pack(side="left", padx=4)
+        # 2. Nghiên cứu (21 khoa kỹ)
+        self.f_res = ttk.LabelFrame(col_r, text="🔬 Nghiên Cứu Khoa Kỹ (21 Khoa Kỹ)", style="Card.TLabelframe")
+        self.f_res.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
 
-    def _build_tab_research(self, nb: ttk.Notebook) -> None:
-        frame = ttk.Frame(nb, padding=10)
-        nb.add(frame, text="Nghiên cứu")
-
-        self.var_res_city = tk.StringVar()
         self.var_res_even = tk.BooleanVar(value=False)
         self.var_res_queue = tk.BooleanVar(value=True)
-        self.var_res_subj = tk.StringVar(value=next(iter(TECH_LABELS.keys())))
-        self.var_res_target = tk.IntVar(value=10)
+        self.var_res_interval = tk.IntVar(value=25)
+        self.var_res_target = tk.StringVar(value="10")
 
-        row1 = ttk.Frame(frame)
-        row1.pack(fill="x", pady=4)
-        ttk.Label(row1, text="ID thành:").pack(side="left")
-        ttk.Entry(row1, textvariable=self.var_res_city, width=18).pack(side="left", padx=6)
-        ttk.Checkbutton(row1, text="Nghiên cứu đồng đều", variable=self.var_res_even).pack(side="left", padx=8)
-        ttk.Checkbutton(row1, text="Dùng hàng đợi", variable=self.var_res_queue).pack(side="left", padx=8)
+        r_opt = tk.Frame(self.f_res, bg=CARD)
+        r_opt.pack(fill="x", padx=6, pady=(4, 2))
+        ttk.Checkbutton(r_opt, text="Nghiên cứu đồng đều", variable=self.var_res_even, command=self._schedule_auto_save).pack(side="left", padx=3)
+        ttk.Checkbutton(r_opt, text="Hàng đợi (tối đa 3)", variable=self.var_res_queue, command=self._schedule_auto_save).pack(side="left", padx=3)
+        self.lbl_res_active = tk.Label(r_opt, text="", bg=CARD, fg=INFO, font=("Segoe UI", 9))
+        self.lbl_res_active.pack(side="left", padx=10)
+        ttk.Button(r_opt, text="🔄 Tải khoa kỹ", style="Primary.TButton", command=self._sync_techs_async).pack(side="right", padx=2)
 
-        row2 = ttk.Frame(frame)
-        row2.pack(fill="x", pady=4)
-        ttk.Combobox(row2, textvariable=self.var_res_subj, values=list(TECH_LABELS.keys()), width=24, state="readonly").pack(side="left", padx=4)
-        ttk.Label(row2, text="Cấp đích:").pack(side="left")
-        ttk.Spinbox(row2, from_=1, to=35, textvariable=self.var_res_target, width=6).pack(side="left", padx=4)
-        ttk.Button(row2, text="Thêm", command=self._add_res_plan).pack(side="left", padx=4)
-        ttk.Button(row2, text="Xóa chọn", command=self._del_res_plan).pack(side="left", padx=4)
+        r_bar = tk.Frame(self.f_res, bg=CARD)
+        r_bar.pack(fill="x", padx=6, pady=2)
+        ttk.Button(r_bar, text="☑ Tất cả", style="Action.TButton", command=lambda: self._set_all_res_checked(True)).pack(side="left", padx=2)
+        ttk.Button(r_bar, text="☐ Bỏ chọn", style="Action.TButton", command=lambda: self._set_all_res_checked(False)).pack(side="left", padx=2)
+        tk.Label(r_bar, text="Cấp MT (1..35):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Entry(r_bar, textvariable=self.var_res_target, width=5).pack(side="left", padx=2)
+        ttk.Button(r_bar, text="✏️ Đặt cấp", style="Action.TButton", command=self._apply_res_target_selected).pack(side="left", padx=2)
+        ttk.Button(r_bar, text="🌟 Đặt tất cả", style="Action.TButton", command=self._apply_res_target_all).pack(side="left", padx=2)
+        ttk.Button(r_bar, text="↑", style="Action.TButton", width=3, command=lambda: self._move_res_selected(-1)).pack(side="left", padx=2)
+        ttk.Button(r_bar, text="↓", style="Action.TButton", width=3, command=lambda: self._move_res_selected(1)).pack(side="left", padx=2)
+        tk.Label(r_bar, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="right", padx=(4, 2))
+        ttk.Spinbox(r_bar, from_=3, to=3600, textvariable=self.var_res_interval, width=5, command=self._schedule_auto_save).pack(side="right")
 
-        self.lst_res = tk.Listbox(frame, height=8)
-        self.lst_res.pack(fill="both", expand=True, pady=6)
+        r_wrap = tk.Frame(self.f_res, bg=CARD)
+        r_wrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        self.res_tree = ttk.Treeview(
+            r_wrap,
+            columns=("cur", "target", "run"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        self.res_tree.heading("#0", text="Khoa kỹ")
+        self.res_tree.heading("cur", text="Cấp HT")
+        self.res_tree.heading("target", text="Cấp MT")
+        self.res_tree.heading("run", text="Chạy")
+        self.res_tree.column("#0", width=250)
+        self.res_tree.column("cur", width=75, anchor="center")
+        self.res_tree.column("target", width=75, anchor="center")
+        self.res_tree.column("run", width=55, anchor="center")
+        self.res_tree.tag_configure("completed", background=CARD, foreground="#4ade80")
+        self.res_tree.tag_configure("upgrade", background="#173322", foreground="#e8eaf2")
+        rsb = ttk.Scrollbar(r_wrap, orient="vertical", command=self.res_tree.yview)
+        self.res_tree.configure(yscrollcommand=rsb.set)
+        rsb.pack(side="right", fill="y")
+        self.res_tree.pack(side="left", fill="both", expand=True)
+        self.res_tree.bind("<ButtonRelease-1>", self._on_res_tree_click)
 
-        ctrl = ttk.Frame(frame)
-        ctrl.pack(fill="x")
-        ttk.Button(ctrl, text="Bắt đầu Nghiên cứu", command=lambda: self._start_task("research")).pack(side="left", padx=4)
-        ttk.Button(ctrl, text="Dừng Nghiên cứu", command=lambda: self._stop_task("research")).pack(side="left", padx=4)
-
+    # -----------------------------------------------------------------------
+    # TAB 2: THẢO PHẠT
+    # -----------------------------------------------------------------------
     def _build_tab_thaophat(self, nb: ttk.Notebook) -> None:
-        frame = ttk.Frame(nb, padding=10)
-        nb.add(frame, text="Thảo phạt")
+        tab = tk.Frame(nb, bg=BG)
+        nb.add(tab, text="⚔️ Thảo Phạt")
 
-        self.var_tp_camp = tk.StringVar(value="grass-bandits")
-        self.var_tp_mode = tk.StringVar(value="auto_next")
+        f_cfg = ttk.LabelFrame(tab, text="⚔️ Cấu hình Thảo Phạt", style="Card.TLabelframe")
+        f_cfg.pack(fill="x", padx=8, pady=(8, 6))
+
         self.var_tp_stage = tk.IntVar(value=1)
-        self.var_tp_fmt = tk.StringVar(value="auto")
-        self.var_tp_tac = tk.StringVar(value="auto")
+        self.var_tp_retreat = tk.StringVar()
+        self.var_tp_max_runs = tk.IntVar(value=0)
         self.var_tp_train = tk.BooleanVar(value=False)
+        self.var_tp_interval = tk.IntVar(value=10)
 
-        grid = ttk.Frame(frame)
-        grid.pack(fill="x", pady=6)
-        ttk.Label(grid, text="Chiến dịch:").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Combobox(grid, textvariable=self.var_tp_camp, values=list(CAMPAIGN_CATALOG.keys()), state="readonly").grid(row=0, column=1, padx=6)
-        ttk.Label(grid, text="Chế độ ải:").grid(row=0, column=2, sticky="w")
-        ttk.Combobox(grid, textvariable=self.var_tp_mode, values=["auto_next", "repeat_cleared", "fixed"], state="readonly").grid(row=0, column=3, padx=6)
-        ttk.Label(grid, text="Số ải:").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Spinbox(grid, from_=1, to=500, textvariable=self.var_tp_stage, width=8).grid(row=1, column=1, sticky="w", padx=6)
-        ttk.Label(grid, text="Trận hình:").grid(row=1, column=2, sticky="w")
-        ttk.Combobox(grid, textvariable=self.var_tp_fmt, values=list(FORMATIONS.keys()), state="readonly").grid(row=1, column=3, padx=6)
-        ttk.Label(grid, text="Lệnh:").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Combobox(grid, textvariable=self.var_tp_tac, values=list(TACTICS.keys()), state="readonly").grid(row=2, column=1, padx=6)
-        ttk.Checkbutton(grid, text="Tự luyện sĩ khí", variable=self.var_tp_train).grid(row=2, column=2, columnspan=2, sticky="w")
+        grid = tk.Frame(f_cfg, bg=CARD)
+        grid.pack(fill="x", padx=8, pady=6)
+        tk.Label(grid, text="Thành trì:", bg=CARD, fg=MUTED).grid(row=0, column=0, sticky="w", pady=3)
+        self.cb_tp_city = _LabeledCombobox(grid, {"": "Mặc định (Thành chính)"}, width=20, on_change=self._schedule_auto_save)
+        self.cb_tp_city.widget.grid(row=0, column=1, padx=4, sticky="w")
 
-        ctrl = ttk.Frame(frame)
-        ctrl.pack(fill="x", pady=10)
-        ttk.Button(ctrl, text="Bắt đầu Thảo phạt", command=lambda: self._start_task("thaophat")).pack(side="left", padx=4)
-        ttk.Button(ctrl, text="Dừng Thảo phạt", command=lambda: self._stop_task("thaophat")).pack(side="left", padx=4)
+        tk.Label(grid, text="Chiến dịch:", bg=CARD, fg=MUTED).grid(row=0, column=2, sticky="w")
+        self.cb_tp_camp = _LabeledCombobox(grid, CAMPAIGN_LABELS, initial_key="grass-bandits", width=18, on_change=self._schedule_auto_save)
+        self.cb_tp_camp.widget.grid(row=0, column=3, padx=4, sticky="w")
 
+        tk.Label(grid, text="Chế độ ải:", bg=CARD, fg=MUTED).grid(row=0, column=4, sticky="w")
+        self.cb_tp_mode = _LabeledCombobox(grid, STAGE_MODES, initial_key="auto_next", width=20, on_change=self._schedule_auto_save)
+        self.cb_tp_mode.widget.grid(row=0, column=5, padx=4, sticky="w")
+
+        tk.Label(grid, text="Số ải:", bg=CARD, fg=MUTED).grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Spinbox(grid, from_=1, to=500, textvariable=self.var_tp_stage, width=8, command=self._schedule_auto_save).grid(row=1, column=1, padx=4, sticky="w")
+
+        tk.Label(grid, text="Trận hình:", bg=CARD, fg=MUTED).grid(row=1, column=2, sticky="w")
+        self.cb_tp_fmt = _LabeledCombobox(grid, FORMATIONS, initial_key="auto", width=18, on_change=self._schedule_auto_save)
+        self.cb_tp_fmt.widget.grid(row=1, column=3, padx=4, sticky="w")
+
+        tk.Label(grid, text="Lệnh chiến thuật:", bg=CARD, fg=MUTED).grid(row=1, column=4, sticky="w")
+        self.cb_tp_tac = _LabeledCombobox(grid, TACTICS, initial_key="auto", width=20, on_change=self._schedule_auto_save)
+        self.cb_tp_tac.widget.grid(row=1, column=5, padx=4, sticky="w")
+
+        tk.Label(grid, text="Mưu kế Mưu sĩ:", bg=CARD, fg=MUTED).grid(row=2, column=0, sticky="w", pady=3)
+        self.cb_tp_plan = _LabeledCombobox(grid, ADVISOR_PLAN_OPTIONS, initial_key="", width=20, on_change=self._schedule_auto_save)
+        self.cb_tp_plan.widget.grid(row=2, column=1, padx=4, sticky="w")
+
+        tk.Label(grid, text="Rút khi <= %:", bg=CARD, fg=MUTED).grid(row=2, column=2, sticky="w")
+        ttk.Entry(grid, textvariable=self.var_tp_retreat, width=8).grid(row=2, column=3, padx=4, sticky="w")
+
+        tk.Label(grid, text="Giới hạn lượt:", bg=CARD, fg=MUTED).grid(row=2, column=4, sticky="w")
+        ttk.Spinbox(grid, from_=0, to=9999, textvariable=self.var_tp_max_runs, width=8, command=self._schedule_auto_save).grid(row=2, column=5, padx=4, sticky="w")
+
+        act = tk.Frame(f_cfg, bg=CARD)
+        act.pack(fill="x", padx=8, pady=(2, 6))
+        ttk.Checkbutton(act, text="Tự luyện sĩ khí:", variable=self.var_tp_train, command=self._schedule_auto_save).pack(side="left")
+        self.cb_tp_train_goal = _LabeledCombobox(act, TRAIN_MORALE_GOALS, initial_key="60", width=18, on_change=self._schedule_auto_save)
+        self.cb_tp_train_goal.widget.pack(side="left", padx=6)
+        tk.Label(act, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="left", padx=(10, 2))
+        ttk.Spinbox(act, from_=2, to=600, textvariable=self.var_tp_interval, width=6, command=self._schedule_auto_save).pack(side="left")
+
+        self.btn_tgl_tp = ttk.Button(act, text="▶️ Bắt đầu Thảo phạt", style="Success.TButton", command=lambda: self._toggle_task("thaophat"))
+        self.btn_tgl_tp.pack(side="right", padx=4)
+        ttk.Button(act, text="🔄 Tải quân", style="Primary.TButton", command=self._on_refresh_all).pack(side="right", padx=4)
+
+        f_armies = ttk.LabelFrame(tab, text="🛡️ Đội quân xuất kích (không tick đội nào = tự dùng toàn bộ đội sẵn sàng)", style="Card.TLabelframe")
+        f_armies.pack(fill="x", padx=8, pady=4)
+        self.army_tree = ttk.Treeview(f_armies, columns=("sel", "units", "morale", "status"), show="tree headings", height=6)
+        self.army_tree.heading("#0", text="Tướng")
+        self.army_tree.heading("sel", text="Chọn")
+        self.army_tree.heading("units", text="Quân số")
+        self.army_tree.heading("morale", text="Sĩ khí")
+        self.army_tree.heading("status", text="Trạng thái")
+        self.army_tree.column("#0", width=220)
+        self.army_tree.column("sel", width=55, anchor="center")
+        self.army_tree.column("units", width=100, anchor="e")
+        self.army_tree.column("morale", width=80, anchor="center")
+        self.army_tree.column("status", width=140)
+        self.army_tree.pack(fill="x", padx=6, pady=6)
+        self.army_tree.bind("<ButtonRelease-1>", self._on_army_tree_click)
+
+        f_log = ttk.LabelFrame(tab, text="📜 Nhật ký Thảo Phạt", style="Card.TLabelframe")
+        f_log.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        lbar = tk.Frame(f_log, bg=CARD)
+        lbar.pack(fill="x", padx=6, pady=2)
+        ttk.Button(lbar, text="🗑️ Xóa", style="Action.TButton", command=lambda: self._clear_logs("thaophat")).pack(side="right")
+        self.txt_tp_logs = scrolledtext.ScrolledText(f_log, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled", height=8)
+        self.txt_tp_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    # -----------------------------------------------------------------------
+    # TAB 2B: GIÁM SÁT CHIẾN TRƯỜNG (LÕI CHIẾN THUẬT CHUNG)
+    # -----------------------------------------------------------------------
+    def _build_tab_battle(self, nb: ttk.Notebook) -> None:
+        tab = tk.Frame(nb, bg=BG)
+        nb.add(tab, text="🎯 Chiến Trường")
+
+        f_cfg = ttk.LabelFrame(tab, text="🎯 Giám Sát Chiến Trường & Chiến Thuật Chung", style="Card.TLabelframe")
+        f_cfg.pack(fill="x", padx=8, pady=(8, 4))
+
+        self.var_bt_counter = tk.BooleanVar(value=True)
+        self.var_bt_retreat = tk.StringVar()
+        self.var_bt_interval = tk.IntVar(value=3)
+
+        r1 = tk.Frame(f_cfg, bg=CARD)
+        r1.pack(fill="x", padx=8, pady=(6, 2))
+        tk.Label(r1, text="Phân bổ mục tiêu:", bg=CARD, fg=MUTED).pack(side="left")
+        self.cb_bt_target_mode = _LabeledCombobox(r1, TARGET_MODES, initial_key="spread", width=22, on_change=self._schedule_auto_save)
+        self.cb_bt_target_mode.widget.pack(side="left", padx=4)
+        ttk.Checkbutton(r1, text="Tự chỉnh đội hình khắc chế", variable=self.var_bt_counter, command=self._schedule_auto_save).pack(side="left", padx=6)
+        tk.Label(r1, text="Trận mặc định:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 2))
+        self.cb_bt_fmt = _LabeledCombobox(r1, FORMATIONS, initial_key="auto", width=13, on_change=self._schedule_auto_save)
+        self.cb_bt_fmt.widget.pack(side="left", padx=2)
+        tk.Label(r1, text="Lệnh:", bg=CARD, fg=MUTED).pack(side="left", padx=(6, 2))
+        self.cb_bt_tac = _LabeledCombobox(r1, TACTICS, initial_key="auto", width=13, on_change=self._schedule_auto_save)
+        self.cb_bt_tac.widget.pack(side="left", padx=2)
+        self.btn_tgl_battle = ttk.Button(r1, text="▶️ Bắt đầu Giám sát", style="Success.TButton", command=lambda: self._toggle_task("battle"))
+        self.btn_tgl_battle.pack(side="right", padx=2)
+        ttk.Button(r1, text="🔄 Tải trận", style="Primary.TButton", command=self._refresh_battle_async).pack(side="right", padx=4)
+
+        r2 = tk.Frame(f_cfg, bg=CARD)
+        r2.pack(fill="x", padx=8, pady=2)
+        tk.Label(r2, text="Mưu kế Mưu sĩ:", bg=CARD, fg=MUTED).pack(side="left")
+        self.cb_bt_plan = _LabeledCombobox(r2, ADVISOR_PLAN_OPTIONS, initial_key="", width=14, on_change=self._schedule_auto_save)
+        self.cb_bt_plan.widget.pack(side="left", padx=4)
+        tk.Label(r2, text="Rút khi <= %:", bg=CARD, fg=MUTED).pack(side="left", padx=(6, 2))
+        ttk.Entry(r2, textvariable=self.var_bt_retreat, width=6).pack(side="left", padx=2)
+        tk.Label(r2, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(r2, from_=2, to=120, textvariable=self.var_bt_interval, width=5, command=self._schedule_auto_save).pack(side="left")
+
+        r3 = tk.Frame(f_cfg, bg=CARD)
+        r3.pack(fill="x", padx=8, pady=(2, 6))
+        tk.Label(r3, text="Trận đang xem:", bg=CARD, fg=MUTED).pack(side="left")
+        self.cb_bt_run = _LabeledCombobox(r3, {"": "Chưa có trận"}, initial_key="", width=28, on_change=self._on_bt_run_selected)
+        self.cb_bt_run.widget.pack(side="left", padx=4)
+        self.lbl_bt_status = tk.Label(r3, text="Chưa có trận", bg=CARD, fg=INFO, font=("Segoe UI", 9, "bold"))
+        self.lbl_bt_status.pack(side="left", padx=8)
+        manual_fmts = {k: v for k, v in FORMATIONS.items() if k != "auto"}
+        ttk.Button(r3, text="🏳️ Rút quân", style="Danger.TButton", command=self._on_bt_retreat).pack(side="right", padx=2)
+        ttk.Button(r3, text="🔄 Đổi trận ngay", style="Action.TButton", command=self._on_bt_manual_formation).pack(side="right", padx=4)
+        self.cb_bt_manual_fmt = _LabeledCombobox(r3, manual_fmts, initial_key="truy", width=13)
+        self.cb_bt_manual_fmt.widget.pack(side="right", padx=2)
+
+        mid = tk.Frame(tab, bg=BG)
+        mid.pack(fill="both", expand=True, padx=8, pady=4)
+        mid.columnconfigure(0, weight=3)
+        mid.columnconfigure(1, weight=2)
+        mid.rowconfigure(0, weight=1)
+
+        f_allies = ttk.LabelFrame(mid, text="🛡️ Phe Ta", style="Card.TLabelframe")
+        f_allies.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.bt_allies_tree = ttk.Treeview(
+            f_allies,
+            columns=("troops", "morale", "fmt", "act", "target", "adv"),
+            show="tree headings",
+            height=7,
+        )
+        self.bt_allies_tree.heading("#0", text="Tướng")
+        self.bt_allies_tree.heading("troops", text="Quân số")
+        self.bt_allies_tree.heading("morale", text="Sĩ khí")
+        self.bt_allies_tree.heading("fmt", text="Trận hình")
+        self.bt_allies_tree.heading("act", text="Lệnh / Kế")
+        self.bt_allies_tree.heading("target", text="Mục tiêu")
+        self.bt_allies_tree.heading("adv", text="Ưu thế")
+        self.bt_allies_tree.column("#0", width=110)
+        self.bt_allies_tree.column("troops", width=70, anchor="e")
+        self.bt_allies_tree.column("morale", width=50, anchor="center")
+        self.bt_allies_tree.column("fmt", width=85, anchor="center")
+        self.bt_allies_tree.column("act", width=95, anchor="center")
+        self.bt_allies_tree.column("target", width=95)
+        self.bt_allies_tree.column("adv", width=95, anchor="center")
+        self.bt_allies_tree.pack(fill="both", expand=True, padx=4, pady=4)
+
+        f_foes = ttk.LabelFrame(mid, text="🎯 Phe Địch", style="Card.TLabelframe")
+        f_foes.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        self.bt_foes_tree = ttk.Treeview(
+            f_foes,
+            columns=("troops", "morale", "fmt", "status"),
+            show="tree headings",
+            height=7,
+        )
+        self.bt_foes_tree.heading("#0", text="Địch")
+        self.bt_foes_tree.heading("troops", text="Quân số")
+        self.bt_foes_tree.heading("morale", text="Sĩ khí")
+        self.bt_foes_tree.heading("fmt", text="Trận hình")
+        self.bt_foes_tree.heading("status", text="Trạng thái")
+        self.bt_foes_tree.column("#0", width=115)
+        self.bt_foes_tree.column("troops", width=70, anchor="e")
+        self.bt_foes_tree.column("morale", width=50, anchor="center")
+        self.bt_foes_tree.column("fmt", width=85, anchor="center")
+        self.bt_foes_tree.column("status", width=85, anchor="center")
+        self.bt_foes_tree.pack(fill="both", expand=True, padx=4, pady=4)
+
+        f_bt_log = ttk.LabelFrame(tab, text="📜 Nhật ký Chiến trường", style="Card.TLabelframe")
+        f_bt_log.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        bl_bar = tk.Frame(f_bt_log, bg=CARD)
+        bl_bar.pack(fill="x", padx=6, pady=2)
+        ttk.Button(bl_bar, text="🗑️ Xóa", style="Action.TButton", command=lambda: self._clear_logs("battle")).pack(side="right")
+        self.txt_bt_logs = scrolledtext.ScrolledText(f_bt_log, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled", height=7)
+        self.txt_bt_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    # -----------------------------------------------------------------------
+    # TAB 3: TỔNG QUAN & QUÂN ĐỘI
+    # -----------------------------------------------------------------------
+    def _build_tab_overview(self, nb: ttk.Notebook) -> None:
+        tab = tk.Frame(nb, bg=BG)
+        nb.add(tab, text="🏰 Tổng Quan & Quân Đội")
+
+        f_res = ttk.LabelFrame(tab, text="💰 Tài nguyên & Dân sinh", style="Card.TLabelframe")
+        f_res.pack(fill="x", padx=8, pady=(8, 6))
+        self.lbl_ov_res = tk.Label(f_res, text="Chưa có dữ liệu.", bg=CARD, fg=FG, font=("Consolas", 10), anchor="w", justify="left")
+        self.lbl_ov_res.pack(fill="x", padx=10, pady=8)
+
+        mid = tk.Frame(tab, bg=BG)
+        mid.pack(fill="both", expand=True, padx=8, pady=4)
+        mid.columnconfigure(0, weight=1)
+        mid.columnconfigure(1, weight=1)
+        mid.rowconfigure(0, weight=1)
+
+        f_c = ttk.LabelFrame(mid, text="🏰 Danh sách Thành trì", style="Card.TLabelframe")
+        f_c.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.ov_cities_tree = ttk.Treeview(f_c, columns=("level", "role"), show="tree headings")
+        self.ov_cities_tree.heading("#0", text="Tên thành")
+        self.ov_cities_tree.heading("level", text="Cấp")
+        self.ov_cities_tree.heading("role", text="Loại")
+        self.ov_cities_tree.column("level", width=60, anchor="center")
+        self.ov_cities_tree.column("role", width=110, anchor="center")
+        self.ov_cities_tree.pack(fill="both", expand=True, padx=6, pady=6)
+
+        f_camp = ttk.LabelFrame(mid, text="⚔️ Tiến độ Chiến dịch Thảo Phạt", style="Card.TLabelframe")
+        f_camp.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        self.ov_camps_tree = ttk.Treeview(f_camp, columns=("cleared", "unlocked"), show="tree headings")
+        self.ov_camps_tree.heading("#0", text="Chiến dịch")
+        self.ov_camps_tree.heading("cleared", text="Đã qua")
+        self.ov_camps_tree.heading("unlocked", text="Trạng thái")
+        self.ov_camps_tree.column("cleared", width=80, anchor="center")
+        self.ov_camps_tree.column("unlocked", width=100, anchor="center")
+        self.ov_camps_tree.pack(fill="both", expand=True, padx=6, pady=6)
+
+        f_a = ttk.LabelFrame(tab, text="🛡️ Danh sách Đội quân", style="Card.TLabelframe")
+        f_a.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        self.ov_armies_tree = ttk.Treeview(f_a, columns=("units", "morale", "status"), show="tree headings", height=7)
+        self.ov_armies_tree.heading("#0", text="Tướng")
+        self.ov_armies_tree.heading("units", text="Quân số")
+        self.ov_armies_tree.heading("morale", text="Sĩ khí")
+        self.ov_armies_tree.heading("status", text="Trạng thái")
+        self.ov_armies_tree.column("units", width=100, anchor="e")
+        self.ov_armies_tree.column("morale", width=80, anchor="center")
+        self.ov_armies_tree.column("status", width=150)
+        self.ov_armies_tree.pack(fill="both", expand=True, padx=6, pady=6)
+
+    # -----------------------------------------------------------------------
+    # TAB 4: NHẬT KÝ
+    # -----------------------------------------------------------------------
     def _build_tab_logs(self, nb: ttk.Notebook) -> None:
-        frame = ttk.Frame(nb, padding=8)
-        nb.add(frame, text="Nhật ký")
-        self.txt_logs = scrolledtext.ScrolledText(frame, state="disabled", height=18)
-        self.txt_logs.pack(fill="both", expand=True)
+        tab = tk.Frame(nb, bg=BG)
+        nb.add(tab, text="📜 Nhật ký")
+        bar = tk.Frame(tab, bg=BG)
+        bar.pack(fill="x", padx=8, pady=(8, 4))
+        tk.Label(bar, text="Kênh:", bg=BG, fg=MUTED).pack(side="left")
+        self.cb_log_channel = _LabeledCombobox(bar, LOG_CHANNEL_LABELS, initial_key="", width=18, on_change=self._render_logs_now)
+        self.cb_log_channel.widget.pack(side="left", padx=6)
+        ttk.Button(bar, text="🗑️ Xóa", style="Action.TButton", command=lambda: self._clear_logs(self.cb_log_channel.get_key() or None)).pack(side="right")
+        self.txt_logs = scrolledtext.ScrolledText(tab, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled")
+        self.txt_logs.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
-    def _load_existing_account(self) -> None:
-        if self.manager.registry.last_account:
-            sess = self.manager.get_session(self.manager.registry.last_account)
-            if sess:
-                self.current_session = sess
-                self.var_user.set(sess.entry.username)
-                self.var_server.set(sess.entry.server_id)
-                self.var_proxy.set(sess.entry.proxy)
-                self._sync_profile_to_ui()
+    # -----------------------------------------------------------------------
+    # SIDEBAR & VIEW SWITCHING
+    # -----------------------------------------------------------------------
+    def _refresh_sidebar(self) -> None:
+        cur = "" if self._adding_new or not self.current_session else self.current_session.key
+        self.acc_tree.delete(*self.acc_tree.get_children(""))
+        for acc in self.manager.list_accounts():
+            badge = "🟢 On" if acc["logged_in"] else "⚪ Chờ"
+            self.acc_tree.insert("", "end", iid=acc["key"], text=acc["key"], values=(badge,))
+        if cur and self.acc_tree.exists(cur):
+            self.acc_tree.selection_set(cur)
+
+    def _show_login_view(self) -> None:
+        self.dashboard_view.pack_forget()
+        self.profile_bar.pack_forget()
+        self.btn_refresh.pack_forget()
+        self.btn_logout.pack_forget()
+        self.login_view.pack(fill="both", expand=True)
+
+        if self._adding_new or self.current_session is None:
+            self.lbl_ws_title.config(text="Thêm tài khoản mới")
+            self.lbl_ws_status.config(text="⚪ Chờ đăng nhập", fg=MUTED)
+            self.lbl_login_title.config(text="➕ Thêm & Đăng Nhập Tài Khoản")
+            self.btn_delete_acc.config(state="disabled")
+        else:
+            e = self.current_session.entry
+            self.lbl_ws_title.config(text=self.current_session.key)
+            self.lbl_ws_status.config(text="⚪ Chưa đăng nhập", fg=MUTED)
+            self.lbl_login_title.config(text=f"🔑 Đăng Nhập: {self.current_session.key}")
+            self.var_user.set(e.username)
+            self.var_server.set(e.server_id)
+            self.var_proxy.set(e.proxy)
+            self.btn_delete_acc.config(state="normal")
+
+    def _show_dashboard_view(self) -> None:
+        if not self.current_session:
+            return
+        self.login_view.pack_forget()
+        self.btn_logout.pack(side="right", padx=(4, 12), pady=6)
+        self.btn_refresh.pack(side="right", padx=4, pady=6)
+        self.profile_bar.pack(fill="x", before=self.content_holder)
+        self.dashboard_view.pack(fill="both", expand=True)
+        self.lbl_ws_title.config(text=self.current_session.key)
+        self.lbl_profile_name.config(text=f"📁 Hồ sơ: {self.current_session.profile_store.path.name}")
+        self._update_toggle_buttons()
+        self._sync_profile_to_ui()
+
+    def _load_initial_selection(self) -> None:
+        last_key = self.manager.registry.last_account
+        sess = self.manager.get_session(last_key) if last_key else None
+        if not sess:
+            self._adding_new = True
+            self._show_login_view()
+            return
+        self.current_session = sess
+        self._show_login_view()
+        if self.manager.cookie_store.load_cookie(sess.key):
+            self.lbl_login_status.config(text="Đang khôi phục phiên đã lưu...")
+
+            def _restore() -> None:
+                info = sess.restore_saved_session()
+
+                def _apply() -> None:
+                    self._refresh_sidebar()
+                    if self.current_session is not sess:
+                        return
+                    if info is not None:
+                        self.lbl_login_status.config(text="")
+                        self._show_dashboard_view()
+                        self._on_refresh_all()
+                    else:
+                        self.lbl_login_status.config(text="Phiên cũ đã hết hạn. Vui lòng đăng nhập lại.")
+
+                try:
+                    self.after(0, _apply)
+                except tk.TclError:
+                    pass
+
+            threading.Thread(target=_restore, name="dthienha-gui-restore", daemon=True).start()
+
+    def _on_add_account_click(self) -> None:
+        self._adding_new = True
+        self.var_user.set("")
+        self.var_server.set("S1")
+        self.var_proxy.set("")
+        self.var_cookie.set("")
+        self.var_connect.set("")
+        self.lbl_login_status.config(text="")
+        self._show_login_view()
+
+    def _on_account_selected(self, _event=None) -> None:
+        sel = self.acc_tree.selection()
+        if not sel:
+            return
+        key = sel[0]
+        if not self._adding_new and self.current_session and self.current_session.key == key:
+            return
+        sess = self.manager.get_session(key)
+        if not sess:
+            return
+        self._adding_new = False
+        self.current_session = sess
+        self._current_state = None
+        self._state_by_city.clear()
+        self._selected_bld_city_id = ""
+        if sess.logged_in:
+            self._show_dashboard_view()
+            self._on_refresh_all()
+        else:
+            self._show_login_view()
+
+    # -----------------------------------------------------------------------
+    # PROFILE SYNC & AUTO-SAVE
+    # -----------------------------------------------------------------------
+    def _schedule_auto_save(self, *_args) -> None:
+        if self._syncing_ui or not self.current_session:
+            return
+        if self._save_timer_id is not None:
+            try:
+                self.after_cancel(self._save_timer_id)
+            except tk.TclError:
+                pass
+        self._save_timer_id = self.after(350, self._flush_auto_save)
+
+    def _flush_auto_save(self) -> None:
+        self._save_timer_id = None
+        if self.current_session and self.current_session.logged_in:
+            self._save_ui_to_profile()
+
+    def _save_profile_manual(self) -> None:
+        if not self.current_session:
+            return
+        self._save_ui_to_profile()
+        messagebox.showinfo("Lưu cấu hình", "Đã lưu hồ sơ cấu hình thành công.")
+
+    def _export_profile_json(self) -> None:
+        if not self.current_session:
+            return
+        self._save_ui_to_profile()
+        path = filedialog.asksaveasfilename(
+            title="Lưu hồ sơ JSON",
+            defaultextension=".json",
+            initialfile=self.current_session.profile_store.path.name,
+            filetypes=[("JSON files", "*.json")],
+        )
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(self.current_session.profile.to_dict(), fh, ensure_ascii=False, indent=2)
+
+    def _import_profile_json(self) -> None:
+        if not self.current_session:
+            return
+        path = filedialog.askopenfilename(title="Nạp hồ sơ JSON", filetypes=[("JSON files", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            prof = Profile.from_dict(data, username=self.current_session.entry.username, server_id=self.current_session.entry.server_id)
+            prof.research.plans = merge_research_plans(prof.research.plans)
+            self.current_session.save_profile(prof)
+            self._sync_profile_to_ui()
+            messagebox.showinfo("Nạp cấu hình", "Đã nạp hồ sơ JSON thành công.")
+        except Exception as exc:
+            messagebox.showerror("Lỗi nạp JSON", str(exc))
+
+    def _known_cities(self) -> list[dict]:
+        live = (self._current_state or {}).get("cities") or []
+        if live:
+            return [
+                {
+                    "id": str(c.get("id") or ""),
+                    "title": str(c.get("title") or c.get("id") or ""),
+                    "level": int(c.get("level") or 1),
+                    "main": bool(c.get("main")),
+                }
+                for c in live
+                if c.get("id")
+            ]
+        cities: list[dict] = []
+        if self.current_session:
+            for cid, cfg in self.current_session.profile.building.cities.items():
+                if cid == "main":
+                    continue
+                cities.append({"id": cid, "title": cfg.name or cid, "level": 0, "main": False})
+        return cities
 
     def _sync_profile_to_ui(self) -> None:
         if not self.current_session:
             return
-        prof = self.current_session.profile
-        self.lst_bld.delete(0, tk.END)
-        cid = next(iter(prof.building.cities.keys()), "")
-        self.var_bld_city.set(cid)
-        self.var_bld_even.set(prof.building.even_upgrade)
-        self.var_bld_queue.set(prof.building.use_queue)
-        if cid:
-            for p in prof.building.cities[cid].plans:
-                self.lst_bld.insert(tk.END, f"{p.type}:1 -> Lv.{p.target_level}")
+        self._syncing_ui = True
+        try:
+            prof = self.current_session.profile
+            prof.research.plans = merge_research_plans(prof.research.plans)
+            bp = prof.building
+            cities = self._known_cities()
+            if not self._selected_bld_city_id and cities:
+                self._selected_bld_city_id = cities[0]["id"]
 
-        self.lst_res.delete(0, tk.END)
-        self.var_res_city.set(prof.research.city_id)
-        self.var_res_even.set(prof.research.even_research)
-        self.var_res_queue.set(prof.research.use_queue)
-        for p in prof.research.plans:
-            self.lst_res.insert(tk.END, f"{p.subject} -> Lv.{p.target_level}")
+            self.var_bld_even.set(bp.even_upgrade)
+            self.var_bld_queue.set(bp.use_queue)
+            self.var_bld_speedup.set(bp.auto_speedup)
+            self.cb_bld_speedup_mode.set_key(bp.speedup_mode)
+            self.var_bld_civic.set(bp.auto_civic_aid)
+            self.cb_bld_civic_id.set_key(bp.civic_aid_id)
+            self.var_bld_anger.set(bp.civic_aid_anger_threshold)
+            self.var_bld_interval.set(int(bp.interval_seconds))
 
-        self.var_tp_camp.set(prof.thao_phat.camp_id)
-        self.var_tp_mode.set(prof.thao_phat.stage_mode)
-        self.var_tp_stage.set(prof.thao_phat.stage_level)
-        self.var_tp_fmt.set(prof.thao_phat.formation)
-        self.var_tp_tac.set(prof.thao_phat.tactic)
-        self.var_tp_train.set(prof.thao_phat.auto_train_morale)
+            rp = prof.research
+            self.var_res_even.set(rp.even_research)
+            self.var_res_queue.set(rp.use_queue)
+            self.var_res_interval.set(int(rp.interval_seconds))
+
+            tp = prof.thao_phat
+            city_opts = {"": "Mặc định (Thành chính)", **{c["id"]: c["title"] for c in cities}}
+            self.cb_tp_city.set_options(city_opts, selected_key=tp.city_id)
+            self.cb_tp_camp.set_key(tp.camp_id)
+            self.cb_tp_mode.set_key(tp.stage_mode)
+            self.var_tp_stage.set(tp.stage_level)
+            self.cb_tp_fmt.set_key(tp.formation)
+            self.cb_tp_tac.set_key(tp.tactic)
+            self.cb_tp_plan.set_key(tp.use_advisor_plan)
+            self.var_tp_retreat.set("" if tp.retreat_below is None else str(tp.retreat_below))
+            self.var_tp_max_runs.set(tp.max_runs)
+            self.var_tp_train.set(tp.auto_train_morale)
+            self.cb_tp_train_goal.set_key(str(tp.train_morale_goal))
+            self.var_tp_interval.set(int(tp.interval_seconds))
+            self._selected_army_ids = set(tp.army_ids)
+
+            bt = prof.battle
+            self.cb_bt_target_mode.set_key(bt.target_mode)
+            self.var_bt_counter.set(bt.auto_counter_formation)
+            self.cb_bt_fmt.set_key(bt.formation)
+            self.cb_bt_tac.set_key(bt.tactic)
+            self.cb_bt_plan.set_key(bt.use_advisor_plan)
+            self.var_bt_retreat.set("" if bt.retreat_below is None else str(bt.retreat_below))
+            self.var_bt_interval.set(int(bt.interval_seconds))
+
+            self._render_bases_tree()
+            self._render_bld_tree()
+            self._render_res_tree()
+            self._render_overview_and_armies()
+        finally:
+            self._syncing_ui = False
 
     def _save_ui_to_profile(self) -> None:
         if not self.current_session:
             return
         prof = self.current_session.profile
-        cid = self.var_bld_city.get().strip() or "main"
-        b_plans = []
-        for idx in range(self.lst_bld.size()):
-            line = self.lst_bld.get(idx)
-            left, right = line.split(" -> Lv.")
-            btype = left.split(":")[0].strip()
-            b_plans.append(BuildingPlan(type=btype, copy=1, target_level=int(right.strip())))
-        prof.building.even_upgrade = self.var_bld_even.get()
-        prof.building.use_queue = self.var_bld_queue.get()
-        prof.building.cities = {cid: BuildingCityConfig(enabled=True, plans=b_plans)}
+        bp = prof.building
+        bp.even_upgrade = self.var_bld_even.get()
+        bp.use_queue = self.var_bld_queue.get()
+        bp.auto_speedup = self.var_bld_speedup.get()
+        bp.speedup_mode = self.cb_bld_speedup_mode.get_key() or "half"
+        bp.auto_civic_aid = self.var_bld_civic.get()
+        bp.civic_aid_id = self.cb_bld_civic_id.get_key() or "alms"
+        bp.civic_aid_anger_threshold = max(1, min(100, int(self.var_bld_anger.get() or 20)))
+        bp.interval_seconds = max(3.0, float(self.var_bld_interval.get() or 20))
 
-        r_plans = []
-        for idx in range(self.lst_res.size()):
-            line = self.lst_res.get(idx)
-            subj, right = line.split(" -> Lv.")
-            r_plans.append(TechPlan(subject=subj.strip(), target_level=int(right.strip())))
-        prof.research.city_id = self.var_res_city.get().strip()
-        prof.research.even_research = self.var_res_even.get()
-        prof.research.use_queue = self.var_res_queue.get()
-        prof.research.plans = r_plans
+        rp = prof.research
+        rp.even_research = self.var_res_even.get()
+        rp.use_queue = self.var_res_queue.get()
+        rp.interval_seconds = max(3.0, float(self.var_res_interval.get() or 25))
 
-        prof.thao_phat.camp_id = self.var_tp_camp.get()
-        prof.thao_phat.stage_mode = self.var_tp_mode.get()
-        prof.thao_phat.stage_level = int(self.var_tp_stage.get())
-        prof.thao_phat.formation = self.var_tp_fmt.get()
-        prof.thao_phat.tactic = self.var_tp_tac.get()
-        prof.thao_phat.auto_train_morale = self.var_tp_train.get()
+        tp = prof.thao_phat
+        tp.city_id = self.cb_tp_city.get_key().strip()
+        tp.camp_id = self.cb_tp_camp.get_key() or "grass-bandits"
+        tp.stage_mode = self.cb_tp_mode.get_key() or "auto_next"
+        tp.stage_level = max(1, min(500, int(self.var_tp_stage.get() or 1)))
+        tp.formation = self.cb_tp_fmt.get_key() or "auto"
+        tp.tactic = self.cb_tp_tac.get_key() or "auto"
+        tp.use_advisor_plan = self.cb_tp_plan.get_key()
+        raw_ret = self.var_tp_retreat.get().strip()
+        tp.retreat_below = None if not raw_ret else _clamp_level(raw_ret, 0, lo=0, hi=90)
+        tp.max_runs = max(0, int(self.var_tp_max_runs.get() or 0))
+        tp.auto_train_morale = self.var_tp_train.get()
+        tp.train_morale_goal = int(self.cb_tp_train_goal.get_key() or 0)
+        tp.interval_seconds = max(2.0, float(self.var_tp_interval.get() or 10))
+        tp.army_ids = sorted(self._selected_army_ids)
+
+        bt = prof.battle
+        bt.target_mode = self.cb_bt_target_mode.get_key() or "spread"
+        bt.auto_counter_formation = self.var_bt_counter.get()
+        bt.formation = self.cb_bt_fmt.get_key() or "auto"
+        bt.tactic = self.cb_bt_tac.get_key() or "auto"
+        bt.use_advisor_plan = self.cb_bt_plan.get_key()
+        raw_bt_ret = self.var_bt_retreat.get().strip()
+        bt.retreat_below = None if not raw_bt_ret else _clamp_level(raw_bt_ret, 0, lo=0, hi=90)
+        bt.interval_seconds = max(2.0, min(120.0, float(self.var_bt_interval.get() or 3)))
         self.current_session.save_profile(prof)
 
-    def _add_bld_plan(self) -> None:
-        self.lst_bld.insert(tk.END, f"{self.var_bld_type.get()}:1 -> Lv.{self.var_bld_target.get()}")
+    # -----------------------------------------------------------------------
+    # RENDER TREES (CITIES, BUILDINGS, TECHNOLOGIES, ARMIES, OVERVIEW)
+    # -----------------------------------------------------------------------
+    def _render_bases_tree(self) -> None:
+        if not self.current_session:
+            return
+        self.bld_bases_tree.delete(*self.bld_bases_tree.get_children(""))
+        bp = self.current_session.profile.building
+        nc_cid = self.current_session.profile.research.city_id
+        for c in self._known_cities():
+            cid = c["id"]
+            cfg = bp.cities.get(cid)
+            bld_sym = "☑" if (cfg and cfg.enabled) else "☐"
+            nc_sym = "★" if cid == nc_cid else "☐"
+            lbl = f"{c['title']} (Lv.{c['level']})" if c.get("level") else c["title"]
+            self.bld_bases_tree.insert("", "end", iid=cid, text=lbl, values=(bld_sym, nc_sym))
+        if self._selected_bld_city_id and self.bld_bases_tree.exists(self._selected_bld_city_id):
+            self.bld_bases_tree.selection_set(self._selected_bld_city_id)
 
-    def _del_bld_plan(self) -> None:
-        for idx in reversed(self.lst_bld.curselection()):
-            self.lst_bld.delete(idx)
+    def _current_bld_cfg(self) -> Optional[BuildingCityConfig]:
+        if not self.current_session or not self._selected_bld_city_id:
+            return None
+        return self.current_session.profile.building.cities.get(self._selected_bld_city_id)
 
-    def _add_res_plan(self) -> None:
-        self.lst_res.insert(tk.END, f"{self.var_res_subj.get()} -> Lv.{self.var_res_target.get()}")
+    def _render_bld_tree(self) -> None:
+        expanded = {iid for iid in self.bld_tree.get_children("") if self.bld_tree.item(iid, "open")}
+        sel = self.bld_tree.selection()
+        self.bld_tree.delete(*self.bld_tree.get_children(""))
 
-    def _del_res_plan(self) -> None:
-        for idx in reversed(self.lst_res.curselection()):
-            self.lst_res.delete(idx)
+        cfg = self._current_bld_cfg()
+        title = cfg.name if (cfg and cfg.name) else (self._selected_bld_city_id or "Chưa chọn thành")
+        self.f_bld.configure(text=f"🏗️ Xây Dựng ({title})")
+        if not cfg:
+            return
+        st = self._state_by_city.get(self._selected_bld_city_id) or self._current_state or {}
+        levels = st.get("building_levels") or {}
+
+        for btype, items in group_building_plans_by_type(cfg.plans):
+            lbl = BUILDING_LABELS.get(btype, btype)
+            if len(items) == 1:
+                p = items[0]
+                cur = levels.get(f"{p.type}:{p.copy}")
+                cur_txt = "-" if cur is None else str(cur)
+                tag = "completed" if (cur is not None and cur >= p.target_level) else "upgrade"
+                self.bld_tree.insert(
+                    "",
+                    "end",
+                    iid=f"plan:{p.type}:{p.copy}",
+                    text=lbl,
+                    values=(f"#{p.copy}", cur_txt, p.target_level, "☑" if p.enabled else "☐"),
+                    tags=(tag,),
+                )
+            else:
+                gid = f"group:{btype}"
+                all_en = all(x.enabled for x in items)
+                any_en = any(x.enabled for x in items)
+                sym = "☑" if all_en else ("▣" if any_en else "☐")
+                lv_vals = [levels.get(f"{x.type}:{x.copy}") for x in items if levels.get(f"{x.type}:{x.copy}") is not None]
+                cur_txt = f"{min(lv_vals)}-{max(lv_vals)}" if lv_vals else "-"
+                max_tgt = max(x.target_level for x in items)
+                self.bld_tree.insert(
+                    "",
+                    "end",
+                    iid=gid,
+                    text=f"{lbl} ({len(items)} ô)",
+                    values=("Nhóm", cur_txt, max_tgt, sym),
+                    open=(gid in expanded),
+                    tags=("group",),
+                )
+                for p in items:
+                    cur = levels.get(f"{p.type}:{p.copy}")
+                    cur_txt = "-" if cur is None else str(cur)
+                    tag = "completed" if (cur is not None and cur >= p.target_level) else "upgrade"
+                    self.bld_tree.insert(
+                        gid,
+                        "end",
+                        iid=f"plan:{p.type}:{p.copy}",
+                        text=f"↳ {lbl}",
+                        values=(f"#{p.copy}", cur_txt, p.target_level, "☑" if p.enabled else "☐"),
+                        tags=(tag,),
+                    )
+        if sel and self.bld_tree.exists(sel[0]):
+            self.bld_tree.selection_set(sel[0])
+
+    def _render_res_tree(self) -> None:
+        if not self.current_session:
+            return
+        sel = self.res_tree.selection()
+        self.res_tree.delete(*self.res_tree.get_children(""))
+        st = self._current_state or {}
+        levels = st.get("tech_levels") or {}
+        active = st.get("research_active") or []
+        if active:
+            txt = ", ".join(f"{TECH_LABELS.get(r.get('subject', ''), r.get('subject', ''))} Lv.{r.get('level', '?')}" for r in active)
+            self.lbl_res_active.config(text=f"Đang NC: {txt}")
+        else:
+            self.lbl_res_active.config(text="")
+
+        for p in self.current_session.profile.research.plans:
+            cur = levels.get(p.subject)
+            cur_txt = "-" if cur is None else str(cur)
+            tag = "completed" if (cur is not None and cur >= p.target_level) else "upgrade"
+            self.res_tree.insert(
+                "",
+                "end",
+                iid=p.subject,
+                text=TECH_LABELS.get(p.subject, p.subject),
+                values=(cur_txt, p.target_level, "☑" if p.enabled else "☐"),
+                tags=(tag,),
+            )
+        if sel and self.res_tree.exists(sel[0]):
+            self.res_tree.selection_set(sel[0])
+
+    def _render_overview_and_armies(self) -> None:
+        self.army_tree.delete(*self.army_tree.get_children(""))
+        self.ov_cities_tree.delete(*self.ov_cities_tree.get_children(""))
+        self.ov_camps_tree.delete(*self.ov_camps_tree.get_children(""))
+        self.ov_armies_tree.delete(*self.ov_armies_tree.get_children(""))
+        st = self._current_state
+        if not st:
+            self.lbl_ov_res.config(text="Chưa có dữ liệu trạng thái.")
+            return
+        r = st.get("resources") or {}
+        c = st.get("city") or {}
+        self.lbl_ov_res.config(
+            text=(
+                f"Thành: {c.get('title')} (Lv.{c.get('level')})  |  Dân nộ: {c.get('anger')}  |  Dân rảnh: {c.get('available_pop', 0):,}\n"
+                f"Lương: {r.get('grain', 0):,}  |  Gỗ: {r.get('wood', 0):,}  |  Đá: {r.get('stone', 0):,}  |  "
+                f"KL: {r.get('iron', 0):,}  |  Vàng: {r.get('gold', 0):,}  |  Coin: {st.get('coin', 0):,}"
+            )
+        )
+        for ci in st.get("cities") or []:
+            self.ov_cities_tree.insert("", "end", text=ci.get("title"), values=(ci.get("level"), "Thành chính" if ci.get("main") else "Thành phụ"))
+        for cp in st.get("campaigns") or []:
+            self.ov_camps_tree.insert("", "end", text=cp.get("title"), values=(cp.get("cleared"), "Đã mở" if cp.get("unlocked") else "Chưa mở"))
+        for a in st.get("armies") or []:
+            aid = str(a.get("id") or "")
+            status = "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
+            self.army_tree.insert(
+                "",
+                "end",
+                iid=aid,
+                text=str(a.get("officerTitle") or aid),
+                values=("☑" if aid in self._selected_army_ids else "☐", f"{a.get('units', 0):,}", a.get("morale", 0), status),
+            )
+            self.ov_armies_tree.insert(
+                "",
+                "end",
+                text=str(a.get("officerTitle") or aid),
+                values=(f"{a.get('units', 0):,}", a.get("morale", 0), status),
+            )
+
+    # -----------------------------------------------------------------------
+    # TREE CLICK & BATCH ACTIONS
+    # -----------------------------------------------------------------------
+    def _on_bld_bases_click(self, event) -> None:
+        if not self.current_session:
+            return
+        cid = self.bld_bases_tree.identify_row(event.y)
+        col = self.bld_bases_tree.identify_column(event.x)
+        if not cid:
+            return
+        bp = self.current_session.profile.building
+        if cid not in bp.cities:
+            bp.cities[cid] = BuildingCityConfig(enabled=False, name=cid, plans=[])
+        if col == "#1":
+            bp.cities[cid].enabled = not bp.cities[cid].enabled
+            self._render_bases_tree()
+            self._schedule_auto_save()
+            return
+        if col == "#2":
+            self.current_session.profile.research.city_id = cid
+            self._render_bases_tree()
+            self._schedule_auto_save()
+            self._sync_techs_async()
+            return
+        self._selected_bld_city_id = cid
+        if cid not in self._state_by_city:
+            self._sync_buildings_async(cid)
+        else:
+            self._current_state = self._state_by_city[cid]
+            self._render_bld_tree()
+
+    def _on_bld_tree_click(self, event) -> None:
+        cfg = self._current_bld_cfg()
+        if not cfg:
+            return
+        iid = self.bld_tree.identify_row(event.y)
+        col = self.bld_tree.identify_column(event.x)
+        if not iid or col != "#4":
+            return
+        if iid.startswith("group:"):
+            btype = iid[6:]
+            items = [p for p in cfg.plans if p.type == btype]
+            new_val = not all(p.enabled for p in items)
+            for p in items:
+                p.enabled = new_val
+        elif iid.startswith("plan:"):
+            _, btype, copy_str = iid.split(":")
+            for p in cfg.plans:
+                if p.type == btype and p.copy == int(copy_str):
+                    p.enabled = not p.enabled
+                    break
+        self._render_bld_tree()
+        self._schedule_auto_save()
+
+    def _on_res_tree_click(self, event) -> None:
+        if not self.current_session:
+            return
+        iid = self.res_tree.identify_row(event.y)
+        col = self.res_tree.identify_column(event.x)
+        if not iid or col != "#3":
+            return
+        for p in self.current_session.profile.research.plans:
+            if p.subject == iid:
+                p.enabled = not p.enabled
+                break
+        self._render_res_tree()
+        self._schedule_auto_save()
+
+    def _on_army_tree_click(self, event) -> None:
+        iid = self.army_tree.identify_row(event.y)
+        col = self.army_tree.identify_column(event.x)
+        if not iid or col != "#1":
+            return
+        if iid in self._selected_army_ids:
+            self._selected_army_ids.discard(iid)
+        else:
+            self._selected_army_ids.add(iid)
+        self._render_overview_and_armies()
+        self._schedule_auto_save()
+
+    def _set_all_cities_enabled(self, enabled: bool) -> None:
+        if not self.current_session:
+            return
+        for cfg in self.current_session.profile.building.cities.values():
+            cfg.enabled = enabled
+        self._render_bases_tree()
+        self._schedule_auto_save()
+
+    def _set_all_bld_checked(self, enabled: bool) -> None:
+        cfg = self._current_bld_cfg()
+        if not cfg:
+            return
+        for p in cfg.plans:
+            p.enabled = enabled
+        self._render_bld_tree()
+        self._schedule_auto_save()
+
+    def _apply_bld_target_selected(self) -> None:
+        cfg = self._current_bld_cfg()
+        sel = self.bld_tree.selection()
+        if not cfg or not sel:
+            return
+        lv = _clamp_level(self.var_bld_target.get(), 10)
+        self.var_bld_target.set(str(lv))
+        iid = sel[0]
+        if iid.startswith("group:"):
+            btype = iid[6:]
+            for p in cfg.plans:
+                if p.type == btype:
+                    p.target_level = lv
+                    p.enabled = True
+        elif iid.startswith("plan:"):
+            _, btype, copy_str = iid.split(":")
+            for p in cfg.plans:
+                if p.type == btype and p.copy == int(copy_str):
+                    p.target_level = lv
+                    p.enabled = True
+                    break
+        self._render_bld_tree()
+        self._schedule_auto_save()
+
+    def _apply_bld_target_all(self) -> None:
+        cfg = self._current_bld_cfg()
+        if not cfg:
+            return
+        lv = _clamp_level(self.var_bld_target.get(), 10)
+        self.var_bld_target.set(str(lv))
+        for p in cfg.plans:
+            p.target_level = lv
+        self._render_bld_tree()
+        self._schedule_auto_save()
+
+    def _move_bld_selected(self, delta: int) -> None:
+        cfg = self._current_bld_cfg()
+        sel = self.bld_tree.selection()
+        if not cfg or not sel:
+            return
+        iid = sel[0]
+        groups = group_building_plans_by_type(cfg.plans)
+        if iid.startswith("group:"):
+            btype = iid[6:]
+            idx = next((i for i, (t, _) in enumerate(groups) if t == btype), -1)
+            tgt = idx + delta
+            if 0 <= idx < len(groups) and 0 <= tgt < len(groups):
+                groups[idx], groups[tgt] = groups[tgt], groups[idx]
+                cfg.plans = [p for _, items in groups for p in items]
+        elif iid.startswith("plan:"):
+            _, btype, copy_str = iid.split(":")
+            copy_num = int(copy_str)
+            g_idx = next((i for i, (t, _) in enumerate(groups) if t == btype), -1)
+            if g_idx >= 0:
+                items = groups[g_idx][1]
+                if len(items) == 1:
+                    tgt = g_idx + delta
+                    if 0 <= tgt < len(groups):
+                        groups[g_idx], groups[tgt] = groups[tgt], groups[g_idx]
+                        cfg.plans = [p for _, its in groups for p in its]
+                else:
+                    p_idx = next((i for i, p in enumerate(items) if p.copy == copy_num), -1)
+                    tgt = p_idx + delta
+                    if 0 <= p_idx < len(items) and 0 <= tgt < len(items):
+                        items[p_idx], items[tgt] = items[tgt], items[p_idx]
+                        cfg.plans = [p for _, its in groups for p in its]
+        self._render_bld_tree()
+        self._schedule_auto_save()
+
+    def _set_all_res_checked(self, enabled: bool) -> None:
+        if not self.current_session:
+            return
+        for p in self.current_session.profile.research.plans:
+            p.enabled = enabled
+        self._render_res_tree()
+        self._schedule_auto_save()
+
+    def _apply_res_target_selected(self) -> None:
+        if not self.current_session:
+            return
+        sel = self.res_tree.selection()
+        if not sel:
+            return
+        lv = _clamp_level(self.var_res_target.get(), 10)
+        self.var_res_target.set(str(lv))
+        for p in self.current_session.profile.research.plans:
+            if p.subject == sel[0]:
+                p.target_level = lv
+                p.enabled = True
+                break
+        self._render_res_tree()
+        self._schedule_auto_save()
+
+    def _apply_res_target_all(self) -> None:
+        if not self.current_session:
+            return
+        lv = _clamp_level(self.var_res_target.get(), 10)
+        self.var_res_target.set(str(lv))
+        for p in self.current_session.profile.research.plans:
+            p.target_level = lv
+        self._render_res_tree()
+        self._schedule_auto_save()
+
+    def _move_res_selected(self, delta: int) -> None:
+        if not self.current_session:
+            return
+        sel = self.res_tree.selection()
+        if not sel:
+            return
+        plans = self.current_session.profile.research.plans
+        idx = next((i for i, p in enumerate(plans) if p.subject == sel[0]), -1)
+        tgt = idx + delta
+        if 0 <= idx < len(plans) and 0 <= tgt < len(plans):
+            plans[idx], plans[tgt] = plans[tgt], plans[idx]
+            self._render_res_tree()
+            self._schedule_auto_save()
+
+    # -----------------------------------------------------------------------
+    # SYNC / AUTH / TASK TOGGLE
+    # -----------------------------------------------------------------------
+    def _on_refresh_all(self) -> None:
+        self._sync_buildings_async(self._selected_bld_city_id)
+        self._sync_techs_async()
+
+    def _sync_buildings_async(self, city_id: str = "") -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        req_cid = None if str(city_id or "").strip().lower() in ("", "main") else city_id
+
+        def _work() -> None:
+            try:
+                res = sess.sync_city_buildings(city_id=req_cid)
+
+                def _ok() -> None:
+                    if self.current_session is not sess:
+                        return
+                    self._selected_bld_city_id = res["city_id"]
+                    self._current_state = res["state"]
+                    self._state_by_city[res["city_id"]] = res["state"]
+                    self._sync_profile_to_ui()
+
+                self.after(0, _ok)
+            except GatewayError as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi tải công trình", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _sync_techs_async(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+
+        def _work() -> None:
+            try:
+                res = sess.sync_technologies()
+
+                def _ok() -> None:
+                    if self.current_session is not sess:
+                        return
+                    self._current_state = res["state"]
+                    self._render_res_tree()
+                    self._render_overview_and_armies()
+
+                self.after(0, _ok)
+            except GatewayError as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi tải khoa kỹ", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _update_toggle_buttons(self) -> None:
+        if not self.current_session:
+            return
+        tasks = self.current_session.engine.snapshot_statuses(["building", "research", "thaophat", "battle"])
+        mapping = (
+            ("building", self.btn_tgl_bld, "Xây dựng"),
+            ("research", self.btn_tgl_res, "Nghiên cứu"),
+            ("thaophat", self.btn_tgl_tp, "Thảo phạt"),
+            ("battle", self.btn_tgl_battle, "Giám sát"),
+        )
+        for tid, btn, lbl in mapping:
+            running = bool(tasks.get(tid, {}).get("running"))
+            btn.configure(
+                text=f"⏹️ Dừng {lbl}" if running else f"▶️ Bắt đầu {lbl}",
+                style="Danger.TButton" if running else "Success.TButton",
+            )
+        if self.current_session.logged_in:
+            self.lbl_ws_status.config(text=f"🟢 Online: {self.current_session.session_info.user_id if self.current_session.session_info else ''}", fg="#4ade80")
+
+    def _toggle_task(self, task_id: str) -> None:
+        if not self.current_session:
+            return
+        running = bool(self.current_session.engine.snapshot_statuses([task_id]).get(task_id, {}).get("running"))
+        try:
+            if running:
+                self.current_session.stop_task(task_id)
+            else:
+                self._save_ui_to_profile()
+                self.current_session.start_task(task_id)
+            self._update_toggle_buttons()
+            self._refresh_sidebar()
+        except (ValueError, GatewayError) as exc:
+            lbl = TASK_LABELS.get(task_id, task_id)
+            messagebox.showerror(f"Không thao tác được {lbl}", str(exc))
+
+    def _set_browser_ui_state(self, running: bool, status_text: str = "") -> None:
+        self._browser_running = running
+        self.btn_browser_login.config(state="disabled" if running else "normal")
+        self.btn_browser_cancel.config(state="normal" if running else "disabled")
+        if status_text:
+            self.lbl_login_status.config(text=status_text)
+
+    def _on_browser_login(self) -> None:
+        if self._browser_running:
+            return
+        username = self.var_user.get().strip()
+        server_id = (self.var_server.get().strip() or "S1").upper()
+        proxy = self.var_proxy.get().strip()
+        cancel_ev = threading.Event()
+        self._browser_cancel = cancel_ev
+        self._set_browser_ui_state(True, "Đang mở trình duyệt...")
+
+        def _status(msg: str) -> None:
+            try:
+                self.after(0, lambda m=msg: self.lbl_login_status.config(text=m))
+            except tk.TclError:
+                pass
+
+        def _work() -> None:
+            try:
+                pdir = browser_profile_dir(username or "quick", server_id, base=self.manager.base_dir)
+                res = login_via_browser(
+                    server_id=server_id,
+                    expected_username=username,
+                    profile_dir=pdir,
+                    proxy=proxy,
+                    cancel_event=cancel_ev,
+                    on_status=_status,
+                )
+                resolved_user = res.session_info.login or username or res.session_info.user_id
+                sess = self.manager.upsert_account(resolved_user, server_id, proxy=proxy)
+                sess.login(cookie=res.cookie_header)
+
+                def _ok() -> None:
+                    self._browser_cancel = None
+                    self._adding_new = False
+                    self.current_session = sess
+                    self._set_browser_ui_state(False, "")
+                    self._refresh_sidebar()
+                    self._show_dashboard_view()
+                    self._on_refresh_all()
+
+                self.after(0, _ok)
+            except BrowserLoginCancelledError as exc:
+                self.after(0, lambda m=str(exc): self._finish_browser_error(m, show_dialog=False))
+            except (TurnstileRequiredError, LoginError, ValueError, OSError) as exc:
+                self.after(0, lambda m=str(exc): self._finish_browser_error(m, show_dialog=True))
+            except Exception as exc:
+                self.after(0, lambda m=f"Lỗi không mong đợi: {exc}": self._finish_browser_error(m, show_dialog=True))
+
+        threading.Thread(target=_work, name="dthienha-gui-browser-login", daemon=True).start()
+
+    def _finish_browser_error(self, message: str, *, show_dialog: bool) -> None:
+        self._browser_cancel = None
+        self._set_browser_ui_state(False, message)
+        if show_dialog:
+            messagebox.showerror("Đăng nhập trình duyệt thất bại", message)
+
+    def _on_browser_cancel(self) -> None:
+        if self._browser_cancel is not None:
+            self._browser_cancel.set()
+            self.lbl_login_status.config(text="Đang hủy đăng nhập trình duyệt...")
+
+    def _on_save_account_only(self) -> None:
+        user = self.var_user.get().strip()
+        if not user:
+            messagebox.showwarning("Thiếu thông tin", "Vui lòng nhập tên tài khoản.")
+            return
+        sess = self.manager.upsert_account(user, self.var_server.get().strip() or "S1", proxy=self.var_proxy.get().strip())
+        self._adding_new = False
+        self.current_session = sess
+        self._refresh_sidebar()
+        self.lbl_login_status.config(text=f"Đã lưu tài khoản {sess.key}.")
+
+    def _on_delete_account(self) -> None:
+        if not self.current_session:
+            return
+        if not messagebox.askyesno("Xác nhận", f"Xóa tài khoản '{self.current_session.key}'?"):
+            return
+        self.manager.remove_account(self.current_session.key)
+        self.current_session = None
+        self._adding_new = True
+        self._refresh_sidebar()
+        self._show_login_view()
 
     def _on_login(self) -> None:
         try:
@@ -259,57 +1633,164 @@ class DThienHaApp(tk.Tk):
                 self.var_server.get().strip() or "S1",
                 proxy=self.var_proxy.get().strip(),
             )
-            info = sess.login(cookie=self.var_cookie.get(), connect_url=self.var_connect.get())
+            sess.login(cookie=self.var_cookie.get(), connect_url=self.var_connect.get())
+            self._adding_new = False
             self.current_session = sess
-            self.lbl_status.config(text=f"Online: {info.login or info.user_id}")
-            self._sync_profile_to_ui()
-            self._on_refresh_state()
+            self._refresh_sidebar()
+            self._show_dashboard_view()
+            self._on_refresh_all()
         except (TurnstileRequiredError, LoginError, ValueError) as exc:
             messagebox.showerror("Đăng nhập thất bại", str(exc))
 
     def _on_logout(self) -> None:
         if self.current_session:
             self.current_session.logout()
-            self.lbl_status.config(text="Chưa đăng nhập")
+            self._current_state = None
+            self._state_by_city.clear()
+            self.var_cookie.set("")
+            self._refresh_sidebar()
+            self._show_login_view()
 
-    def _on_refresh_state(self) -> None:
+    def _clear_logs(self, channel: Optional[str]) -> None:
         if not self.current_session:
             return
-        try:
-            summary = self.current_session.summarize_state()
-            if not self.var_bld_city.get().strip():
-                self.var_bld_city.set(summary["city"]["id"])
-            if not self.var_res_city.get().strip():
-                self.var_res_city.set(summary["city"]["id"])
-        except GatewayError as exc:
-            messagebox.showerror("Lỗi API", str(exc))
+        self.current_session.clear_logs(channel=channel)
+        self._render_logs_now()
 
-    def _start_task(self, task_id: str) -> None:
+    def _write_log_widget(self, widget: scrolledtext.ScrolledText, text: str) -> None:
+        widget.config(state="normal")
+        widget.delete("1.0", tk.END)
+        widget.insert(tk.END, text)
+        widget.see(tk.END)
+        widget.config(state="disabled")
+
+    def _render_logs_now(self) -> None:
         if not self.current_session:
-            messagebox.showwarning("Chưa đăng nhập", "Vui lòng đăng nhập trước.")
             return
+        ch = self.cb_log_channel.get_key() or None
+        logs = self.current_session.get_logs(channel=ch, limit=150)
+        text = "\n".join(f"[{l['ts']}] [{LOG_CHANNEL_LABELS.get(l['channel'], l['channel'])}] {l['message']}" for l in logs)
+        self._write_log_widget(self.txt_logs, text)
+
+        tp_logs = self.current_session.get_logs(channel="thaophat", limit=150)
+        tp_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in tp_logs)
+        self._write_log_widget(self.txt_tp_logs, tp_text)
+
+        bt_logs = self.current_session.get_logs(channel="battle", limit=150)
+        bt_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in bt_logs)
+        self._write_log_widget(self.txt_bt_logs, bt_text)
+
+    def _on_bt_run_selected(self) -> None:
+        self._selected_battle_run_id = self.cb_bt_run.get_key()
+        self._refresh_battle_async()
+
+    def _refresh_battle_async(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        wanted = self._selected_battle_run_id or None
+
+        def _work() -> None:
+            try:
+                data = sess.inspect_battles(run_id=wanted)
+
+                def _ok() -> None:
+                    if self.current_session is not sess:
+                        return
+                    self._render_battle_snapshot(data)
+
+                self.after(0, _ok)
+            except GatewayError:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _render_battle_snapshot(self, data: dict) -> None:
+        self.bt_allies_tree.delete(*self.bt_allies_tree.get_children(""))
+        self.bt_foes_tree.delete(*self.bt_foes_tree.get_children(""))
+        runs = data.get("runs") or []
+        if not runs:
+            self.cb_bt_run.set_options({"": "Chưa có trận"}, selected_key="")
+            self._selected_battle_run_id = ""
+            self.lbl_bt_status.config(text="Chưa có trận")
+            return
+        opts = {
+            str(r["run_id"]): f"{r['camp_title']} · Ải {r['level']} ({r['phase_label']})"
+            for r in runs
+        }
+        sel_data = data.get("selected") or {}
+        active_id = str(sel_data.get("run_id") or runs[0]["run_id"])
+        self._selected_battle_run_id = active_id
+        self.cb_bt_run.set_options(opts, selected_key=active_id)
+        rem = sel_data.get("remaining_seconds")
+        rem_txt = f" · Còn {rem}s" if rem is not None else ""
+        self.lbl_bt_status.config(text=f"Hiệp {sel_data.get('round') or '-'} · {sel_data.get('phase_label', '')}{rem_txt}")
+
+        for a in sel_data.get("allies") or []:
+            self.bt_allies_tree.insert(
+                "",
+                "end",
+                text=str(a.get("title") or a.get("id")),
+                values=(
+                    f"{a.get('troops', 0):,}",
+                    a.get("morale", 0),
+                    a.get("planned_formation_label", "—"),
+                    a.get("tactic_label", "—"),
+                    a.get("target_title", "—"),
+                    a.get("matchup_label", "—"),
+                ),
+            )
+        for f in sel_data.get("foes") or []:
+            self.bt_foes_tree.insert(
+                "",
+                "end",
+                text=str(f.get("title") or f.get("id")),
+                values=(
+                    f"{f.get('troops', 0):,}",
+                    f.get("morale", 0),
+                    f.get("formation_label", "—"),
+                    "Còn sống" if f.get("status") == "ready" else str(f.get("status") or "—"),
+                ),
+            )
+
+    def _on_bt_manual_formation(self) -> None:
+        if not self.current_session or not self._selected_battle_run_id:
+            messagebox.showwarning("Chưa có trận", "Chưa có trận đấu nào được chọn.")
+            return
+        fmt = self.cb_bt_manual_fmt.get_key()
         try:
-            self._save_ui_to_profile()
-            self.current_session.start_task(task_id)
+            self.current_session.manual_change_formation(self._selected_battle_run_id, fmt)
+            self._refresh_battle_async()
         except (ValueError, GatewayError) as exc:
-            messagebox.showerror("Không khởi chạy được", str(exc))
+            messagebox.showerror("Không đổi trận được", str(exc))
 
-    def _stop_task(self, task_id: str) -> None:
-        if self.current_session:
-            self.current_session.stop_task(task_id)
+    def _on_bt_retreat(self) -> None:
+        if not self.current_session or not self._selected_battle_run_id:
+            messagebox.showwarning("Chưa có trận", "Chưa có trận đấu nào được chọn.")
+            return
+        if not messagebox.askyesno("Xác nhận", "Gửi lệnh rút quân cho trận đang xem?"):
+            return
+        try:
+            self.current_session.manual_retreat_battle(self._selected_battle_run_id)
+            self._refresh_battle_async()
+        except GatewayError as exc:
+            messagebox.showerror("Không rút quân được", str(exc))
 
-    def _poll_logs(self) -> None:
-        if self.current_session:
-            logs = self.current_session.get_logs(limit=120)
-            text = "\n".join(f"[{l['ts']}] [{l['channel']}] {l['message']}" for l in logs)
-            self.txt_logs.config(state="normal")
-            self.txt_logs.delete("1.0", tk.END)
-            self.txt_logs.insert(tk.END, text)
-            self.txt_logs.see(tk.END)
-            self.txt_logs.config(state="disabled")
-        self.after(2000, self._poll_logs)
+    def _poll_ui(self) -> None:
+        if self.current_session and self.current_session.logged_in:
+            self._update_toggle_buttons()
+            self._render_logs_now()
+            try:
+                cur_tab = self.notebook.tab(self.notebook.select(), "text")
+                if "Chiến Trường" in cur_tab:
+                    self._refresh_battle_async()
+            except tk.TclError:
+                pass
+        self.after(3000, self._poll_ui)
 
     def _on_close(self) -> None:
+        if self._browser_cancel is not None:
+            self._browser_cancel.set()
         self.manager.stop_all()
         self.destroy()
 

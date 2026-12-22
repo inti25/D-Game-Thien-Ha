@@ -9,19 +9,25 @@ from typing import Optional
 
 import requests
 
+from .accounts import AccountEntry, AccountRegistryStore
 from .auth import (
     LoginError,
     TurnstileRequiredError,
     apply_proxy_to_session,
+    ensure_gameplay_session,
     login_with_connect_token,
     login_with_cookie,
     login_with_credentials,
 )
-from .catalog import BUILDING_LABELS, CAMPAIGN_CATALOG, DEFAULT_BASE_URL, TECH_LABELS
+from .battle import BattleMonitorTask, BattleTacticsConfig
+from .browser_login import login_via_browser
+from .catalog import BUILDING_LABELS, CAMPAIGN_CATALOG, DEFAULT_BASE_URL, TARGET_MODES, TECH_LABELS
 from .engine import AutomationEngine
 from .gateway import DThienHaGateway, GatewayError
 from .military import provision_squads, train_army_morale
+from .paths import browser_profile_dir
 from .profile import BuildingCityConfig, BuildingPlan, ProfileStore, TechPlan
+from .session_store import SessionCookieStore
 from .tasks.building import BuildingTask
 from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
@@ -34,10 +40,37 @@ def _load_json_config(path: Optional[str]) -> dict:
         return json.load(fh)
 
 
+def _save_cli_session(
+    username: str,
+    server_id: str,
+    cookie_header: str,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    proxy: str = "",
+    proxy_user: str = "",
+    proxy_pass: str = "",
+) -> AccountEntry:
+    entry = AccountEntry(
+        username=username,
+        server_id=server_id,
+        proxy=proxy,
+        proxy_user=proxy_user,
+        proxy_pass=proxy_pass,
+        base_url=base_url,
+    )
+    reg_store = AccountRegistryStore()
+    reg = reg_store.load()
+    reg.accounts[entry.canonical_key] = entry
+    reg.last_account = entry.canonical_key
+    reg_store.save(reg)
+    SessionCookieStore().save_cookie(entry.canonical_key, cookie_header)
+    return entry
+
+
 def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway, str, str]:
     base_url = getattr(args, "base_url", None) or cfg.get("base_url") or DEFAULT_BASE_URL
-    server_id = getattr(args, "server", None) or cfg.get("server_id") or "S1"
-    username = getattr(args, "username", None) or cfg.get("username") or ""
+    server_id = (getattr(args, "server", None) or cfg.get("server_id") or "S1").strip().upper()
+    username = (getattr(args, "username", None) or cfg.get("username") or "").strip()
     cookie = getattr(args, "cookie", None) or os.environ.get("DTHIENHA_COOKIE", "") or cfg.get("cookie") or ""
     connect_url = (
         getattr(args, "connect_url", None)
@@ -54,19 +87,78 @@ def _authenticate(args: argparse.Namespace, cfg: dict) -> tuple[DThienHaGateway,
     proxy = getattr(args, "proxy", None) or cfg.get("proxy") or ""
     proxy_user = cfg.get("proxy_user") or ""
     proxy_pass = cfg.get("proxy_pass") or ""
+    force_browser = bool(getattr(args, "browser_login", False))
+    browser_path = getattr(args, "browser_path", None) or cfg.get("browser_path") or None
+    timeout = float(getattr(args, "timeout", None) or 300.0)
 
     sess = requests.Session()
     if proxy:
         apply_proxy_to_session(sess, proxy, proxy_user, proxy_pass)
 
+    if force_browser:
+        pdir = browser_profile_dir(username or "cli", server_id)
+        res = login_via_browser(
+            base_url=base_url,
+            server_id=server_id,
+            expected_username=username,
+            profile_dir=pdir,
+            proxy=proxy,
+            proxy_user=proxy_user,
+            proxy_pass=proxy_pass,
+            browser_path=browser_path,
+            timeout_seconds=timeout,
+            on_status=lambda m: print(m, flush=True),
+        )
+        info = login_with_cookie(sess, res.cookie_header, base_url=base_url, server_id=server_id)
+        resolved_user = info.login or username or info.user_id
+        _save_cli_session(
+            resolved_user,
+            server_id,
+            res.cookie_header,
+            base_url=base_url,
+            proxy=proxy,
+            proxy_user=proxy_user,
+            proxy_pass=proxy_pass,
+        )
+        gw = DThienHaGateway(sess, info.user_id, base_url=base_url)
+        return gw, resolved_user, server_id
+
     if cookie:
         info = login_with_cookie(sess, cookie, base_url=base_url, server_id=server_id)
+        if not info.play:
+            info = ensure_gameplay_session(sess, info, base_url=base_url, server_id=server_id)
     elif connect_url:
         info = login_with_connect_token(sess, connect_url, base_url=base_url, server_id=server_id)
     elif username and password:
         info = login_with_credentials(sess, username, password, server_id=server_id, base_url=base_url)
     else:
-        raise LoginError("Cần cung cấp --cookie, --connect-url, hoặc --username kèm DTHIENHA_PASSWORD.")
+        store = SessionCookieStore()
+        reg = AccountRegistryStore().load()
+        candidate_key = f"{username} @ {server_id}" if username else reg.last_account
+        saved_cookie = store.load_cookie(candidate_key) if candidate_key else ""
+        if saved_cookie:
+            entry = reg.accounts.get(candidate_key)
+            if entry is not None:
+                base_url = getattr(args, "base_url", None) or cfg.get("base_url") or entry.base_url
+                server_id = (getattr(args, "server", None) or cfg.get("server_id") or entry.server_id).upper()
+                username = username or entry.username
+                if not proxy and entry.proxy:
+                    proxy = entry.proxy
+                    apply_proxy_to_session(sess, entry.proxy, entry.proxy_user, entry.proxy_pass)
+            try:
+                info = login_with_cookie(sess, saved_cookie, base_url=base_url, server_id=server_id)
+                if not info.play:
+                    info = ensure_gameplay_session(sess, info, base_url=base_url, server_id=server_id)
+            except LoginError as exc:
+                raise LoginError(
+                    f"Phiên đã lưu cho '{candidate_key}' không còn hợp lệ ({exc}). "
+                    "Hãy chạy `dthienha login` hoặc thêm cờ `--browser-login`."
+                ) from exc
+        else:
+            raise LoginError(
+                "Chưa có phiên đăng nhập. Hãy chạy `dthienha login`, thêm cờ `--browser-login`, "
+                "hoặc cung cấp `--cookie` / `--connect-url`."
+            )
 
     gw = DThienHaGateway(sess, info.user_id, base_url=base_url)
     return gw, (info.login or username or info.user_id), server_id
@@ -80,9 +172,49 @@ def _add_auth_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cookie", default=None, help="Chuỗi Cookie header từ trình duyệt (hoặc DTHIENHA_COOKIE)")
     parser.add_argument("--connect-url", default=None, help="URL /connect#<64-hex> hoặc token 64-hex")
     parser.add_argument("--password", default=None, help="Mật khẩu (chỉ dùng khi không có Turnstile)")
+    parser.add_argument("--browser-login", action="store_true", help="Mở trình duyệt để đăng nhập và tự trích xuất cookie")
+    parser.add_argument("--browser-path", default=None, help="Đường dẫn tùy chọn tới Chrome/Edge executable")
     parser.add_argument("--proxy", default=None, help="Proxy (http/https/socks5)")
     parser.add_argument("--city-id", default=None, help="ID thành mục tiêu")
     parser.add_argument("--interval", type=float, default=None, help="Chu kỳ lặp (giây)")
+
+
+def _cmd_login(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    base_url = args.base_url or cfg.get("base_url") or DEFAULT_BASE_URL
+    server_id = (args.server or cfg.get("server_id") or "S1").strip().upper()
+    username = (args.username or cfg.get("username") or "").strip()
+    proxy = args.proxy or cfg.get("proxy") or ""
+    proxy_user = cfg.get("proxy_user") or ""
+    proxy_pass = cfg.get("proxy_pass") or ""
+    browser_path = args.browser_path or cfg.get("browser_path") or None
+    timeout = float(args.timeout or 300.0)
+
+    pdir = browser_profile_dir(username or "cli", server_id)
+    res = login_via_browser(
+        base_url=base_url,
+        server_id=server_id,
+        expected_username=username,
+        profile_dir=pdir,
+        proxy=proxy,
+        proxy_user=proxy_user,
+        proxy_pass=proxy_pass,
+        browser_path=browser_path,
+        timeout_seconds=timeout,
+        on_status=lambda m: print(m, flush=True),
+    )
+    resolved_user = res.session_info.login or username or res.session_info.user_id
+    entry = _save_cli_session(
+        resolved_user,
+        server_id,
+        res.cookie_header,
+        base_url=base_url,
+        proxy=proxy,
+        proxy_user=proxy_user,
+        proxy_pass=proxy_pass,
+    )
+    print(f"Đã lưu phiên mã hóa cục bộ cho tài khoản: {entry.canonical_key} (id={res.session_info.user_id}).")
+    return 0
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -209,11 +341,40 @@ def _cmd_prepare_armies(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_battle(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    bp = profile.battle
+    tactics_cfg = BattleTacticsConfig(
+        target_mode=args.target_mode or bp.target_mode,
+        auto_counter_formation=False if args.no_counter_formation else bp.auto_counter_formation,
+        formation=args.formation or bp.formation,
+        tactic=args.tactic or bp.tactic,
+        use_advisor_plan=args.advisor_plan if args.advisor_plan is not None else bp.use_advisor_plan,
+        retreat_below=args.retreat_below if args.retreat_below is not None else bp.retreat_below,
+    )
+    city_id = args.city_id or cfg.get("city_id") or profile.thao_phat.city_id
+    task = BattleMonitorTask(
+        gw,
+        tactics_cfg,
+        city_id=city_id,
+        notify=lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True),
+    )
+    if args.once:
+        print("Kết quả:", task.run_step(), flush=True)
+        return 0
+    engine = AutomationEngine(log_cb=lambda _t, m: print(m, flush=True))
+    engine.start("battle", task, interval=args.interval or bp.interval_seconds)
+    return _run_loop(engine, "Giám sát Chiến trường")
+
+
 def _cmd_thao_phat(args: argparse.Namespace) -> int:
     cfg = _load_json_config(args.config)
     gw, username, server_id = _authenticate(args, cfg)
     profile = ProfileStore(username, server_id).load()
     tp = profile.thao_phat
+    bp = profile.battle
     city_id = args.city_id or cfg.get("city_id") or tp.city_id
     army_ids = [a.strip() for a in args.army_ids.split(",") if a.strip()] if args.army_ids else tp.army_ids
     train_goal = args.train_morale if args.train_morale is not None else tp.train_morale_goal
@@ -226,14 +387,15 @@ def _cmd_thao_phat(args: argparse.Namespace) -> int:
         stage_mode=args.stage_mode or tp.stage_mode,
         stage_level=args.stage or tp.stage_level,
         army_ids=army_ids,
-        formation=args.formation or tp.formation,
-        tactic=args.tactic or tp.tactic,
-        retreat_below=args.retreat_below if args.retreat_below is not None else tp.retreat_below,
+        formation=args.formation or bp.formation,
+        tactic=args.tactic or bp.tactic,
+        retreat_below=args.retreat_below if args.retreat_below is not None else bp.retreat_below,
         min_morale=min_morale,
         auto_train_morale=auto_train,
         train_morale_goal=train_goal if train_goal in (0, 60, 80, 100) else 100,
-        auto_counter_formation=(not args.no_counter_formation) if args.no_counter_formation else tp.auto_counter_formation,
-        use_advisor_plan=args.advisor_plan if args.advisor_plan is not None else tp.use_advisor_plan,
+        auto_counter_formation=False if args.no_counter_formation else bp.auto_counter_formation,
+        use_advisor_plan=args.advisor_plan if args.advisor_plan is not None else bp.use_advisor_plan,
+        target_mode=args.target_mode or bp.target_mode,
         auto_recruit=tp.auto_recruit,
         recruit_unit_id=tp.recruit_unit_id,
         recruit_target_count=tp.recruit_target_count,
@@ -274,6 +436,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
 
     tp = profile.thao_phat
+    bp_tactics = profile.battle
     engine.start(
         "thaophat",
         ThaoPhatTask(
@@ -283,9 +446,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             stage_mode=tp.stage_mode,
             stage_level=tp.stage_level,
             army_ids=tp.army_ids,
-            formation=tp.formation,
-            tactic=tp.tactic,
-            retreat_below=tp.retreat_below,
+            formation=bp_tactics.formation,
+            tactic=bp_tactics.tactic,
+            retreat_below=bp_tactics.retreat_below,
+            auto_counter_formation=bp_tactics.auto_counter_formation,
+            use_advisor_plan=bp_tactics.use_advisor_plan,
+            target_mode=bp_tactics.target_mode,
             auto_train_morale=tp.auto_train_morale,
             train_morale_goal=tp.train_morale_goal,
             max_runs=tp.max_runs,
@@ -308,6 +474,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Auto Xây dựng, Nghiên cứu, Thảo phạt cho D-Game: Thiên Hạ (play.dgamethienha.xyz)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_log = sub.add_parser("login", help="Mở trình duyệt đăng nhập và lưu phiên cookie mã hóa cục bộ")
+    p_log.add_argument("--config", help="Đường dẫn file JSON cấu hình")
+    p_log.add_argument("--base-url", default=None, help=f"Địa chỉ game (mặc định {DEFAULT_BASE_URL})")
+    p_log.add_argument("--server", default=None, help="Mã máy chủ (mặc định S1)")
+    p_log.add_argument("--username", default=None, help="Tên tài khoản cần kiểm tra khớp (tùy chọn)")
+    p_log.add_argument("--proxy", default=None, help="Proxy (http/https/socks5)")
+    p_log.add_argument("--timeout", type=float, default=300.0, help="Thời gian chờ tối đa (giây, mặc định 300)")
+    p_log.add_argument("--browser-path", default=None, help="Đường dẫn tùy chọn tới Chrome/Edge executable")
+    p_log.set_defaults(func=_cmd_login)
 
     p_ins = sub.add_parser("inspect", help="Kiểm tra trạng thái thành, công trình, khoa kỹ và Thảo phạt")
     _add_auth_args(p_ins)
@@ -348,10 +524,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--min-morale", type=int, default=None)
     p_tp.add_argument("--train-morale", type=int, default=None, help="Mục tiêu sĩ khí (0|60|80|100)")
     p_tp.add_argument("--no-counter-formation", action="store_true")
+    p_tp.add_argument("--target-mode", choices=list(TARGET_MODES.keys()), default=None, help="Chế độ phân bổ mục tiêu")
     p_tp.add_argument("--advisor-plan", default=None, help="Mưu kế Mưu sĩ: auto|ambush|onslaught|flood|fire|counter")
     p_tp.add_argument("--max-runs", type=int, default=None)
     p_tp.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_tp.set_defaults(func=_cmd_thao_phat)
+
+    p_bt = sub.add_parser("battle", help="Chạy Giám sát Chiến trường tự động cho mọi trận đang diễn ra")
+    _add_auth_args(p_bt)
+    p_bt.add_argument("--target-mode", choices=list(TARGET_MODES.keys()), default=None, help="Chế độ phân bổ mục tiêu")
+    p_bt.add_argument("--formation", default=None)
+    p_bt.add_argument("--tactic", default=None)
+    p_bt.add_argument("--retreat-below", type=int, default=None)
+    p_bt.add_argument("--no-counter-formation", action="store_true")
+    p_bt.add_argument("--advisor-plan", default=None, help="Mưu kế Mưu sĩ: auto|ambush|onslaught|flood|fire|counter")
+    p_bt.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_bt.set_defaults(func=_cmd_battle)
 
     p_run = sub.add_parser("run", help="Chạy đồng thời Xây dựng + Nghiên cứu + Thảo phạt")
     _add_auth_args(p_run)

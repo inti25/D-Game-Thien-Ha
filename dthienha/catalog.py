@@ -165,6 +165,13 @@ CAMPAIGN_CATALOG: dict[str, dict[str, Any]] = {
     "raiders": {"title": "Đổng Trác", "chapter": 1, "max_stage": MAX_CAMPAIGN_STAGE},
     "mountain-bandits": {"title": "Quan Độ", "chapter": 2, "max_stage": MAX_CAMPAIGN_STAGE},
 }
+CAMPAIGN_LABELS: dict[str, str] = {k: v["title"] for k, v in CAMPAIGN_CATALOG.items()}
+
+STAGE_MODES: dict[str, str] = {
+    "auto_next": "Tự tiến ải mới nhất",
+    "repeat_cleared": "Đánh lại ải đã qua",
+    "fixed": "Cố định số ải",
+}
 
 
 def allowed_campaign_stages(cleared: int) -> list[int]:
@@ -185,6 +192,9 @@ FORMATIONS: dict[str, str] = {
 
 # Khắc chế trận hình (theo mô tả `tn` trong play-ANGR2TOV.js):
 # truy > co, cau > hac-duc, co > ngu-lan, hac-duc > truy, ngu-lan > cau
+FORMATION_CYCLE: tuple[str, ...] = ("truy", "co", "ngu-lan", "cau", "hac-duc")
+_FORMATION_INDEX: dict[str, int] = {fmt: idx for idx, fmt in enumerate(FORMATION_CYCLE)}
+
 FORMATION_COUNTER: dict[str, str] = {
     "co": "truy",
     "hac-duc": "cau",
@@ -193,10 +203,74 @@ FORMATION_COUNTER: dict[str, str] = {
     "cau": "ngu-lan",
 }
 
+TARGET_MODES: dict[str, str] = {
+    "spread": "Phân bổ đồng đều",
+    "focus_weakest": "Dồn địch ít quân nhất",
+    "focus_strongest": "Dồn địch đông quân nhất",
+}
+
+BATTLE_PHASE_LABELS: dict[str, str] = {
+    "march": "Đang hành quân",
+    "orders": "Chờ ra lệnh",
+    "play": "Đang giao chiến",
+    "wait": "Đang xử lý hiệp",
+    "return": "Đang rút về",
+    "done": "Đã kết thúc",
+}
+
 
 def counter_formation(foe_formation: str, fallback: str = "truy") -> str:
     """Trả về trận hình khắc chế trận hình của địch."""
     return FORMATION_COUNTER.get(str(foe_formation or ""), fallback)
+
+
+def formation_score(ally_fmt: str, foe_fmt: str) -> float:
+    """Trả hệ số tương khắc 5x5 giữa `ally_fmt` và `foe_fmt` (1.2 khắc -> 0.8 bị khắc)."""
+    a = _FORMATION_INDEX.get(str(ally_fmt or ""))
+    f = _FORMATION_INDEX.get(str(foe_fmt or ""))
+    if a is None or f is None:
+        return 1.0
+    dist = (f - a) % 5
+    return {0: 1.0, 1: 1.2, 2: 0.9, 3: 1.1, 4: 0.8}[dist]
+
+
+def formation_matchup_label(ally_fmt: str, foe_fmt: str) -> str:
+    """Trả nhãn ưu thế tiếng Việt giữa trận hình ta và địch."""
+    if str(ally_fmt or "") not in _FORMATION_INDEX or str(foe_fmt or "") not in _FORMATION_INDEX:
+        return "—"
+    score = formation_score(ally_fmt, foe_fmt)
+    if score >= 1.2:
+        return "✅ Khắc chế"
+    if score >= 1.1:
+        return "↗️ Ưu thế"
+    if score <= 0.8:
+        return "⚠️ Bị khắc"
+    if score <= 0.9:
+        return "↘️ Hơi yếu"
+    return "➖ Hòa"
+
+
+def best_formation_against_pool(
+    weighted_foes: list[tuple[str, float]],
+    fallback: str = "truy",
+) -> str:
+    """Chọn trận hình có tổng điểm tương khắc 5x5 cao nhất trước tập hợp đội địch."""
+    valid = [
+        (str(fmt), max(1.0, float(weight or 0.0)))
+        for fmt, weight in (weighted_foes or [])
+        if str(fmt or "") in _FORMATION_INDEX
+    ]
+    if not valid:
+        return fallback
+    best_fmt = fallback if fallback in _FORMATION_INDEX else FORMATION_CYCLE[0]
+    best_score = -1.0
+    candidates = [best_fmt] + [fmt for fmt in FORMATION_CYCLE if fmt != best_fmt]
+    for cand in candidates:
+        score = sum(formation_score(cand, f_fmt) * w for f_fmt, w in valid)
+        if score > best_score + 1e-9:
+            best_score = score
+            best_fmt = cand
+    return best_fmt
 
 
 ADVISOR_PLANS: dict[str, str] = {
@@ -205,6 +279,11 @@ ADVISOR_PLANS: dict[str, str] = {
     "flood": "Thủy công",
     "fire": "Hỏa tiễn",
     "counter": "Phản kế",
+}
+ADVISOR_PLAN_OPTIONS: dict[str, str] = {
+    "": "Tắt",
+    "auto": "Tự động",
+    **ADVISOR_PLANS,
 }
 ADVISOR_PLAN_HP_COST = 200
 
@@ -221,10 +300,34 @@ SPEED_BUILD_MODES: dict[str, str] = {
     "hour": "Giảm 1 giờ xây dựng",
 }
 
+TRAIN_MORALE_GOALS: dict[str, str] = {
+    "0": "1 lượt (mặc định)",
+    "60": "60 sĩ khí",
+    "80": "80 sĩ khí",
+    "100": "100 sĩ khí",
+}
+
 CIVIC_AID_CATALOG: dict[str, dict[str, Any]] = {
     "alms": {"label": "Phát chẩn", "relief": 5, "gold": 0.5, "grain": 0.0},
     "prayer": {"label": "Cầu phúc", "relief": 10, "gold": 1.0, "grain": 1.0},
     "ceremony": {"label": "Tế thiên", "relief": 20, "gold": 2.5, "grain": 2.5},
+}
+CIVIC_AID_LABELS: dict[str, str] = {k: v["label"] for k, v in CIVIC_AID_CATALOG.items()}
+
+TASK_LABELS: dict[str, str] = {
+    "building": "Xây dựng",
+    "research": "Nghiên cứu",
+    "thaophat": "Thảo phạt",
+    "battle": "Chiến trường",
+}
+
+LOG_CHANNEL_LABELS: dict[str, str] = {
+    "": "Tất cả kênh",
+    "building": "Xây dựng",
+    "research": "Nghiên cứu",
+    "thaophat": "Thảo phạt",
+    "battle": "Chiến trường",
+    "system": "Hệ thống",
 }
 
 
