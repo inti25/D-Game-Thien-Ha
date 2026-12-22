@@ -65,6 +65,17 @@ class ManualTrainMoraleRequest(BaseModel):
     city_id: Optional[str] = None
 
 
+class ArenaJoinRequest(BaseModel):
+    warrior_id: Optional[str] = None
+    scholar_id: Optional[str] = None
+    city_id: Optional[str] = None
+    auto_save_lineup: bool = True
+
+
+class ArenaCityRequest(BaseModel):
+    city_id: Optional[str] = None
+
+
 def create_app(base_dir: Optional[Path] = None) -> FastAPI:
     manager = WorkspaceManager(base_dir=base_dir)
 
@@ -277,6 +288,49 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
                 train_morale_goal=req.train_morale_goal if req is not None else None,
                 city_id=req.city_id if req is not None else None,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.get("/api/accounts/{key}/arena")
+    def get_arena(key: str, city_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return {"arena": sess.inspect_arena(city_id=city_id)}
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/arena/join")
+    def join_arena(key: str, req: Optional[ArenaJoinRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_arena_join(
+                warrior_id=req.warrior_id if req is not None else None,
+                scholar_id=req.scholar_id if req is not None else None,
+                city_id=req.city_id if req is not None else None,
+                auto_save_lineup=req.auto_save_lineup if req is not None else True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/arena/save")
+    def save_arena_lineup(key: str, req: Optional[ArenaCityRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_arena_save_lineup(city_id=req.city_id if req is not None else None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/arena/withdraw")
+    def withdraw_arena(key: str, req: Optional[ArenaCityRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_arena_withdraw(city_id=req.city_id if req is not None else None)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except GatewayError as exc:

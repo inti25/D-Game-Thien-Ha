@@ -11,6 +11,7 @@ import uuid
 import requests
 
 from .accounts import AccountEntry, AccountRegistry, AccountRegistryStore
+from .arena import ArenaTask, lineups_equal, summarize_arena_state
 from .auth import (
     LoginError,
     SessionInfo,
@@ -36,6 +37,19 @@ from .battle import (
 from .browser_login import BrowserLoginCancelledError, BrowserLoginResult, login_via_browser
 from .catalog import (
     ADVISOR_PLAN_OPTIONS,
+    ARENA_ADVISOR_PLANS,
+    ARENA_DEFAULT_PLAN_OPTIONS,
+    ARENA_FORMATIONS,
+    ARENA_GEARS,
+    ARENA_LIVE_STATUS_LABELS,
+    ARENA_MAIN_GEAR_TYPE,
+    ARENA_MAX_PLAYERS,
+    ARENA_MAX_ROUNDS,
+    ARENA_MAX_TROOPS,
+    ARENA_PHASE_LABELS,
+    ARENA_SESSIONS,
+    ARENA_TACTICS,
+    ARENA_TROOP_KINDS,
     BATTLE_PHASE_LABELS,
     BUILDING_LABELS,
     CAMPAIGN_CATALOG,
@@ -71,7 +85,7 @@ from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
-TASK_IDS = ("building", "research", "thaophat", "battle")
+TASK_IDS = ("building", "research", "thaophat", "battle", "arena")
 
 
 @dataclass
@@ -587,6 +601,15 @@ class AccountSession:
             )
             return self.engine.start("battle", task_bt, interval=self.profile.battle.interval_seconds)
 
+        if task_id == "arena":
+            task_ar = ArenaTask(
+                self.gateway,
+                lambda: self.profile.arena,
+                order_guard=self.order_guard,
+                notify=lambda m: self._append_log("arena", m),
+            )
+            return self.engine.start("arena", task_ar, interval=self.profile.arena.interval_seconds)
+
         tp = self.profile.thao_phat
         bp_tactics = self.profile.battle
         task_tp = ThaoPhatTask(
@@ -682,6 +705,124 @@ class AccountSession:
             "goal": goal,
             "state": self.summarize_state(city_id=cid or None),
         }
+
+    def inspect_arena(self, *, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đọc trạng thái Lôi Đài & danh sách Võ tướng / Quan văn nhàn rỗi tại thành."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi đọc trạng thái Lôi Đài.")
+        cid = (city_id if city_id is not None else self.profile.arena.city_id).strip() or None
+        raw = self.gateway.get_arena(history="podium", city_id=cid)
+        return summarize_arena_state(raw, self.profile.arena)
+
+    def manual_arena_join(
+        self,
+        *,
+        warrior_id: Optional[str] = None,
+        scholar_id: Optional[str] = None,
+        city_id: Optional[str] = None,
+        auto_save_lineup: bool = True,
+    ) -> dict[str, Any]:
+        """Đăng ký thủ công Lôi Đài bằng cặp Võ tướng & Quan văn đã chọn."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi đăng ký Lôi Đài.")
+        prof = self.profile.arena
+        cid = (city_id if city_id is not None else prof.city_id).strip() or None
+        wid = str(warrior_id if warrior_id is not None else prof.warrior_id).strip()
+        sid = str(scholar_id if scholar_id is not None else prof.scholar_id).strip()
+        if not wid or not sid:
+            raise ValueError("Vui lòng chọn đủ cả Võ tướng và Quan văn.")
+
+        arena = self.gateway.get_arena(history="podium", city_id=cid)
+        if arena.get("phase") != "open" or arena.get("cancelled"):
+            raise ValueError("Hiện không trong thời gian mở đăng ký Lôi Đài.")
+        if isinstance(arena.get("mine"), dict):
+            raise ValueError("Bạn đã đăng ký giải Lôi Đài này rồi.")
+        if int(arena.get("count") or 0) >= ARENA_MAX_PLAYERS:
+            raise ValueError(f"Lôi Đài đã đủ {ARENA_MAX_PLAYERS} Thành chủ.")
+
+        officers = [o for o in (arena.get("officers") or []) if isinstance(o, dict)]
+        w_obj = next((o for o in officers if str(o.get("id") or "") == wid and o.get("kind") == "Võ"), None)
+        s_obj = next((o for o in officers if str(o.get("id") or "") == sid and o.get("kind") == "Văn"), None)
+        if w_obj is None:
+            raise ValueError("Võ tướng đã chọn không nhàn rỗi tại thành.")
+        if s_obj is None:
+            raise ValueError("Quan văn đã chọn không nhàn rỗi tại thành.")
+
+        lineup = prof.to_server_lineup() if auto_save_lineup else None
+        start_ms = int(arena.get("start") or 0)
+        joined = self.gateway.arena_action(
+            "join",
+            start=start_ms,
+            payload={"warrior": wid, "scholar": sid},
+            city_id=cid,
+        )
+        w_name = str(w_obj.get("title") or wid)
+        s_name = str(s_obj.get("title") or sid)
+        prof.warrior_id = wid
+        prof.warrior_name = w_name
+        prof.scholar_id = sid
+        prof.scholar_name = s_name
+        if cid:
+            prof.city_id = cid
+        self.save_profile()
+        self._append_log("arena", f"📝 Đã đăng ký Lôi Đài: {w_name} + {s_name}.")
+
+        final_arena = joined if isinstance(joined, dict) else arena
+        mine = final_arena.get("mine") if isinstance(final_arena.get("mine"), dict) else None
+        if auto_save_lineup and lineup is not None and mine is not None and not lineups_equal(lineup, mine.get("lineup")):
+            final_arena = self.gateway.arena_action(
+                "save",
+                start=start_ms,
+                revision=int(mine.get("revision") or 0),
+                payload={"lineup": lineup},
+                city_id=cid,
+            )
+            self._append_log("arena", f"💾 Đã lưu biên chế Lôi Đài ({prof.total_troops():,} quân).")
+        return {"arena": summarize_arena_state(final_arena, prof)}
+
+    def manual_arena_save_lineup(self, *, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Lưu thủ công biên chế quân đội & quân giới lên Lôi Đài."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi lưu biên chế Lôi Đài.")
+        prof = self.profile.arena
+        cid = (city_id if city_id is not None else prof.city_id).strip() or None
+        lineup = prof.to_server_lineup()
+        arena = self.gateway.get_arena(history="podium", city_id=cid)
+        if arena.get("phase") != "open" or arena.get("cancelled"):
+            raise ValueError("Đã hết thời gian chỉnh sửa biên chế Lôi Đài.")
+        mine = arena.get("mine") if isinstance(arena.get("mine"), dict) else None
+        if mine is None:
+            raise ValueError("Cần đăng ký Lôi Đài trước khi lưu biên chế.")
+        updated = self.gateway.arena_action(
+            "save",
+            start=int(arena.get("start") or 0),
+            revision=int(mine.get("revision") or 0),
+            payload={"lineup": lineup},
+            city_id=cid,
+        )
+        self._append_log("arena", f"💾 Đã lưu biên chế Lôi Đài ({prof.total_troops():,} quân).")
+        return {"arena": summarize_arena_state(updated, prof)}
+
+    def manual_arena_withdraw(self, *, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Rút đăng ký Lôi Đài thủ công trước giờ chốt."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi rút đăng ký Lôi Đài.")
+        prof = self.profile.arena
+        cid = (city_id if city_id is not None else prof.city_id).strip() or None
+        arena = self.gateway.get_arena(history="podium", city_id=cid)
+        if arena.get("phase") != "open" or arena.get("cancelled"):
+            raise ValueError("Hiện không thể rút đăng ký Lôi Đài.")
+        mine = arena.get("mine") if isinstance(arena.get("mine"), dict) else None
+        if mine is None:
+            raise ValueError("Bạn chưa đăng ký giải Lôi Đài này.")
+        updated = self.gateway.arena_action(
+            "withdraw",
+            start=int(arena.get("start") or 0),
+            revision=int(mine.get("revision") or 0),
+            city_id=cid,
+        )
+        self._append_log("arena", "🚪 Đã rút đăng ký Lôi Đài.")
+        return {"arena": summarize_arena_state(updated, prof)}
 
     def inspect_battles(self, run_id: Optional[str] = None) -> dict[str, Any]:
         """Đọc danh sách các trận đang diễn ra & snapshot chi tiết của trận được chọn."""
@@ -1024,6 +1165,19 @@ class WorkspaceManager:
             "train_morale_goals": TRAIN_MORALE_GOALS,
             "target_modes": TARGET_MODES,
             "battle_phases": BATTLE_PHASE_LABELS,
+            "arena_max_troops": ARENA_MAX_TROOPS,
+            "arena_max_players": ARENA_MAX_PLAYERS,
+            "arena_max_rounds": ARENA_MAX_ROUNDS,
+            "arena_troop_kinds": ARENA_TROOP_KINDS,
+            "arena_main_gear_type": ARENA_MAIN_GEAR_TYPE,
+            "arena_gears": ARENA_GEARS,
+            "arena_formations": ARENA_FORMATIONS,
+            "arena_tactics": ARENA_TACTICS,
+            "arena_default_plans": ARENA_DEFAULT_PLAN_OPTIONS,
+            "arena_advisor_plans": ARENA_ADVISOR_PLANS,
+            "arena_sessions": ARENA_SESSIONS,
+            "arena_phases": ARENA_PHASE_LABELS,
+            "arena_live_statuses": ARENA_LIVE_STATUS_LABELS,
             "tasks": TASK_LABELS,
             "log_channels": LOG_CHANNEL_LABELS,
         }

@@ -5,7 +5,22 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from .catalog import BUILDING_LABELS, MAX_CAMPAIGN_STAGE, MAX_TECH_LEVEL, TECH_LABELS
+from .catalog import (
+    ARENA_ADVISOR_PLANS,
+    ARENA_CORE_GEAR_ID,
+    ARENA_DEFAULT_PLAN_OPTIONS,
+    ARENA_FORMATIONS,
+    ARENA_GEARS,
+    ARENA_MAIN_GEAR_TYPE,
+    ARENA_MAX_TROOPS,
+    ARENA_SESSIONS,
+    ARENA_TACTICS,
+    ARENA_TROOP_KINDS,
+    BUILDING_LABELS,
+    MAX_CAMPAIGN_STAGE,
+    MAX_TECH_LEVEL,
+    TECH_LABELS,
+)
 from .paths import atomic_write_text, profile_path
 
 PROFILE_SCHEMA_VERSION = 1
@@ -427,6 +442,178 @@ class BattleProfile:
         )
 
 
+def _default_arena_groups() -> list["ArenaGroupConfig"]:
+    return [
+        ArenaGroupConfig(kind=k, count=(ARENA_MAX_TROOPS if k == "infantry" else 0))
+        for k in ARENA_TROOP_KINDS
+    ]
+
+
+@dataclass
+class ArenaGroupConfig:
+    kind: str
+    count: int = 0
+    gear: list[Optional[str]] = field(default_factory=lambda: [None, None, None])
+
+    def __post_init__(self) -> None:
+        if self.kind not in ARENA_TROOP_KINDS:
+            raise ValueError(f"Binh chủng Lôi Đài không hợp lệ: {self.kind}")
+        self.count = _to_int(self.count, 0, min_val=0, max_val=ARENA_MAX_TROOPS)
+        if self.kind == "siege":
+            self.gear = [ARENA_CORE_GEAR_ID, None, None]
+            return
+        raw = list(self.gear or [])[:3]
+        while len(raw) < 3:
+            raw.append(None)
+        normalized: list[Optional[str]] = []
+        main_type = ARENA_MAIN_GEAR_TYPE[self.kind]
+        for idx, g in enumerate(raw):
+            gid = str(g).strip() if g else ""
+            if not gid or gid not in ARENA_GEARS:
+                normalized.append(None)
+                continue
+            if idx == 0 and ARENA_GEARS[gid]["type"] != main_type:
+                normalized.append(None)
+                continue
+            normalized.append(gid)
+        self.gear = normalized
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": self.kind, "count": self.count, "gear": list(self.gear)}
+
+    @classmethod
+    def from_dict(cls, data: Any, fallback_kind: str = "infantry") -> "ArenaGroupConfig":
+        if not isinstance(data, dict):
+            return cls(kind=fallback_kind)
+        kind = str(data.get("kind") or fallback_kind)
+        if kind not in ARENA_TROOP_KINDS:
+            kind = fallback_kind
+        raw_gear = data.get("gear") if isinstance(data.get("gear"), list) else [None, None, None]
+        return cls(
+            kind=kind,
+            count=_to_int(data.get("count"), 0, min_val=0, max_val=ARENA_MAX_TROOPS),
+            gear=raw_gear,
+        )
+
+
+@dataclass
+class ArenaProfile:
+    city_id: str = ""
+    warrior_id: str = ""
+    warrior_name: str = ""
+    scholar_id: str = ""
+    scholar_name: str = ""
+    auto_register: bool = True
+    session_filter: str = "all"  # all | morning | evening
+    auto_counter_formation: bool = True
+    formation: str = "truy"
+    tactic: str = "assault"
+    default_plan: str = ""
+    use_advisor_plan: str = "auto"
+    groups: list[ArenaGroupConfig] = field(default_factory=_default_arena_groups)
+    interval_seconds: float = 15.0
+
+    def __post_init__(self) -> None:
+        self.city_id = str(self.city_id or "").strip()
+        self.warrior_id = str(self.warrior_id or "").strip()
+        self.warrior_name = str(self.warrior_name or "").strip()
+        self.scholar_id = str(self.scholar_id or "").strip()
+        self.scholar_name = str(self.scholar_name or "").strip()
+        self.auto_register = bool(self.auto_register)
+        if self.session_filter not in ARENA_SESSIONS:
+            self.session_filter = "all"
+        self.auto_counter_formation = bool(self.auto_counter_formation)
+        if self.formation not in ARENA_FORMATIONS:
+            self.formation = "truy"
+        if self.tactic not in ARENA_TACTICS:
+            self.tactic = "assault"
+        if self.default_plan not in ARENA_DEFAULT_PLAN_OPTIONS:
+            self.default_plan = ""
+        if self.use_advisor_plan not in ARENA_ADVISOR_PLANS:
+            self.use_advisor_plan = "auto"
+        by_kind: dict[str, ArenaGroupConfig] = {}
+        for item in self.groups or []:
+            if isinstance(item, ArenaGroupConfig):
+                cfg = item
+            elif isinstance(item, dict):
+                cfg = ArenaGroupConfig.from_dict(item)
+            else:
+                continue
+            by_kind[cfg.kind] = cfg
+        self.groups = [by_kind.get(k) or ArenaGroupConfig(kind=k, count=0) for k in ARENA_TROOP_KINDS]
+        self.interval_seconds = _to_float(self.interval_seconds, 15.0, min_val=2.0, max_val=300.0)
+
+    def total_troops(self) -> int:
+        return sum(max(0, int(g.count)) for g in self.groups)
+
+    def to_server_lineup(self) -> dict[str, Any]:
+        total = self.total_troops()
+        if total <= 0:
+            raise ValueError("Biên chế Lôi Đài cần ít nhất 1 quân.")
+        if total > ARENA_MAX_TROOPS:
+            raise ValueError(f"Biên chế Lôi Đài vượt giới hạn {ARENA_MAX_TROOPS:,} quân (hiện có {total:,}).")
+        active_groups = [
+            {
+                "kind": g.kind,
+                "count": int(g.count),
+                "gear": ([ARENA_CORE_GEAR_ID, None, None] if g.kind == "siege" else list(g.gear)),
+            }
+            for g in self.groups
+            if int(g.count) > 0
+        ]
+        return {
+            "formation": self.formation,
+            "tactic": self.tactic,
+            "defaultPlan": self.default_plan,
+            "groups": active_groups,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "city_id": self.city_id,
+            "warrior_id": self.warrior_id,
+            "warrior_name": self.warrior_name,
+            "scholar_id": self.scholar_id,
+            "scholar_name": self.scholar_name,
+            "auto_register": self.auto_register,
+            "session_filter": self.session_filter,
+            "auto_counter_formation": self.auto_counter_formation,
+            "formation": self.formation,
+            "tactic": self.tactic,
+            "default_plan": self.default_plan,
+            "use_advisor_plan": self.use_advisor_plan,
+            "groups": [g.to_dict() for g in self.groups],
+            "interval_seconds": self.interval_seconds,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ArenaProfile":
+        if not isinstance(data, dict):
+            return cls()
+        raw_groups = data.get("groups")
+        groups: list[ArenaGroupConfig]
+        if isinstance(raw_groups, list) and raw_groups:
+            groups = [ArenaGroupConfig.from_dict(g) for g in raw_groups if isinstance(g, dict)]
+        else:
+            groups = _default_arena_groups()
+        return cls(
+            city_id=str(data.get("city_id") or ""),
+            warrior_id=str(data.get("warrior_id") or ""),
+            warrior_name=str(data.get("warrior_name") or ""),
+            scholar_id=str(data.get("scholar_id") or ""),
+            scholar_name=str(data.get("scholar_name") or ""),
+            auto_register=bool(data.get("auto_register", True)),
+            session_filter=str(data.get("session_filter") or "all"),
+            auto_counter_formation=bool(data.get("auto_counter_formation", True)),
+            formation=str(data.get("formation") or "truy"),
+            tactic=str(data.get("tactic") or "assault"),
+            default_plan=str(data.get("default_plan") or ""),
+            use_advisor_plan=str(data.get("use_advisor_plan") if data.get("use_advisor_plan") is not None else "auto"),
+            groups=groups,
+            interval_seconds=_to_float(data.get("interval_seconds"), 15.0, min_val=2.0, max_val=300.0),
+        )
+
+
 @dataclass
 class Profile:
     version: int = PROFILE_SCHEMA_VERSION
@@ -436,6 +623,7 @@ class Profile:
     research: ResearchProfile = field(default_factory=ResearchProfile)
     thao_phat: ThaoPhatProfile = field(default_factory=ThaoPhatProfile)
     battle: BattleProfile = field(default_factory=BattleProfile)
+    arena: ArenaProfile = field(default_factory=ArenaProfile)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -446,6 +634,7 @@ class Profile:
             "research": self.research.to_dict(),
             "thao_phat": self.thao_phat.to_dict(),
             "battle": self.battle.to_dict(),
+            "arena": self.arena.to_dict(),
         }
 
     @classmethod
@@ -461,6 +650,7 @@ class Profile:
             research=ResearchProfile.from_dict(data.get("research")),
             thao_phat=ThaoPhatProfile.from_dict(tp_raw),
             battle=BattleProfile.from_dict(data.get("battle"), fallback_thao_phat=tp_raw if isinstance(tp_raw, dict) else None),
+            arena=ArenaProfile.from_dict(data.get("arena")),
         )
 
 

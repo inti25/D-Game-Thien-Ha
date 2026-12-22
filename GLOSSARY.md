@@ -83,3 +83,15 @@ _Avoid_: Focus fire config, target rule
 **Ưu thế Trận hình**:
 Mức tương khắc giữa **Trận hình** của đạo quân phe ta và đạo địch mục tiêu trên vòng khắc chế 5 chiều (*Khắc chế*, *Ưu thế*, *Hòa*, *Hơi yếu*, *Bị khắc*).
 _Avoid_: Formation bonus, hệ số trận
+
+**Lôi Đài**:
+Giải đấu PvP loại trực tiếp 1v1 diễn ra 2 lần mỗi ngày (11:00 và 20:00, tối đa 32 Thành chủ, mỗi trận tối đa 10 hiệp), nơi người chơi đăng ký một cặp Võ tướng và Quan văn cùng **Biên chế Lôi Đài**.
+_Avoid_: Arena, giải đấu, võ đài
+
+**Biên chế Lôi Đài**:
+Cấu hình phân bổ tối đa 10.000 quân cho 4 binh chủng, 3 ô **Quân giới** bậc 5 miễn phí theo từng binh chủng cùng **Trận hình**, **Lệnh chiến thuật** và **Mưu kế Mưu sĩ** mặc định dùng riêng trong **Lôi Đài**.
+_Avoid_: Arena lineup, đội hình tạm
+
+**Quân giới**:
+Trang bị chiến đấu gắn cho từng binh chủng trong **Biên chế Lôi Đài** (*Kim Lân Trọng Giáp*, *Bộ Binh Khí Kim Long*, *Xích Thố*, *Lõi Công thành xa*), gồm 1 ô Chính đúng chủng loại và 2 ô Phụ tùy chọn.
+_Avoid_: Gear, item, equipment

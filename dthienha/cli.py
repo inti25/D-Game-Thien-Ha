@@ -19,6 +19,7 @@ from .auth import (
     login_with_cookie,
     login_with_credentials,
 )
+from .arena import ArenaTask
 from .battle import BattleMonitorTask, BattleTacticsConfig
 from .browser_login import login_via_browser
 from .catalog import BUILDING_LABELS, CAMPAIGN_CATALOG, DEFAULT_BASE_URL, TARGET_MODES, TECH_LABELS
@@ -410,6 +411,30 @@ def _cmd_thao_phat(args: argparse.Namespace) -> int:
     return _run_loop(engine, "Thảo phạt")
 
 
+def _cmd_arena(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    ap = profile.arena
+    if args.city_id:
+        ap.city_id = args.city_id
+    if args.session:
+        ap.session_filter = args.session
+    if args.no_auto_register:
+        ap.auto_register = False
+    task = ArenaTask(
+        gw,
+        ap,
+        notify=lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True),
+    )
+    if args.once:
+        print("Kết quả:", task.run_step(), flush=True)
+        return 0
+    engine = AutomationEngine(log_cb=lambda _t, m: print(m, flush=True))
+    engine.start("arena", task, interval=args.interval or ap.interval_seconds)
+    return _run_loop(engine, "Lôi Đài")
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     cfg = _load_json_config(args.config)
     gw, username, server_id = _authenticate(args, cfg)
@@ -541,6 +566,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--advisor-plan", default=None, help="Mưu kế Mưu sĩ: auto|ambush|onslaught|flood|fire|counter")
     p_bt.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_bt.set_defaults(func=_cmd_battle)
+
+    p_ar = sub.add_parser("arena", help="Chạy tự động đăng ký, lưu biên chế và giám sát Lôi Đài")
+    _add_auth_args(p_ar)
+    p_ar.add_argument("--session", choices=["all", "morning", "evening"], default=None, help="Khung giờ Lôi Đài")
+    p_ar.add_argument("--no-auto-register", action="store_true", help="Không tự đăng ký / lưu biên chế, chỉ giám sát trận")
+    p_ar.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_ar.set_defaults(func=_cmd_arena)
 
     p_run = sub.add_parser("run", help="Chạy đồng thời Xây dựng + Nghiên cứu + Thảo phạt")
     _add_auth_args(p_run)

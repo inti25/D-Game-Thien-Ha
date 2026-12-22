@@ -59,7 +59,7 @@ def test_profile_store_roundtrip(tmp_path):
 
 def test_cli_parser_subcommands():
     parser = cli.build_parser()
-    for cmd in ("login", "inspect", "build", "research", "thao-phat", "run", "web"):
+    for cmd in ("login", "inspect", "build", "research", "thao-phat", "battle", "arena", "run", "web"):
         args = parser.parse_args([cmd])
         assert args.command == cmd
     args_bl = parser.parse_args(["inspect", "--browser-login"])
@@ -367,6 +367,7 @@ def test_web_api_sync_export_clear_logs_and_no_global_start_all(tmp_path):
     assert "btn-stop-all" not in html
     assert "Nội Chính &amp; Nghiên Cứu" in html
     assert "Thảo Phạt" in html
+    assert "Lôi Đài" in html
     assert 'class="tab-btn hidden" data-tab="overview" type="button" hidden' in html
     assert "Nhật ký" in html
 
@@ -687,6 +688,102 @@ def test_web_api_manual_train_morale_and_min_morale_profile(tmp_path):
     assert ok_one.status_code == 200
     assert len(ok_one.json()["started"]) == 1
     assert calls[-1] == ("train-army", "a1", "1~0~1~0")
+
+
+def test_web_api_arena_lifecycle_and_profile(tmp_path):
+    app = create_app(base_dir=tmp_path)
+    client = TestClient(app)
+
+    catalogs = client.get("/api/catalogs").json()
+    assert "arena" in catalogs["tasks"]
+    assert "arena" in catalogs["log_channels"]
+    assert "arena_gears" in catalogs
+
+    acc = client.post("/api/accounts", json={"username": "quilia", "server_id": "S1"}).json()["account"]
+    key = acc["key"]
+    enc = quote(key, safe="")
+    sess = app.state.manager.get_session(key)
+    sess.logged_in = True
+
+    arena_state = {
+        "phase": "open",
+        "start": 1797944400000,
+        "open": 1797926400000,
+        "close": 1797943800000,
+        "now": 1797930000000,
+        "count": 3,
+        "cancelled": False,
+        "mine": None,
+        "officers": [
+            {"id": "w1", "title": "Triệu Vân", "kind": "Võ", "level": 45, "quality": 5, "hp": 1200},
+            {"id": "s1", "title": "Chu Du", "kind": "Văn", "level": 42, "quality": 5, "hp": 900},
+        ],
+    }
+
+    class _FakeArenaGW:
+        def get_arena(self, *, history="podium", city_id=None):
+            return arena_state
+
+        def arena_action(self, action, *, start, payload=None, revision=None, city_id=None, command=None):
+            nonlocal arena_state
+            if action == "join":
+                arena_state = {
+                    **arena_state,
+                    "count": arena_state["count"] + 1,
+                    "mine": {
+                        "id": "e1",
+                        "revision": 1,
+                        "commander": {"id": payload["warrior"], "title": "Triệu Vân"},
+                        "advisor": {"id": payload["scholar"], "title": "Chu Du"},
+                        "lineup": {
+                            "formation": "truy",
+                            "tactic": "balanced",
+                            "defaultPlan": "",
+                            "groups": [{"kind": "infantry", "count": 10000, "gear": [None, None, None]}],
+                        },
+                    },
+                }
+            elif action == "save":
+                arena_state = {
+                    **arena_state,
+                    "mine": {**arena_state["mine"], "revision": int(revision or 0) + 1, "lineup": payload["lineup"]},
+                }
+            elif action == "withdraw":
+                arena_state = {**arena_state, "mine": None, "count": max(0, arena_state["count"] - 1)}
+            return arena_state
+
+    sess.gateway = _FakeArenaGW()
+
+    prof = client.get(f"/api/accounts/{enc}/profile").json()["profile"]
+    prof["arena"]["warrior_id"] = "w1"
+    prof["arena"]["scholar_id"] = "s1"
+    prof["arena"]["formation"] = "ngu-lan"
+    prof["arena"]["tactic"] = "duel"
+    prof["arena"]["groups"] = [
+        {"kind": "infantry", "count": 6000, "gear": ["gear:armor:5", "gear:mount:5", None]},
+        {"kind": "archery", "count": 4000, "gear": ["gear:weapon:5", None, None]},
+    ]
+    put = client.put(f"/api/accounts/{enc}/profile", json=prof)
+    assert put.status_code == 200
+    assert put.json()["profile"]["arena"]["formation"] == "ngu-lan"
+
+    g = client.get(f"/api/accounts/{enc}/arena")
+    assert g.status_code == 200
+    assert len(g.json()["arena"]["warriors"]) == 1
+    assert len(g.json()["arena"]["scholars"]) == 1
+
+    j = client.post(f"/api/accounts/{enc}/arena/join", json={"warrior_id": "w1", "scholar_id": "s1"})
+    assert j.status_code == 200
+    assert j.json()["arena"]["registered"] is True
+    assert j.json()["arena"]["mine"]["lineup_synced"] is True
+
+    s = client.post(f"/api/accounts/{enc}/arena/save", json={})
+    assert s.status_code == 200
+    assert s.json()["arena"]["mine"]["revision"] == 3
+
+    w = client.post(f"/api/accounts/{enc}/arena/withdraw", json={})
+    assert w.status_code == 200
+    assert w.json()["arena"]["registered"] is False
 
 
 

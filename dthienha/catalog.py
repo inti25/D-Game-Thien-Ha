@@ -314,11 +314,80 @@ CIVIC_AID_CATALOG: dict[str, dict[str, Any]] = {
 }
 CIVIC_AID_LABELS: dict[str, str] = {k: v["label"] for k, v in CIVIC_AID_CATALOG.items()}
 
+ARENA_MAX_TROOPS = 10000
+ARENA_MAX_PLAYERS = 32
+ARENA_MAX_ROUNDS = 10
+ARENA_DUEL_HP_COST = 500
+ARENA_CORE_GEAR_ID = "gear:core:1"
+
+ARENA_TROOP_KINDS: dict[str, str] = {
+    "infantry": "Bộ binh",
+    "archery": "Cung thủ",
+    "cavalry": "Kỵ binh",
+    "siege": "Công thành xa",
+}
+
+ARENA_MAIN_GEAR_TYPE: dict[str, str] = {
+    "infantry": "armor",
+    "archery": "weapon",
+    "cavalry": "mount",
+    "siege": "core",
+}
+
+ARENA_GEARS: dict[str, dict[str, str]] = {
+    "gear:armor:5": {"id": "gear:armor:5", "type": "armor", "label": "Kim Lân Trọng Giáp"},
+    "gear:weapon:5": {"id": "gear:weapon:5", "type": "weapon", "label": "Bộ Binh Khí Kim Long"},
+    "gear:mount:5": {"id": "gear:mount:5", "type": "mount", "label": "Xích Thố"},
+}
+
+ARENA_FORMATIONS: dict[str, str] = {k: FORMATIONS[k] for k in FORMATION_CYCLE}
+
+ARENA_TACTICS: dict[str, str] = {
+    "balanced": "Đánh thường",
+    "assault": "Mãnh kích",
+    "guard": "Cố thủ",
+    "duel": "Đơn đấu",
+}
+
+ARENA_DEFAULT_PLAN_OPTIONS: dict[str, str] = {
+    "": "Không dùng",
+    **ADVISOR_PLANS,
+}
+
+ARENA_ADVISOR_PLANS: dict[str, str] = {
+    "": "Không dùng",
+    "auto": "Tự động (Hiệp 1 Thủy công → Đột kích/Mãnh công)",
+    **ADVISOR_PLANS,
+}
+
+ARENA_SESSIONS: dict[str, str] = {
+    "all": "Tất cả (11:00 & 20:00)",
+    "morning": "Chỉ giải sáng (11:00)",
+    "evening": "Chỉ giải tối (20:00)",
+}
+
+ARENA_PHASE_LABELS: dict[str, str] = {
+    "waiting": "Chờ mở đăng ký",
+    "open": "Đang mở đăng ký",
+    "locked": "Đã chốt sổ / Sắp đấu",
+}
+
+ARENA_LIVE_STATUS_LABELS: dict[str, str] = {
+    "fight": "Đang thi đấu",
+    "bye": "Miễn đấu vòng này",
+    "win": "Thắng trận",
+    "bronze": "Chờ tranh hạng ba",
+    "loss": "Đã dừng bước",
+    "out": "Đã dừng bước",
+    "watch": "Giải đang diễn ra",
+}
+
 TASK_LABELS: dict[str, str] = {
     "building": "Xây dựng",
     "research": "Nghiên cứu",
     "thaophat": "Thảo phạt",
     "battle": "Chiến trường",
+    "arena": "Lôi đài",
 }
 
 LOG_CHANNEL_LABELS: dict[str, str] = {
@@ -327,6 +396,7 @@ LOG_CHANNEL_LABELS: dict[str, str] = {
     "research": "Nghiên cứu",
     "thaophat": "Thảo phạt",
     "battle": "Chiến trường",
+    "arena": "Lôi đài",
     "system": "Hệ thống",
 }
 

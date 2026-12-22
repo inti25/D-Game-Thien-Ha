@@ -10,6 +10,15 @@ from .auth import LoginError, TurnstileRequiredError
 from .browser_login import BrowserLoginCancelledError, login_via_browser
 from .catalog import (
     ADVISOR_PLAN_OPTIONS,
+    ARENA_ADVISOR_PLANS,
+    ARENA_DEFAULT_PLAN_OPTIONS,
+    ARENA_FORMATIONS,
+    ARENA_GEARS,
+    ARENA_MAIN_GEAR_TYPE,
+    ARENA_MAX_TROOPS,
+    ARENA_SESSIONS,
+    ARENA_TACTICS,
+    ARENA_TROOP_KINDS,
     BUILDING_LABELS,
     CAMPAIGN_LABELS,
     CIVIC_AID_LABELS,
@@ -356,6 +365,7 @@ class DThienHaApp(tk.Tk):
         self._build_tab_internal(self.notebook)
         self._build_tab_thaophat(self.notebook)
         self._build_tab_battle(self.notebook)
+        self._build_tab_arena(self.notebook)
         self._build_tab_overview(self.notebook)
         self._build_tab_logs(self.notebook)
 
@@ -732,6 +742,119 @@ class DThienHaApp(tk.Tk):
         self.txt_bt_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
     # -----------------------------------------------------------------------
+    # TAB: LÔI ĐÀI
+    # -----------------------------------------------------------------------
+    def _build_tab_arena(self, nb: ttk.Notebook) -> None:
+        tab = tk.Frame(nb, bg=BG)
+        nb.add(tab, text="🏟️ Lôi Đài")
+
+        self._arena_data: Optional[dict] = None
+        self.var_ar_auto_reg = tk.BooleanVar(value=True)
+        self.var_ar_counter = tk.BooleanVar(value=True)
+        self.var_ar_interval = tk.IntVar(value=15)
+        self._ar_count_vars: dict[str, tk.IntVar] = {}
+        self._ar_gear_cbs: dict[str, list[_LabeledCombobox]] = {}
+
+        f_top = ttk.LabelFrame(tab, text="🏟️ Trạng thái & Điều khiển Lôi Đài", style="Card.TLabelframe")
+        f_top.pack(fill="x", padx=8, pady=(8, 4))
+        bar = tk.Frame(f_top, bg=CARD)
+        bar.pack(fill="x", padx=8, pady=4)
+        self.lbl_ar_status = tk.Label(bar, text='Bấm "Tải Lôi Đài" để cập nhật.', bg=CARD, fg=INFO, font=("Segoe UI", 9), anchor="w")
+        self.lbl_ar_status.pack(side="left", fill="x", expand=True)
+        self.btn_tgl_arena = ttk.Button(bar, text="▶️ Bắt đầu Lôi đài", style="Success.TButton", command=lambda: self._toggle_task("arena"))
+        self.btn_tgl_arena.pack(side="right", padx=3)
+        ttk.Button(bar, text="🚪 Rút ĐK", style="Danger.TButton", command=self._on_arena_withdraw).pack(side="right", padx=3)
+        ttk.Button(bar, text="💾 Lưu biên chế", style="Action.TButton", command=self._on_arena_save).pack(side="right", padx=3)
+        ttk.Button(bar, text="📝 Đăng ký", style="Action.TButton", command=self._on_arena_join).pack(side="right", padx=3)
+        ttk.Button(bar, text="🔄 Tải Lôi Đài", style="Primary.TButton", command=self._refresh_arena_async).pack(side="right", padx=3)
+
+        self.lbl_ar_live = tk.Label(f_top, text="", bg=CARD, fg=FG, font=("Consolas", 9), anchor="w")
+        self.lbl_ar_live.pack(fill="x", padx=8, pady=(0, 4))
+
+        f_off = ttk.LabelFrame(tab, text="👥 Tướng tham gia & Lịch tự động", style="Card.TLabelframe")
+        f_off.pack(fill="x", padx=8, pady=4)
+        g_off = tk.Frame(f_off, bg=CARD)
+        g_off.pack(fill="x", padx=8, pady=4)
+        tk.Label(g_off, text="Thành trì:", bg=CARD, fg=MUTED).grid(row=0, column=0, sticky="w", pady=2)
+        self.cb_ar_city = _LabeledCombobox(g_off, {"": "Mặc định (Thành chính)"}, width=20, on_change=self._on_arena_city_change)
+        self.cb_ar_city.widget.grid(row=0, column=1, padx=4, sticky="w")
+        ttk.Checkbutton(g_off, text="Tự đăng ký & lưu biên chế", variable=self.var_ar_auto_reg, command=self._schedule_auto_save).grid(row=0, column=2, padx=8, sticky="w")
+        tk.Label(g_off, text="Khung giờ:", bg=CARD, fg=MUTED).grid(row=0, column=3, sticky="w")
+        self.cb_ar_session = _LabeledCombobox(g_off, ARENA_SESSIONS, initial_key="all", width=22, on_change=self._schedule_auto_save)
+        self.cb_ar_session.widget.grid(row=0, column=4, padx=4, sticky="w")
+        tk.Label(g_off, text="Chu kỳ (s):", bg=CARD, fg=MUTED).grid(row=0, column=5, sticky="w", padx=(6, 2))
+        ttk.Spinbox(g_off, from_=2, to=300, textvariable=self.var_ar_interval, width=5, command=self._schedule_auto_save).grid(row=0, column=6, sticky="w")
+
+        tk.Label(g_off, text="Võ tướng:", bg=CARD, fg=MUTED).grid(row=1, column=0, sticky="w", pady=3)
+        self.cb_ar_warrior = _LabeledCombobox(g_off, {"": "-- Chọn Võ tướng --"}, width=28, on_change=self._schedule_auto_save)
+        self.cb_ar_warrior.widget.grid(row=1, column=1, columnspan=2, padx=4, sticky="w")
+        tk.Label(g_off, text="Quan văn:", bg=CARD, fg=MUTED).grid(row=1, column=3, sticky="w")
+        self.cb_ar_scholar = _LabeledCombobox(g_off, {"": "-- Chọn Quan văn --"}, width=28, on_change=self._schedule_auto_save)
+        self.cb_ar_scholar.widget.grid(row=1, column=4, columnspan=3, padx=4, sticky="w")
+
+        f_lu = ttk.LabelFrame(tab, text="🛡️ Biên chế quân đội & Quân giới (tối đa 10.000 quân)", style="Card.TLabelframe")
+        f_lu.pack(fill="x", padx=8, pady=4)
+        lu_hdr = tk.Frame(f_lu, bg=CARD)
+        lu_hdr.pack(fill="x", padx=8, pady=(4, 2))
+        self.lbl_ar_total = tk.Label(lu_hdr, text="Tổng quân: 10,000 / 10,000", bg=CARD, fg="#4ade80", font=("Segoe UI", 9, "bold"))
+        self.lbl_ar_total.pack(side="left")
+        ttk.Button(lu_hdr, text="Xóa quân", style="Action.TButton", command=self._on_arena_clear_troops).pack(side="right")
+
+        g_lu = tk.Frame(f_lu, bg=CARD)
+        g_lu.pack(fill="x", padx=8, pady=(2, 6))
+        for col, txt in enumerate(("Binh chủng", "Quân số", "", "Chính", "Phụ 1", "Phụ 2")):
+            tk.Label(g_lu, text=txt, bg=CARD, fg=MUTED, font=("Segoe UI", 8, "bold")).grid(row=0, column=col, padx=3, sticky="w")
+
+        all_gear_opts = {"": "Để trống", **{gid: g["label"] for gid, g in ARENA_GEARS.items()}}
+        for r_idx, (kind, label) in enumerate(ARENA_TROOP_KINDS.items(), start=1):
+            tk.Label(g_lu, text=label, bg=CARD, fg=FG).grid(row=r_idx, column=0, padx=3, pady=2, sticky="w")
+            v = tk.IntVar(value=(ARENA_MAX_TROOPS if kind == "infantry" else 0))
+            v.trace_add("write", lambda *_a: self._update_arena_total_label())
+            self._ar_count_vars[kind] = v
+            sp = ttk.Spinbox(g_lu, from_=0, to=ARENA_MAX_TROOPS, textvariable=v, width=9, command=self._schedule_auto_save)
+            sp.grid(row=r_idx, column=1, padx=3, pady=2, sticky="w")
+            sp.bind("<FocusOut>", lambda _e: self._schedule_auto_save())
+            ttk.Button(g_lu, text="Tối đa", style="Action.TButton", width=7, command=lambda k=kind: self._on_arena_fill_kind(k)).grid(row=r_idx, column=2, padx=3)
+            if kind == "siege":
+                tk.Label(g_lu, text="Lõi Công thành xa (tự cấp)", bg=CARD, fg=MUTED).grid(row=r_idx, column=3, columnspan=3, padx=3, sticky="w")
+            else:
+                main_type = ARENA_MAIN_GEAR_TYPE[kind]
+                main_opts = {"": "Để trống", **{gid: g["label"] for gid, g in ARENA_GEARS.items() if g["type"] == main_type}}
+                cbs = []
+                for slot_idx in range(3):
+                    opts = main_opts if slot_idx == 0 else all_gear_opts
+                    cb = _LabeledCombobox(g_lu, opts, initial_key="", width=20, on_change=self._schedule_auto_save)
+                    cb.widget.grid(row=r_idx, column=3 + slot_idx, padx=3, pady=2, sticky="w")
+                    cbs.append(cb)
+                self._ar_gear_cbs[kind] = cbs
+
+        f_tac = ttk.LabelFrame(tab, text="🎯 Chiến thuật Lôi Đài (tách riêng khỏi Thảo Phạt)", style="Card.TLabelframe")
+        f_tac.pack(fill="x", padx=8, pady=4)
+        g_tac = tk.Frame(f_tac, bg=CARD)
+        g_tac.pack(fill="x", padx=8, pady=4)
+        tk.Label(g_tac, text="Trận hình:", bg=CARD, fg=MUTED).grid(row=0, column=0, sticky="w")
+        self.cb_ar_fmt = _LabeledCombobox(g_tac, ARENA_FORMATIONS, initial_key="truy", width=16, on_change=self._schedule_auto_save)
+        self.cb_ar_fmt.widget.grid(row=0, column=1, padx=4, sticky="w")
+        tk.Label(g_tac, text="Lệnh Võ tướng:", bg=CARD, fg=MUTED).grid(row=0, column=2, sticky="w")
+        self.cb_ar_tactic = _LabeledCombobox(g_tac, ARENA_TACTICS, initial_key="assault", width=16, on_change=self._schedule_auto_save)
+        self.cb_ar_tactic.widget.grid(row=0, column=3, padx=4, sticky="w")
+        tk.Label(g_tac, text="Mưu kế mặc định:", bg=CARD, fg=MUTED).grid(row=0, column=4, sticky="w")
+        self.cb_ar_def_plan = _LabeledCombobox(g_tac, ARENA_DEFAULT_PLAN_OPTIONS, initial_key="", width=16, on_change=self._schedule_auto_save)
+        self.cb_ar_def_plan.widget.grid(row=0, column=5, padx=4, sticky="w")
+        tk.Label(g_tac, text="Mưu kế trong trận:", bg=CARD, fg=MUTED).grid(row=1, column=0, sticky="w", pady=3)
+        self.cb_ar_adv_plan = _LabeledCombobox(g_tac, ARENA_ADVISOR_PLANS, initial_key="auto", width=34, on_change=self._schedule_auto_save)
+        self.cb_ar_adv_plan.widget.grid(row=1, column=1, columnspan=3, padx=4, sticky="w")
+        ttk.Checkbutton(g_tac, text="Tự khắc chế trận hình đối thủ", variable=self.var_ar_counter, command=self._schedule_auto_save).grid(row=1, column=4, columnspan=2, padx=6, sticky="w")
+
+        f_log = ttk.LabelFrame(tab, text="📜 Nhật ký Lôi Đài", style="Card.TLabelframe")
+        f_log.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        lbar = tk.Frame(f_log, bg=CARD)
+        lbar.pack(fill="x", padx=6, pady=2)
+        ttk.Button(lbar, text="🗑️ Xóa", style="Action.TButton", command=lambda: self._clear_logs("arena")).pack(side="right")
+        self.txt_arena_logs = scrolledtext.ScrolledText(f_log, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled", height=6)
+        self.txt_arena_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    # -----------------------------------------------------------------------
     # TAB 3: TỔNG QUAN & QUÂN ĐỘI
     # -----------------------------------------------------------------------
     def _build_tab_overview(self, nb: ttk.Notebook) -> None:
@@ -1037,6 +1160,28 @@ class DThienHaApp(tk.Tk):
             self.var_bt_retreat.set("" if bt.retreat_below is None else str(bt.retreat_below))
             self.var_bt_interval.set(int(bt.interval_seconds))
 
+            ap = prof.arena
+            self.cb_ar_city.set_options(city_opts, selected_key=ap.city_id)
+            self.var_ar_auto_reg.set(ap.auto_register)
+            self.cb_ar_session.set_key(ap.session_filter)
+            self.var_ar_interval.set(int(ap.interval_seconds))
+            self.cb_ar_fmt.set_key(ap.formation)
+            self.cb_ar_tactic.set_key(ap.tactic)
+            self.cb_ar_def_plan.set_key(ap.default_plan)
+            self.cb_ar_adv_plan.set_key(ap.use_advisor_plan)
+            self.var_ar_counter.set(ap.auto_counter_formation)
+            g_map = {g.kind: g for g in ap.groups}
+            for kind, var in self._ar_count_vars.items():
+                grp = g_map.get(kind)
+                var.set(grp.count if grp else 0)
+            for kind, cbs in self._ar_gear_cbs.items():
+                grp = g_map.get(kind)
+                gears = grp.gear if grp else [None, None, None]
+                for i, cb in enumerate(cbs):
+                    cb.set_key(gears[i] or "")
+            self._sync_arena_officer_combos()
+            self._update_arena_total_label()
+
             self._render_bases_tree()
             self._render_bld_tree()
             self._render_res_tree()
@@ -1089,6 +1234,43 @@ class DThienHaApp(tk.Tk):
         raw_bt_ret = self.var_bt_retreat.get().strip()
         bt.retreat_below = None if not raw_bt_ret else _clamp_level(raw_bt_ret, 0, lo=0, hi=90)
         bt.interval_seconds = max(2.0, min(120.0, float(self.var_bt_interval.get() or 3)))
+
+        ap = prof.arena
+        ap.city_id = self.cb_ar_city.get_key().strip()
+        ap.auto_register = self.var_ar_auto_reg.get()
+        ap.session_filter = self.cb_ar_session.get_key() or "all"
+        ap.interval_seconds = max(2.0, min(300.0, float(self.var_ar_interval.get() or 15)))
+        ap.warrior_id = self.cb_ar_warrior.get_key().strip()
+        if ap.warrior_id:
+            lbl = self.cb_ar_warrior.var.get()
+            ap.warrior_name = lbl.split(" (")[0] if lbl else ap.warrior_name
+        else:
+            ap.warrior_name = ""
+        ap.scholar_id = self.cb_ar_scholar.get_key().strip()
+        if ap.scholar_id:
+            lbl = self.cb_ar_scholar.var.get()
+            ap.scholar_name = lbl.split(" (")[0] if lbl else ap.scholar_name
+        else:
+            ap.scholar_name = ""
+        ap.formation = self.cb_ar_fmt.get_key() or "truy"
+        ap.tactic = self.cb_ar_tactic.get_key() or "assault"
+        ap.default_plan = self.cb_ar_def_plan.get_key() or ""
+        ap.use_advisor_plan = self.cb_ar_adv_plan.get_key()
+        ap.auto_counter_formation = self.var_ar_counter.get()
+        from .profile import ArenaGroupConfig
+
+        new_groups = []
+        for kind in ARENA_TROOP_KINDS:
+            try:
+                cnt = max(0, min(ARENA_MAX_TROOPS, int(self._ar_count_vars[kind].get() or 0)))
+            except (tk.TclError, ValueError):
+                cnt = 0
+            if kind == "siege":
+                new_groups.append(ArenaGroupConfig(kind="siege", count=cnt))
+            else:
+                gears = [cb.get_key() or None for cb in self._ar_gear_cbs[kind]]
+                new_groups.append(ArenaGroupConfig(kind=kind, count=cnt, gear=gears))
+        ap.groups = new_groups
         self.current_session.save_profile(prof)
 
     # -----------------------------------------------------------------------
@@ -1550,12 +1732,13 @@ class DThienHaApp(tk.Tk):
     def _update_toggle_buttons(self) -> None:
         if not self.current_session:
             return
-        tasks = self.current_session.engine.snapshot_statuses(["building", "research", "thaophat", "battle"])
+        tasks = self.current_session.engine.snapshot_statuses(["building", "research", "thaophat", "battle", "arena"])
         mapping = (
             ("building", self.btn_tgl_bld, "Xây dựng"),
             ("research", self.btn_tgl_res, "Nghiên cứu"),
             ("thaophat", self.btn_tgl_tp, "Thảo phạt"),
             ("battle", self.btn_tgl_battle, "Giám sát"),
+            ("arena", self.btn_tgl_arena, "Lôi đài"),
         )
         for tid, btn, lbl in mapping:
             running = bool(tasks.get(tid, {}).get("running"))
@@ -1726,6 +1909,151 @@ class DThienHaApp(tk.Tk):
         bt_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in bt_logs)
         self._write_log_widget(self.txt_bt_logs, bt_text)
 
+        ar_logs = self.current_session.get_logs(channel="arena", limit=150)
+        ar_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in ar_logs)
+        self._write_log_widget(self.txt_arena_logs, ar_text)
+
+    def _update_arena_total_label(self) -> None:
+        total = 0
+        for v in self._ar_count_vars.values():
+            try:
+                total += max(0, int(v.get() or 0))
+            except (tk.TclError, ValueError):
+                pass
+        bad = total <= 0 or total > ARENA_MAX_TROOPS
+        color = "#f87171" if bad else "#4ade80"
+        self.lbl_ar_total.config(text=f"Tổng quân: {total:,} / {ARENA_MAX_TROOPS:,}", fg=color)
+
+    def _on_arena_fill_kind(self, kind: str) -> None:
+        others = 0
+        for k, v in self._ar_count_vars.items():
+            if k == kind:
+                continue
+            try:
+                others += max(0, int(v.get() or 0))
+            except (tk.TclError, ValueError):
+                pass
+        self._ar_count_vars[kind].set(max(0, ARENA_MAX_TROOPS - others))
+        self._update_arena_total_label()
+        self._schedule_auto_save()
+
+    def _on_arena_clear_troops(self) -> None:
+        for v in self._ar_count_vars.values():
+            v.set(0)
+        self._update_arena_total_label()
+        self._schedule_auto_save()
+
+    def _sync_arena_officer_combos(self) -> None:
+        if not self.current_session:
+            return
+        ap = self.current_session.profile.arena
+        ad = self._arena_data or {}
+
+        def _opts(items: list[dict], saved_id: str, saved_name: str, placeholder: str) -> dict[str, str]:
+            out: dict[str, str] = {"": placeholder}
+            for o in items:
+                oid = str(o.get("id") or "")
+                out[oid] = f"{o.get('title')} (Lv.{o.get('level')}, HP {o.get('hp')})"
+            if saved_id and saved_id not in out:
+                out[saved_id] = f"{saved_name or saved_id} (đang bận / đã chọn)"
+            return out
+
+        self.cb_ar_warrior.set_options(_opts(ad.get("warriors") or [], ap.warrior_id, ap.warrior_name, "-- Chọn Võ tướng --"), selected_key=ap.warrior_id)
+        self.cb_ar_scholar.set_options(_opts(ad.get("scholars") or [], ap.scholar_id, ap.scholar_name, "-- Chọn Quan văn --"), selected_key=ap.scholar_id)
+
+    def _render_arena_snapshot(self, data: dict) -> None:
+        self._arena_data = data
+        reg_txt = "Đã đăng ký" if data.get("registered") else "Chưa đăng ký"
+        if data.get("registered") and data.get("mine"):
+            synced = "Đã đồng bộ" if data["mine"].get("lineup_synced") else "Chưa khớp hồ sơ"
+            reg_txt = f"Đã đăng ký ({synced})"
+        self.lbl_ar_status.config(
+            text=f"{data.get('phase_label', '')} | Khai đấu: {data.get('start_label') or '—'} | {data.get('count', 0)}/{data.get('max_players', 32)} | {reg_txt}"
+        )
+        lv = data.get("live")
+        if lv:
+            po = lv.get("planned_order")
+            extra = (
+                f" | vs {po['foe_title']} (địch: {po['foe_formation_label']}) → {po['formation_label']} ({po['matchup_label']}) · {po['action_label']}"
+                if po
+                else ""
+            )
+            self.lbl_ar_live.config(text=f"🔴 {lv.get('status_label')} · Vòng {lv.get('wave')} · Hiệp {lv.get('turn')}/{lv.get('max_rounds')}{extra}")
+        else:
+            self.lbl_ar_live.config(text="")
+        self._sync_arena_officer_combos()
+
+    def _on_arena_city_change(self) -> None:
+        self._schedule_auto_save()
+        self._refresh_arena_async()
+
+    def _refresh_arena_async(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        cid = self.cb_ar_city.get_key().strip() or None
+
+        def _work() -> None:
+            try:
+                data = sess.inspect_arena(city_id=cid)
+
+                def _ok() -> None:
+                    if self.current_session is not sess:
+                        return
+                    self._render_arena_snapshot(data)
+
+                self.after(0, _ok)
+            except GatewayError:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_arena_join(self) -> None:
+        self._save_ui_to_profile()
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+
+        def _work() -> None:
+            try:
+                res = sess.manual_arena_join()
+                self.after(0, lambda: (self._render_arena_snapshot(res["arena"]), self._render_logs_now(), messagebox.showinfo("Lôi Đài", "Đã đăng ký Lôi Đài thành công!")))
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Không đăng ký được", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_arena_save(self) -> None:
+        self._save_ui_to_profile()
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+
+        def _work() -> None:
+            try:
+                res = sess.manual_arena_save_lineup()
+                self.after(0, lambda: (self._render_arena_snapshot(res["arena"]), self._render_logs_now(), messagebox.showinfo("Lôi Đài", "Đã lưu biên chế Lôi Đài!")))
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Không lưu được biên chế", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_arena_withdraw(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        if not messagebox.askyesno("Xác nhận", "Rút đăng ký giải Lôi Đài hiện tại?"):
+            return
+
+        def _work() -> None:
+            try:
+                res = sess.manual_arena_withdraw()
+                self.after(0, lambda: (self._render_arena_snapshot(res["arena"]), self._render_logs_now(), messagebox.showinfo("Lôi Đài", "Đã rút đăng ký Lôi Đài.")))
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Không rút đăng ký được", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
     def _on_bt_run_selected(self) -> None:
         self._selected_battle_run_id = self.cb_bt_run.get_key()
         self._refresh_battle_async()
@@ -1830,6 +2158,8 @@ class DThienHaApp(tk.Tk):
                 cur_tab = self.notebook.tab(self.notebook.select(), "text")
                 if "Chiến Trường" in cur_tab:
                     self._refresh_battle_async()
+                elif "Lôi Đài" in cur_tab:
+                    self._refresh_arena_async()
             except tk.TclError:
                 pass
         self.after(3000, self._poll_ui)

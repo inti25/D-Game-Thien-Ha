@@ -429,3 +429,29 @@ class DThienHaGateway:
             "missions/campaign/recall",
             payload={"id": str(march_id), "kind": kind},
         )
+
+    def get_arena(self, *, history: str = "podium", city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đọc trạng thái giải đấu Lôi Đài (`GET /api/arena?history=podium`)."""
+        path = f"arena?history={quote(history, safe='')}" if history else "arena"
+        return self._request(path, city_id=city_id)
+
+    def arena_action(
+        self,
+        action: str,
+        *,
+        start: int,
+        payload: Optional[dict[str, Any]] = None,
+        revision: Optional[int] = None,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Gửi thao tác Lôi Đài (`POST /api/arena?history=podium`: join | save | withdraw | order)."""
+        body: dict[str, Any] = {
+            **(payload or {}),
+            "action": str(action),
+            "command": command or str(uuid.uuid4()),
+            "start": int(start),
+        }
+        if revision is not None and action not in ("join", "order"):
+            body["revision"] = int(revision)
+        return self._request("arena?history=podium", payload=body, city_id=city_id)

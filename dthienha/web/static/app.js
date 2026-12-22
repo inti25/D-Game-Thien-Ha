@@ -14,6 +14,19 @@ const state = {
     train_morale_goals: {},
     target_modes: {},
     battle_phases: {},
+    arena_max_troops: 10000,
+    arena_max_players: 32,
+    arena_max_rounds: 10,
+    arena_troop_kinds: {},
+    arena_main_gear_type: {},
+    arena_gears: {},
+    arena_formations: {},
+    arena_tactics: {},
+    arena_default_plans: {},
+    arena_advisor_plans: {},
+    arena_sessions: {},
+    arena_phases: {},
+    arena_live_statuses: {},
     tasks: {},
     log_channels: {},
   },
@@ -28,6 +41,7 @@ const state = {
   selectedBldKey: "", // "group:<type>" | "plan:<type>:<copy>"
   selectedBattleRunId: "",
   battleData: { runs: [], selected: null },
+  arenaData: null,
   activeTab: "internal",
   logChannel: "",
   saveTimer: null,
@@ -240,6 +254,7 @@ function updateRunningButtonsOnly() {
   setToggle("btn-tgl-res", !!tasks.research?.running, "Nghiên cứu");
   setToggle("btn-tgl-tp", !!tasks.thaophat?.running, "Thảo phạt");
   setToggle("btn-tgl-battle", !!tasks.battle?.running, "Giám sát");
+  setToggle("btn-tgl-arena", !!tasks.arena?.running, "Lôi đài");
   renderTopbar();
   renderSidebar();
 }
@@ -1198,6 +1213,358 @@ async function refreshBattleLive() {
 }
 
 // ---------------------------------------------------------------------------
+// TAB: LÔI ĐÀI
+// ---------------------------------------------------------------------------
+async function refreshArenaData(cityId = "") {
+  if (!state.currentKey) return;
+  try {
+    const cid = cityId !== undefined && cityId !== "" ? cityId : state.profile?.arena?.city_id || "";
+    const qs = cid ? `?city_id=${encodeURIComponent(cid)}` : "";
+    const res = await api(`/api/accounts/${encKey(state.currentKey)}/arena${qs}`);
+    state.arenaData = res.arena || null;
+  } catch (err) {
+    showToast(`Không đọc được dữ liệu Lôi Đài: ${err.message}`, "error");
+  }
+}
+
+function _arenaGearOptionsHtml(kind, slotIdx, currentVal) {
+  const gears = state.catalogs.arena_gears || {};
+  const mainType = state.catalogs.arena_main_gear_type?.[kind] || "";
+  const opts = [`<option value="" ${!currentVal ? "selected" : ""}>Để trống</option>`];
+  Object.values(gears).forEach((g) => {
+    if (slotIdx === 0 && g.type !== mainType) return;
+    opts.push(`<option value="${esc(g.id)}" ${currentVal === g.id ? "selected" : ""}>${esc(g.label)}</option>`);
+  });
+  return opts.join("");
+}
+
+function _arenaEnsureGroups(ap) {
+  const kinds = Object.keys(state.catalogs.arena_troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" });
+  const map = new Map((ap.groups || []).map((g) => [g.kind, g]));
+  ap.groups = kinds.map((k) => {
+    const existing = map.get(k);
+    if (existing) {
+      if (k === "siege") existing.gear = ["gear:core:1", null, null];
+      else {
+        const g = Array.isArray(existing.gear) ? existing.gear.slice(0, 3) : [null, null, null];
+        while (g.length < 3) g.push(null);
+        existing.gear = g;
+      }
+      return existing;
+    }
+    return { kind: k, count: 0, gear: k === "siege" ? ["gear:core:1", null, null] : [null, null, null] };
+  });
+  return ap.groups;
+}
+
+function _arenaOfficerOptionsHtml(list, savedId, savedName, placeholder) {
+  const opts = [`<option value="" ${!savedId ? "selected" : ""}>${esc(placeholder)}</option>`];
+  let found = false;
+  (list || []).forEach((o) => {
+    const isSel = String(o.id) === String(savedId);
+    if (isSel) found = true;
+    const lbl = `${o.title} (Lv.${o.level}${o.quality ? `, Q${o.quality}` : ""}, HP ${o.hp})`;
+    opts.push(`<option value="${esc(o.id)}" data-name="${esc(o.title)}" ${isSel ? "selected" : ""}>${esc(lbl)}</option>`);
+  });
+  if (savedId && !found) {
+    opts.push(`<option value="${esc(savedId)}" data-name="${esc(savedName || savedId)}" selected>${esc(savedName || savedId)} (đang bận / đã chọn)</option>`);
+  }
+  return opts.join("");
+}
+
+function renderArenaTab(root) {
+  const ap = state.profile?.arena;
+  if (!ap) return;
+  const maxTroops = Number(state.catalogs.arena_max_troops || 10000);
+  const troopLabels = state.catalogs.arena_troop_kinds || {
+    infantry: "Bộ binh",
+    archery: "Cung thủ",
+    cavalry: "Kỵ binh",
+    siege: "Công thành xa",
+  };
+  const groups = _arenaEnsureGroups(ap);
+  const total = groups.reduce((acc, g) => acc + Math.max(0, Number(g.count || 0)), 0);
+  const totalInvalid = total <= 0 || total > maxTroops;
+
+  const ad = state.arenaData;
+  const cities = getKnownCities();
+  const cityOpts = [
+    `<option value="" ${!ap.city_id ? "selected" : ""}>Mặc định (Thành chính)</option>`,
+    ...cities.map((c) => `<option value="${esc(c.id)}" ${ap.city_id === c.id ? "selected" : ""}>${esc(c.title)}</option>`),
+  ].join("");
+
+  let statusHtml = `<span class="hint">Bấm "Tải Lôi Đài" để cập nhật lịch đấu, trạng thái đăng ký và danh sách tướng nhàn rỗi.</span>`;
+  let liveHtml = "";
+  if (ad) {
+    const regTxt = ad.registered
+      ? `✅ Đã đăng ký (${esc(ad.mine?.commander?.title || "?")} + ${esc(ad.mine?.advisor?.title || "?")}) · Biên chế: ${ad.mine?.lineup_synced ? "✅ Đã đồng bộ" : "⚠️ Chưa khớp hồ sơ"}`
+      : `⚪ Chưa đăng ký`;
+    statusHtml = `
+      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;">
+        <span><b>Trạng thái:</b> ${esc(ad.phase_label)}</span>
+        <span><b>Khai đấu:</b> ${esc(ad.start_label || "—")}</span>
+        <span><b>Số người:</b> ${ad.count} / ${ad.max_players}</span>
+        <span><b>Đóng ĐK:</b> ${esc(ad.close_label || "—")}</span>
+        <span>${regTxt}</span>
+      </div>`;
+    if (ad.live) {
+      const lv = ad.live;
+      const po = lv.planned_order;
+      liveHtml = `
+        <div class="hint" style="margin-top:6px;padding:6px 8px;background:var(--bg-deep);border-radius:6px;border:1px solid var(--border);">
+          <b>🔴 Trực tiếp:</b> ${esc(lv.status_label)} · Vòng ${lv.wave} · Hiệp ${lv.turn}/${lv.max_rounds}
+          ${
+            po
+              ? ` | vs <b>${esc(po.foe_title)}</b> (${fmtNum(po.foe_troops)} quân, trận địch: ${esc(po.foe_formation_label)})
+                 → Dự kiến: <b>${esc(po.formation_label)}</b> (${esc(po.matchup_label)}) · <b>${esc(po.action_label)}</b>`
+              : ""
+          }
+        </div>`;
+    }
+  }
+
+  const rowsHtml = groups
+    .map((g) => {
+      const lbl = troopLabels[g.kind] || g.kind;
+      const isSiege = g.kind === "siege";
+      const gearCells = isSiege
+        ? `<td colspan="3"><span class="hint">Lõi Công thành xa (Lôi Đài tự cấp)</span></td>`
+        : [0, 1, 2]
+            .map(
+              (si) =>
+                `<td><select class="ar-gear" data-kind="${esc(g.kind)}" data-slot="${si}">${_arenaGearOptionsHtml(g.kind, si, g.gear[si] || "")}</select></td>`,
+            )
+            .join("");
+      return `<tr>
+        <td><b>${esc(lbl)}</b></td>
+        <td>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <input type="number" class="num-sm ar-count" data-kind="${esc(g.kind)}" min="0" max="${maxTroops}" value="${Number(g.count || 0)}" style="width:84px;">
+            <button type="button" class="btn-sm ar-fill" data-kind="${esc(g.kind)}">Tối đa</button>
+          </div>
+        </td>
+        ${gearCells}
+      </tr>`;
+    })
+    .join("");
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-title">
+        <span>🏟️ Lôi Đài</span>
+        <div class="form-row" style="margin:0;">
+          <button id="btn-ar-refresh" type="button" class="btn-primary btn-sm">🔄 Tải Lôi Đài</button>
+          <button id="btn-ar-join" type="button" class="btn-sm">📝 Đăng ký</button>
+          <button id="btn-ar-save" type="button" class="btn-sm">💾 Lưu biên chế</button>
+          <button id="btn-ar-withdraw" type="button" class="btn-danger btn-sm">🚪 Rút đăng ký</button>
+          <button id="btn-tgl-arena" type="button" class="btn-success btn-sm">▶️ Bắt đầu Lôi đài</button>
+        </div>
+      </div>
+      <div>${statusHtml}${liveHtml}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>👥 Tướng tham gia &amp; Lịch tự động</span></div>
+      <div class="form-row">
+        <label>Thành trì <select id="ar-city">${cityOpts}</select></label>
+        <label><input id="ar-auto-reg" type="checkbox" ${ap.auto_register !== false ? "checked" : ""}> Tự đăng ký &amp; lưu biên chế</label>
+        <label>Khung giờ <select id="ar-session">${optsHtml(state.catalogs.arena_sessions, ap.session_filter || "all")}</select></label>
+        <label>Chu kỳ <input id="ar-interval" class="num-sm" type="number" min="2" max="300" value="${ap.interval_seconds ?? 15}">s</label>
+      </div>
+      <div class="form-row">
+        <label>Võ tướng <select id="ar-warrior">${_arenaOfficerOptionsHtml(ad?.warriors, ap.warrior_id, ap.warrior_name, "-- Chọn Võ tướng --")}</select></label>
+        <label>Quan văn <select id="ar-scholar">${_arenaOfficerOptionsHtml(ad?.scholars, ap.scholar_id, ap.scholar_name, "-- Chọn Quan văn --")}</select></label>
+      </div>
+      <div class="hint" style="margin:2px 0 0;">⚠️ Hệ thống giữ chặt đúng cặp Võ tướng &amp; Quan văn đã chọn; nếu tướng đang bận lúc mở giải sẽ ghi nhật ký và chờ thử lại.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>🛡️ Biên chế quân đội &amp; Quân giới</span>
+        <div class="form-row" style="margin:0;">
+          <span id="ar-total-badge" style="font-weight:700;color:${totalInvalid ? "#f87171" : "#4ade80"};">Tổng quân: ${fmtNum(total)} / ${fmtNum(maxTroops)}</span>
+          <button id="btn-ar-clear" type="button" class="btn-sm">Xóa quân</button>
+        </div>
+      </div>
+      <div id="ar-lineup-warn" class="hint" style="color:#f87171;margin-bottom:6px;${totalInvalid ? "" : "display:none;"}">
+        ${total <= 0 ? "Biên chế cần ít nhất 1 quân." : `Vượt giới hạn ${fmtNum(total - maxTroops)} quân.`}
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Binh chủng</th><th>Quân số</th><th>Quân giới Chính</th><th>Quân giới Phụ 1</th><th>Quân giới Phụ 2</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>🎯 Chiến thuật Lôi Đài (tách riêng khỏi Thảo Phạt)</span></div>
+      <div class="form-row">
+        <label>Trận hình mặc định <select id="ar-fmt">${optsHtml(state.catalogs.arena_formations, ap.formation || "truy")}</select></label>
+        <label>Lệnh Võ tướng <select id="ar-tactic">${optsHtml(state.catalogs.arena_tactics, ap.tactic || "assault")}</select></label>
+        <label>Mưu kế mặc định (lưu server) <select id="ar-def-plan">${optsHtml(state.catalogs.arena_default_plans, ap.default_plan || "")}</select></label>
+        <label>Mưu kế trong trận <select id="ar-adv-plan">${optsHtml(state.catalogs.arena_advisor_plans, ap.use_advisor_plan ?? "auto")}</select></label>
+        <label><input id="ar-counter" type="checkbox" ${ap.auto_counter_formation !== false ? "checked" : ""}> Tự khắc chế trận hình đối thủ</label>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>📜 Nhật ký Lôi Đài</span>
+        <button id="btn-clr-arena" type="button" class="btn-sm">🗑️ Xóa</button>
+      </div>
+      <pre id="log-arena" class="log-box">Đang tải nhật ký...</pre>
+    </div>`;
+
+  const updateTotalBadge = () => {
+    const t = ap.groups.reduce((acc, g) => acc + Math.max(0, Number(g.count || 0)), 0);
+    const bad = t <= 0 || t > maxTroops;
+    const badge = $("ar-total-badge");
+    const warn = $("ar-lineup-warn");
+    if (badge) {
+      badge.textContent = `Tổng quân: ${fmtNum(t)} / ${fmtNum(maxTroops)}`;
+      badge.style.color = bad ? "#f87171" : "#4ade80";
+    }
+    if (warn) {
+      warn.style.display = bad ? "" : "none";
+      warn.textContent = t <= 0 ? "Biên chế cần ít nhất 1 quân." : `Vượt giới hạn ${fmtNum(t - maxTroops)} quân.`;
+    }
+  };
+
+  const syncAp = () => {
+    ap.city_id = $("ar-city").value;
+    ap.auto_register = $("ar-auto-reg").checked;
+    ap.session_filter = $("ar-session").value;
+    ap.interval_seconds = Math.max(2, Math.min(300, Number($("ar-interval").value || 15)));
+    const wSel = $("ar-warrior");
+    ap.warrior_id = wSel.value;
+    ap.warrior_name = wSel.selectedOptions[0]?.dataset?.name || (ap.warrior_id ? ap.warrior_name : "");
+    const sSel = $("ar-scholar");
+    ap.scholar_id = sSel.value;
+    ap.scholar_name = sSel.selectedOptions[0]?.dataset?.name || (ap.scholar_id ? ap.scholar_name : "");
+    ap.formation = $("ar-fmt").value;
+    ap.tactic = $("ar-tactic").value;
+    ap.default_plan = $("ar-def-plan").value;
+    ap.use_advisor_plan = $("ar-adv-plan").value;
+    ap.auto_counter_formation = $("ar-counter").checked;
+    root.querySelectorAll(".ar-count").forEach((inp) => {
+      const grp = ap.groups.find((g) => g.kind === inp.dataset.kind);
+      if (grp) grp.count = Math.max(0, Math.min(maxTroops, Math.floor(Number(inp.value || 0))));
+    });
+    root.querySelectorAll(".ar-gear").forEach((sel) => {
+      const grp = ap.groups.find((g) => g.kind === sel.dataset.kind);
+      if (grp && grp.kind !== "siege") {
+        grp.gear[Number(sel.dataset.slot)] = sel.value || null;
+      }
+    });
+    updateTotalBadge();
+    scheduleProfileSave();
+  };
+
+  ["ar-auto-reg", "ar-session", "ar-interval", "ar-warrior", "ar-scholar", "ar-fmt", "ar-tactic", "ar-def-plan", "ar-adv-plan", "ar-counter"].forEach(
+    (id) => ($(id).onchange = syncAp),
+  );
+  $("ar-city").onchange = async () => {
+    syncAp();
+    await refreshArenaData(ap.city_id);
+    renderActiveTab();
+  };
+  root.querySelectorAll(".ar-count").forEach((inp) => {
+    inp.oninput = syncAp;
+    inp.onchange = syncAp;
+  });
+  root.querySelectorAll(".ar-gear").forEach((sel) => (sel.onchange = syncAp));
+  root.querySelectorAll(".ar-fill").forEach((btn) => {
+    btn.onclick = () => {
+      const kind = btn.dataset.kind;
+      const grp = ap.groups.find((g) => g.kind === kind);
+      if (!grp) return;
+      const others = ap.groups.reduce((acc, g) => acc + (g.kind === kind ? 0 : Math.max(0, Number(g.count || 0))), 0);
+      grp.count = Math.max(0, maxTroops - others);
+      const inp = root.querySelector(`.ar-count[data-kind="${kind}"]`);
+      if (inp) inp.value = String(grp.count);
+      updateTotalBadge();
+      scheduleProfileSave();
+    };
+  });
+  $("btn-ar-clear").onclick = () => {
+    ap.groups.forEach((g) => (g.count = 0));
+    root.querySelectorAll(".ar-count").forEach((inp) => (inp.value = "0"));
+    updateTotalBadge();
+    scheduleProfileSave();
+  };
+  $("btn-ar-refresh").onclick = async () => {
+    await refreshArenaData(ap.city_id);
+    renderActiveTab();
+  };
+  $("btn-ar-join").onclick = async () => {
+    syncAp();
+    try {
+      await saveProfileNow({ silent: true });
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/arena/join`, {
+        method: "POST",
+        body: JSON.stringify({
+          warrior_id: ap.warrior_id,
+          scholar_id: ap.scholar_id,
+          city_id: ap.city_id,
+          auto_save_lineup: true,
+        }),
+      });
+      state.arenaData = res.arena || null;
+      showToast("Đã đăng ký Lôi Đài thành công!", "success");
+      renderActiveTab();
+    } catch (err) {
+      showToast(`Không đăng ký được: ${err.message}`, "error");
+    }
+  };
+  $("btn-ar-save").onclick = async () => {
+    syncAp();
+    try {
+      await saveProfileNow({ silent: true });
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/arena/save`, {
+        method: "POST",
+        body: JSON.stringify({ city_id: ap.city_id }),
+      });
+      state.arenaData = res.arena || null;
+      showToast("Đã lưu biên chế Lôi Đài!", "success");
+      renderActiveTab();
+    } catch (err) {
+      showToast(`Không lưu được biên chế: ${err.message}`, "error");
+    }
+  };
+  $("btn-ar-withdraw").onclick = async () => {
+    if (!confirm("Rút đăng ký giải Lôi Đài hiện tại?")) return;
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/arena/withdraw`, {
+        method: "POST",
+        body: JSON.stringify({ city_id: ap.city_id }),
+      });
+      state.arenaData = res.arena || null;
+      showToast("Đã rút đăng ký Lôi Đài.", "info");
+      renderActiveTab();
+    } catch (err) {
+      showToast(`Không rút đăng ký được: ${err.message}`, "error");
+    }
+  };
+  $("btn-tgl-arena").onclick = () => toggleTask("arena");
+  $("btn-clr-arena").onclick = async () => {
+    await api(`/api/accounts/${encKey(state.currentKey)}/logs/clear`, {
+      method: "POST",
+      body: JSON.stringify({ channel: "arena" }),
+    });
+    loadLogsInto("log-arena", "arena");
+  };
+
+  updateRunningButtonsOnly();
+  loadLogsInto("log-arena", "arena");
+  if (!state.arenaData) {
+    refreshArenaData(ap.city_id).then(() => {
+      if (state.activeTab === "arena" && state.arenaData) renderArenaTab(root);
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // TAB 3: TỔNG QUAN & QUÂN ĐỘI
 // ---------------------------------------------------------------------------
 function renderOverviewTab(root) {
@@ -1336,6 +1703,7 @@ function renderActiveTab() {
   if (state.activeTab === "internal") renderInternalTab(root);
   else if (state.activeTab === "thaophat") renderThaoPhatTab(root);
   else if (state.activeTab === "battle") renderBattleTab(root);
+  else if (state.activeTab === "arena") renderArenaTab(root);
   else renderLogsTab(root);
 }
 
@@ -1573,6 +1941,9 @@ function bindEvents() {
         if (state.activeTab === "battle") {
           await refreshBattleLive();
           await loadLogsInto("log-battle", "battle");
+        }
+        if (state.activeTab === "arena") {
+          await loadLogsInto("log-arena", "arena");
         }
       } else {
         renderSidebar();
