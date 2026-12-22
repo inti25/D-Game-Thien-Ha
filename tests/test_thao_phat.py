@@ -487,3 +487,162 @@ def test_thao_phat_dynamic_counter_formation_and_advisor_plan():
     assert tac == ""  # Mutual exclusivity: tactic empty when plan is set
 
 
+
+
+def test_thao_phat_order_refill_then_balance_then_train_then_launch():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 10000, "gold": 10000},
+        "city": {"id": "c1", "available": 500, "buildings": [{"type": "barracks", "copy": 1, "level": 10}]},
+        "services": {
+            "technology": {"leadership": 0},
+            "military": {
+                "jobs": [],
+                "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 100}],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "people": 100,
+                        "load": 100,
+                        "capacity": 500,
+                        "morale": 40,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "B",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "people": 100,
+                        "load": 100,
+                        "capacity": 500,
+                        "morale": 40,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        army_ids=["a1", "a2"],
+        min_morale=60,
+        auto_refill=True,
+        auto_balance=True,
+        auto_train_morale=True,
+        train_morale_goal=60,
+        squad_targets={"a1": {"infantry": 200}, "a2": {"infantry": 100}},
+        notify=lambda _: None,
+    )
+    # Bước 1: bù a1 trước (không luyện sĩ khí, không xuất quân)
+    assert task.run_step() == "refilled"
+    assert gw.district_calls[0][0] == "save-army"
+    assert gw.district_calls[0][1] == "a1"
+
+    # Mô phỏng sau bù: a1=200, a2=100, kho dự bị đã hết (đạt định mức nhưng lệch quân >= 2)
+    a1 = state["services"]["military"]["armies"][0]
+    a1["units"] = 200
+    a1["people"] = 200
+    a1["load"] = 200
+    a1["groups"][0]["count"] = 200
+    state["services"]["military"]["recruits"][0]["count"] = 0
+    gw.district_calls.clear()
+
+    # Bước 2: san đều quân (a1 -> a2: 50)
+    assert task.run_step() == "balanced"
+    assert gw.district_calls[0][0] == "transfer-troops"
+
+    # Mô phỏng sau san đều: a1=150, a2=150 (đã cân bằng, không bù nữa do bật allow_partial_refill)
+    a1["units"] = a1["people"] = a1["load"] = a1["groups"][0]["count"] = 150
+    a2 = state["services"]["military"]["armies"][1]
+    a2["units"] = a2["people"] = a2["load"] = a2["groups"][0]["count"] = 150
+    task.allow_partial_refill = True
+    gw.district_calls.clear()
+
+    # Bước 3: luyện sĩ khí
+    assert task.run_step() == "training_morale"
+    assert gw.district_calls[0][0] == "train-army"
+
+    # Mô phỏng đạt sĩ khí -> xuất quân
+    a1["morale"] = 60
+    a2["morale"] = 60
+    gw.district_calls.clear()
+    assert task.run_step() == "launched"
+    assert gw.district_calls[0][0] == "launch-campaign"
+
+
+def test_thao_phat_waits_when_refill_incomplete_and_partial_disabled():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 10000, "gold": 0},
+        "city": {"id": "c1", "available": 0, "buildings": [{"type": "barracks", "copy": 1, "level": 5}]},
+        "services": {
+            "military": {
+                "jobs": [],
+                "recruits": [],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "load": 100,
+                        "capacity": 500,
+                        "morale": 90,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    }
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        army_ids=["a1"],
+        auto_refill=True,
+        allow_partial_refill=False,
+        squad_targets={"a1": {"infantry": 200}},
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "waiting_refill"
+    assert gw.district_calls == []
+
+
+def test_thao_phat_readiness_messages_for_wounded_and_missing_core():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 10000},
+        "city": {"id": "c1", "buildings": []},
+        "services": {
+            "military": {
+                "armies": [
+                    {"id": "a1", "officerTitle": "W", "wounded": True, "morale": 90, "units": 100, "status": "idle"},
+                    {"id": "a2", "officerTitle": "S", "missingCore": True, "morale": 90, "units": 1, "status": "idle"},
+                ]
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    logs = []
+    task = ThaoPhatTask(_FakeGateway(state), "c1", army_ids=["a1", "a2"], notify=logs.append)
+    assert task.run_step() == "no_ready_army"
+    joined = " ".join(logs)
+    assert "tướng trọng thương" in joined
+    assert "thiếu Lõi Công thành xa" in joined

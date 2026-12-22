@@ -748,3 +748,79 @@ def calc_train_morale(
         "grain": grain,
         "goal": goal,
     }
+
+
+# ---------------------------------------------------------------------------
+# Biên chế Quân đội & Binh Trường (khớp bundle play-OH7S4XXW.js)
+# ---------------------------------------------------------------------------
+
+TROOP_KINDS: dict[str, str] = dict(ARENA_TROOP_KINDS)
+TROOP_ORDER: tuple[str, ...] = ("infantry", "archery", "cavalry", "siege")
+TROOP_LOAD_WEIGHT: dict[str, int] = {
+    "infantry": 1,
+    "archery": 1,
+    "cavalry": 1,
+    "siege": 5,
+}
+TROOP_MAIN_GEAR_TYPE: dict[str, str] = dict(ARENA_MAIN_GEAR_TYPE)
+
+ARMY_FORMATIONS: dict[str, str] = dict(ARENA_FORMATIONS)
+ARMY_TACTICS: dict[str, str] = dict(ARENA_TACTICS)
+ARMY_DEFAULT_PLAN_OPTIONS: dict[str, str] = dict(ARENA_DEFAULT_PLAN_OPTIONS)
+ARMY_RETREAT_OPTIONS: tuple[int, ...] = (0, 10, 20, 30, 40, 50, 60, 70, 80, 90)
+
+
+def calc_officer_capacity(level: int, leadership_tech: int = 0) -> int:
+    """Tính sức chứa quân tối đa của Võ tướng (hàm Us trong play-OH7S4XXW.js)."""
+    lv = max(1, int(level or 1))
+    lead = max(0, int(leadership_tech or 0))
+    base = 1000.0 + 90.0 * lv + (210.0 * (lv ** 2) - 270.0) / (100.0 + lv)
+    return 10 * _js_round(base * (1.0 + 5.0 * lead / 100.0) / 10.0)
+
+
+def calc_troop_load(counts_by_kind: Optional[dict[str, Any]]) -> int:
+    """Tính tổng số chỗ chiếm dụng (Công thành xa = 5 chỗ/xe, còn lại = 1)."""
+    if not isinstance(counts_by_kind, dict):
+        return 0
+    total = 0
+    for kind, raw_cnt in counts_by_kind.items():
+        try:
+            cnt = max(0, int(raw_cnt or 0))
+        except (TypeError, ValueError):
+            cnt = 0
+        total += cnt * TROOP_LOAD_WEIGHT.get(str(kind), 1)
+    return total
+
+
+def normalize_gear_signature(
+    gear: Optional[list[Optional[str]]],
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Chuẩn hóa chữ ký bộ Quân giới để so sánh tương thích `transfer-troops` (hàm Cf)."""
+    raw = list(gear or [])[:3]
+    while len(raw) < 3:
+        raw.append(None)
+    cleaned = [str(g).strip() if g else None for g in raw]
+    main_slot = cleaned[0]
+    sub_slots = sorted(cleaned[1:3], key=lambda x: ("" if x is None else x))
+    return (main_slot, sub_slots[0], sub_slots[1])
+
+
+def calc_recruit_max(
+    unit_spec: dict[str, Any],
+    available_pop: int,
+    gold: float,
+    *,
+    reserve_pop: int = 0,
+    reserve_gold: int = 0,
+) -> int:
+    """Tính số quân tối đa có thể chiêu (hàm ry), có trừ ngưỡng dự trữ Dân và Vàng."""
+    pop_cost = max(1, int(unit_spec.get("population") or 1))
+    price = unit_spec.get("price") or {}
+    gold_cost = max(0.0, float(price.get("gold") if isinstance(price, dict) else 0))
+    eff_pop = max(0, int(available_pop or 0) - max(0, int(reserve_pop or 0)))
+    by_pop = eff_pop // pop_cost
+    if gold_cost <= 0:
+        return max(0, by_pop)
+    eff_gold = max(0.0, float(gold or 0) - max(0, int(reserve_gold or 0)))
+    by_gold = int(eff_gold // gold_cost)
+    return max(0, min(by_pop, by_gold))

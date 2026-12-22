@@ -1733,17 +1733,612 @@ function renderCraftTab(root) {
 }
 
 // ---------------------------------------------------------------------------
-// TAB 3: THẢO PHẠT
+// TAB 3: THẢO PHẠT & BIÊN CHẾ QUÂN ĐỘI
 // ---------------------------------------------------------------------------
+function getTpCityState() {
+  const cid = state.profile?.thao_phat?.city_id || "";
+  if (cid && state.stateByCity[cid]) return state.stateByCity[cid];
+  return state.currentState || null;
+}
+
+function formatTroopTarget(targetObj) {
+  if (!targetObj) return "—";
+  const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
+  const shortMap = { infantry: "Bộ", archery: "Cung", cavalry: "Kỵ", siege: "Xa" };
+  const order = state.catalogs.troop_order || ["infantry", "archery", "cavalry", "siege"];
+  const parts = order
+    .filter((k) => Number(targetObj[k] || 0) > 0)
+    .map((k) => `${shortMap[k] || kinds[k] || k} ${fmtNum(targetObj[k])}`);
+  return parts.length ? parts.join(" · ") : "—";
+}
+
+function normalizeGearSigJs(gear) {
+  const arr = [gear?.[0] || null, gear?.[1] || null, gear?.[2] || null];
+  const subs = [arr[1], arr[2]].sort((a, b) => (a || "").localeCompare(b || ""));
+  return JSON.stringify([arr[0], subs[0], subs[1]]);
+}
+
+function closeMilitaryModal() {
+  const m = $("military-modal");
+  if (m) m.classList.add("hidden");
+  if ($("mil-modal-body")) $("mil-modal-body").innerHTML = "";
+  if ($("mil-modal-footer")) $("mil-modal-footer").innerHTML = "";
+}
+
+function openMilitaryModal(title, bodyHtml, footerHtml) {
+  const m = $("military-modal");
+  if (!m) return;
+  $("mil-modal-title").textContent = title;
+  $("mil-modal-body").innerHTML = bodyHtml;
+  $("mil-modal-footer").innerHTML = footerHtml;
+  $("btn-mil-modal-close").onclick = closeMilitaryModal;
+  m.classList.remove("hidden");
+}
+
+function applyMilitaryResponseState(res) {
+  if (res?.profile) {
+    state.profile = res.profile;
+  }
+  if (res?.state) {
+    state.currentState = res.state;
+    if (res.state.city?.id) {
+      state.stateByCity[res.state.city.id] = res.state;
+    }
+  }
+}
+
+async function loadMilitaryCityState(cityId) {
+  if (!state.currentKey) return null;
+  const qs = cityId ? `?city_id=${encodeURIComponent(cityId)}` : "";
+  try {
+    const s = await api(`/api/accounts/${encKey(state.currentKey)}/state${qs}`);
+    state.currentState = s;
+    if (s.city?.id) state.stateByCity[s.city.id] = s;
+    renderActiveTab();
+    return s;
+  } catch (err) {
+    showToast(`Không tải được quân đội: ${err.message}`, "error");
+    return null;
+  }
+}
+
+function openSaveArmyModal(existingArmy = null) {
+  const cs = getTpCityState();
+  const mil = cs?.military;
+  if (!mil) {
+    showToast('Vui lòng bấm "Tải quân" trước khi biên chế đội quân.', "error");
+    return;
+  }
+  const tp = state.profile?.thao_phat || {};
+  const cityId = tp.city_id || cs?.city?.id || "";
+  const isEdit = !!existingArmy;
+  const order = state.catalogs.troop_order || ["infantry", "archery", "cavalry", "siege"];
+  const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
+  const weights = state.catalogs.troop_load_weight || { infantry: 1, archery: 1, cavalry: 1, siege: 5 };
+  const fmts = state.catalogs.army_formations || { truy: "Trùy hình", co: "Cơ hình", "ngu-lan": "Ngư Lân", cau: "Câu hình", "hac-duc": "Hạc Dực" };
+  const tacs = state.catalogs.army_tactics || { balanced: "Đánh thường", assault: "Mãnh kích", guard: "Cố thủ", duel: "Đơn đấu" };
+  const plans = state.catalogs.army_default_plans || { "": "Không dùng" };
+  const retreatOpts = state.catalogs.army_retreat_options || [0, 10, 20, 30, 40, 50, 60, 70, 80, 90];
+
+  const curAid = existingArmy?.id || "";
+  const officers = mil.officers || [];
+  const freeVo = officers.filter(
+    (o) => o.kind === "Võ" && !o.unavailable && (!o.assigned_army_id || o.assigned_army_id === curAid),
+  );
+  const freeVan = officers.filter(
+    (o) => o.kind === "Văn" && !o.unavailable && (!o.assigned_army_id || o.assigned_army_id === curAid),
+  );
+
+  if (!freeVo.length) {
+    showToast("Không còn Võ tướng rảnh để biên chế đội quân.", "error");
+    return;
+  }
+
+  const reserveMap = Object.fromEntries((mil.recruits || []).map((r) => [r.id, Number(r.count || 0)]));
+  const gearStock = Object.fromEntries((mil.gear_pieces || []).map((g) => [g.id, Number(g.count || 0)]));
+  const curCounts = existingArmy?.counts || { infantry: 0, archery: 0, cavalry: 0, siege: 0 };
+
+  const selectedVoId = existingArmy?.officer || freeVo[0]?.id || "";
+  const selectedVanId = existingArmy?.advisor || "";
+  const voOpts = freeVo
+    .map((o) => `<option value="${esc(o.id)}" data-cap="${o.capacity}" ${o.id === selectedVoId ? "selected" : ""}>${esc(o.title)} (Lv.${o.level} · Sức chứa ${fmtNum(o.capacity)})</option>`)
+    .join("");
+  const vanOpts = [
+    `<option value="" ${!selectedVanId ? "selected" : ""}>— Không dùng Mưu sĩ —</option>`,
+    ...freeVan.map((o) => `<option value="${esc(o.id)}" ${o.id === selectedVanId ? "selected" : ""}>${esc(o.title)} (Lv.${o.level})</option>`),
+  ].join("");
+  const retOptsHtml = retreatOpts
+    .map((v) => `<option value="${v}" ${Number(existingArmy?.retreatBelow || 0) === v ? "selected" : ""}>${v ? `${v}%` : "Tắt"}</option>`)
+    .join("");
+
+  const body = `
+    <div class="mil-grid-2">
+      <div class="field">
+        <label>Võ tướng</label>
+        <select id="mil-sa-officer">${voOpts}</select>
+      </div>
+      <div class="field">
+        <label>Mưu sĩ</label>
+        <select id="mil-sa-advisor">${vanOpts}</select>
+      </div>
+    </div>
+    <div class="mil-summary-bar" id="mil-sa-cap-bar"></div>
+    <div class="mil-grid-4">
+      ${order
+        .map((fam) => {
+          const resCnt = reserveMap[fam] || 0;
+          const ownCnt = Number(curCounts[fam] || 0);
+          return `<div class="field">
+            <label>${esc(kinds[fam] || fam)}${fam === "siege" ? " (5 chỗ/xe)" : ""}</label>
+            <input id="mil-sa-cnt-${fam}" class="mil-sa-cnt" data-fam="${fam}" type="number" min="0" value="${ownCnt}">
+            <small class="hint" style="margin:0;">Dự bị: ${fmtNum(resCnt)} · Có sẵn: ${fmtNum(ownCnt)}</small>
+          </div>`;
+        })
+        .join("")}
+    </div>
+    <div class="mil-grid-2">
+      <div class="field"><label>Trận hình mặc định</label><select id="mil-sa-fmt">${optsHtml(fmts, existingArmy?.defaultFormation || "truy")}</select></div>
+      <div class="field"><label>Lệnh chiến thuật</label><select id="mil-sa-tac">${optsHtml(tacs, existingArmy?.defaultTactic || "balanced")}</select></div>
+      <div class="field"><label>Rút khi còn ≤</label><select id="mil-sa-ret">${retOptsHtml}</select></div>
+      <div class="field" id="mil-sa-plan-wrap"><label>Mưu kế mặc định</label><select id="mil-sa-plan">${optsHtml(plans, existingArmy?.defaultPlan || "")}</select></div>
+    </div>
+    <div class="form-row" style="margin:6px 0 0;">
+      <label><input id="mil-sa-upd-target" type="checkbox" checked> Cập nhật làm Định mức Biên chế</label>
+      <label><input id="mil-sa-auto-sel" type="checkbox" ${!isEdit ? "checked" : ""}> Tick chọn xuất kích Thảo phạt</label>
+    </div>
+    <p id="mil-sa-err" class="hint" style="color:#f87171;margin:6px 0 0;"></p>
+  `;
+  const footer = `
+    <button id="btn-mil-sa-cancel" type="button" class="btn-sm">Hủy</button>
+    <button id="btn-mil-sa-submit" type="button" class="btn-primary btn-sm">💾 ${isEdit ? "Lưu thay đổi" : "Lập đội quân"}</button>
+  `;
+  openMilitaryModal(isEdit ? `✏️ Sửa biên chế: ${existingArmy.officerTitle || curAid}` : "➕ Lập Đội quân mới", body, footer);
+
+  const calcGearCapForExisting = (fam, otherCounts) => {
+    if (!existingArmy?.groups?.length) return null;
+    const avail = { ...gearStock };
+    const common = {};
+    for (const g of existingArmy.groups) {
+      const k = g.kind;
+      const cnt = Number(g.count || 0);
+      const slots = g.gear || [null, null, null];
+      for (const gid of slots) {
+        if (gid) avail[gid] = (avail[gid] || 0) + cnt;
+      }
+      if (!common[k]) common[k] = [...slots];
+      else common[k] = common[k].map((x, i) => (slots[i] === x ? x : null));
+    }
+    for (const [k, cnt] of Object.entries(otherCounts)) {
+      if (k === fam || cnt <= 0) continue;
+      for (const gid of common[k] || []) {
+        if (gid) avail[gid] = (avail[gid] || 0) - cnt;
+      }
+    }
+    const tSlots = (common[fam] || []).filter(Boolean);
+    if (!tSlots.length) return null;
+    const freq = {};
+    tSlots.forEach((gid) => (freq[gid] = (freq[gid] || 0) + 1));
+    let minCap = Infinity;
+    for (const [gid, n] of Object.entries(freq)) {
+      minCap = Math.min(minCap, Math.max(0, Math.floor((avail[gid] || 0) / n)));
+    }
+    return minCap === Infinity ? null : minCap;
+  };
+
+  const refreshCalc = () => {
+    const offSel = $("mil-sa-officer");
+    const cap = Number(offSel.selectedOptions[0]?.dataset?.cap || 0);
+    const hasAdv = !!$("mil-sa-advisor").value;
+    $("mil-sa-plan-wrap").style.display = hasAdv ? "" : "none";
+    if (!hasAdv) $("mil-sa-plan").value = "";
+    const vals = {};
+    let load = 0;
+    let total = 0;
+    for (const fam of order) {
+      const v = Math.max(0, Math.floor(Number($(`mil-sa-cnt-${fam}`).value || 0)));
+      vals[fam] = v;
+      load += v * (weights[fam] || 1);
+      total += v;
+    }
+    let warn = "";
+    for (const fam of order) {
+      const maxRes = (reserveMap[fam] || 0) + Number(curCounts[fam] || 0);
+      if (vals[fam] > maxRes) {
+        warn = `${kinds[fam]} vượt quân dự bị + sẵn có (tối đa ${fmtNum(maxRes)}).`;
+        break;
+      }
+      const gCap = calcGearCapForExisting(fam, vals);
+      if (gCap !== null && vals[fam] > gCap) {
+        warn = `${kinds[fam]} vượt tồn kho Quân giới đang mặc (tối đa ${fmtNum(gCap)}).`;
+        break;
+      }
+    }
+    if (!warn && cap > 0 && load > cap) warn = `Vượt sức chứa Võ tướng (${fmtNum(load)} / ${fmtNum(cap)}).`;
+    if (!warn && total <= 0) warn = "Cần ít nhất 1 binh chủng > 0.";
+    $("mil-sa-cap-bar").innerHTML = `<span>Sức chứa: <strong style="color:${load > cap ? "#f87171" : "#4ade80"}">${fmtNum(load)} / ${fmtNum(cap)}</strong></span><span>Tổng quân: <strong>${fmtNum(total)}</strong></span>`;
+    $("mil-sa-err").textContent = warn;
+    $("btn-mil-sa-submit").disabled = !!warn;
+  };
+
+  $("mil-sa-officer").onchange = refreshCalc;
+  $("mil-sa-advisor").onchange = refreshCalc;
+  order.forEach((fam) => ($(`mil-sa-cnt-${fam}`).oninput = refreshCalc));
+  $("btn-mil-sa-cancel").onclick = closeMilitaryModal;
+  $("btn-mil-sa-submit").onclick = async () => {
+    const units = {};
+    order.forEach((fam) => (units[fam] = Math.max(0, Math.floor(Number($(`mil-sa-cnt-${fam}`).value || 0)))));
+    $("btn-mil-sa-submit").disabled = true;
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/military/save-army`, {
+        method: "POST",
+        body: JSON.stringify({
+          city_id: cityId,
+          army_id: curAid,
+          officer_id: $("mil-sa-officer").value,
+          advisor_id: $("mil-sa-advisor").value || null,
+          units,
+          default_formation: $("mil-sa-fmt").value,
+          default_tactic: $("mil-sa-tac").value,
+          retreat_below: Number($("mil-sa-ret").value || 0),
+          default_plan: $("mil-sa-plan").value || "",
+          update_target: $("mil-sa-upd-target").checked,
+          auto_select: $("mil-sa-auto-sel").checked,
+        }),
+      });
+      applyMilitaryResponseState(res);
+      closeMilitaryModal();
+      showToast(isEdit ? "Đã lưu biên chế đội quân." : "Đã lập đội quân mới.", "success");
+      renderActiveTab();
+    } catch (err) {
+      $("mil-sa-err").textContent = err.message;
+      $("btn-mil-sa-submit").disabled = false;
+    }
+  };
+  refreshCalc();
+}
+
+function openEquipArmyModal(army) {
+  const cs = getTpCityState();
+  const mil = cs?.military;
+  if (!mil) return;
+  const cityId = state.profile?.thao_phat?.city_id || cs?.city?.id || "";
+  const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
+  const mainGearTypes = state.catalogs.troop_main_gear_type || { infantry: "armor", archery: "weapon", cavalry: "mount", siege: "core" };
+  const pieces = mil.gear_pieces || [];
+  const baseStock = Object.fromEntries(pieces.map((p) => [p.id, Number(p.count || 0)]));
+
+  // Gom theo binh chủng giống hàm cy() của server
+  const rows = [];
+  const seenKind = new Set();
+  for (const g of army.groups || []) {
+    if (seenKind.has(g.kind)) continue;
+    seenKind.add(g.kind);
+    const same = (army.groups || []).filter((x) => x.kind === g.kind);
+    const totalCnt = same.reduce((s, x) => s + Number(x.count || 0), 0);
+    for (const x of same) {
+      for (const gid of x.gear || []) {
+        if (gid) baseStock[gid] = (baseStock[gid] || 0) + Number(x.count || 0);
+      }
+    }
+    const commonGear = [0, 1, 2].map((i) => {
+      const v0 = same[0]?.gear?.[i] || null;
+      return same.every((x) => (x.gear?.[i] || null) === v0) ? v0 : null;
+    });
+    rows.push({ kind: g.kind, unit: g.unit || `${g.kind}_1`, count: totalCnt, gear: commonGear });
+  }
+  if (!rows.length) {
+    showToast("Đội quân này chưa có binh chủng nào để trang bị.", "info");
+    return;
+  }
+
+  const body = `
+    <p class="hint" style="margin-top:0;">Chọn Quân giới từ kho thành cho từng binh chủng (số tồn kho được tính trừ tự động theo các ô đang chọn).</p>
+    ${rows
+      .map(
+        (r, rIdx) => `
+        <div class="mil-kit-row" data-row="${rIdx}">
+          <div class="mil-kit-title"><span>${esc(kinds[r.kind] || r.kind)}</span><span>${fmtNum(r.count)} quân</span></div>
+          <div class="mil-kit-slots">
+            ${
+              r.kind === "siege"
+                ? `<label>Ô chính (Lõi)<select class="mil-eq-sel" data-row="${rIdx}" data-slot="0"></select></label><div></div><div></div>`
+                : [0, 1, 2]
+                    .map(
+                      (si) => `<label>${si === 0 ? "Ô chính" : `Ô phụ ${si}`}<select class="mil-eq-sel" data-row="${rIdx}" data-slot="${si}"></select></label>`,
+                    )
+                    .join("")
+            }
+          </div>
+        </div>`,
+      )
+      .join("")}
+    <p id="mil-eq-err" class="hint" style="color:#f87171;margin:6px 0 0;"></p>
+  `;
+  const footer = `
+    <button id="btn-mil-eq-cancel" type="button" class="btn-sm">Hủy</button>
+    <button id="btn-mil-eq-save" type="button" class="btn-primary btn-sm">💾 Lưu Quân giới</button>
+  `;
+  openMilitaryModal(`🛡️ Quân giới: ${army.officerTitle || army.id}`, body, footer);
+
+  const renderSelects = () => {
+    let invalid = false;
+    rows.forEach((r, rIdx) => {
+      const slotCount = r.kind === "siege" ? 1 : 3;
+      for (let si = 0; si < slotCount; si++) {
+        const avail = { ...baseStock };
+        rows.forEach((or, oi) => {
+          or.gear.forEach((gid, osi) => {
+            if (gid && !(oi === rIdx && osi === si)) avail[gid] = (avail[gid] || 0) - or.count;
+          });
+        });
+        const selEl = $("mil-modal-body").querySelector(`.mil-eq-sel[data-row="${rIdx}"][data-slot="${si}"]`);
+        if (!selEl) continue;
+        const curVal = r.gear[si] || "";
+        const candidates = pieces.filter((p) => {
+          const typeOk = si === 0 ? p.type === mainGearTypes[r.kind] : p.type !== "core";
+          return typeOk && (avail[p.id] || 0) >= r.count;
+        });
+        const missingCur = curVal && !candidates.some((p) => p.id === curVal);
+        if (missingCur) invalid = true;
+        const missingMeta = missingCur ? pieces.find((p) => p.id === curVal) : null;
+        selEl.innerHTML = [
+          missingCur
+            ? `<option value="${esc(curVal)}" selected>⚠️ ${esc(missingMeta?.label || curVal)} (thiếu trong kho)</option>`
+            : "",
+          `<option value="">${candidates.length ? "Để trống" : "Chưa đủ đồ"}</option>`,
+          ...candidates.map((p) => `<option value="${esc(p.id)}" ${p.id === curVal ? "selected" : ""}>${esc(p.label)} · ${fmtNum(avail[p.id] || 0)}</option>`),
+        ].join("");
+        selEl.onchange = () => {
+          r.gear[si] = selEl.value || null;
+          renderSelects();
+        };
+      }
+    });
+    $("mil-eq-err").textContent = invalid ? "Có món Quân giới không đủ số lượng trong kho." : "";
+    $("btn-mil-eq-save").disabled = invalid;
+  };
+  renderSelects();
+
+  $("btn-mil-eq-cancel").onclick = closeMilitaryModal;
+  $("btn-mil-eq-save").onclick = async () => {
+    $("btn-mil-eq-save").disabled = true;
+    try {
+      const unit_gears = rows.map((r) => ({
+        unit: r.unit,
+        gear: r.kind === "siege" ? [r.gear[0] || null, null, null] : [r.gear[0] || null, r.gear[1] || null, r.gear[2] || null],
+      }));
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/military/equip`, {
+        method: "POST",
+        body: JSON.stringify({ city_id: cityId, army_id: army.id, unit_gears }),
+      });
+      applyMilitaryResponseState(res);
+      closeMilitaryModal();
+      showToast("Đã cập nhật Quân giới cho đội quân.", "success");
+      renderActiveTab();
+    } catch (err) {
+      $("mil-eq-err").textContent = err.message;
+      $("btn-mil-eq-save").disabled = false;
+    }
+  };
+}
+
+function openRecruitModal() {
+  const cs = getTpCityState();
+  const mil = cs?.military;
+  if (!mil) {
+    showToast('Vui lòng bấm "Tải quân" trước khi chiêu binh.', "error");
+    return;
+  }
+  const cityId = state.profile?.thao_phat?.city_id || cs?.city?.id || "";
+  const units = mil.recruitable_units || [];
+  if (!units.length) {
+    showToast("Không tìm thấy dữ liệu đơn vị chiêu binh.", "error");
+    return;
+  }
+  const body = `
+    <div class="mil-summary-bar">
+      <span>Binh Trường: <strong>#${mil.barracks_copy || 1}</strong></span>
+      <span>Dân nhàn rỗi: <strong>${fmtNum(mil.available_pop || 0)}</strong></span>
+      <span>Vàng: <strong>${fmtNum(Math.floor(mil.gold || 0))}</strong></span>
+    </div>
+    <div class="field">
+      <label>Đơn vị chiêu binh</label>
+      <select id="mil-rc-unit">
+        ${units
+          .map(
+            (u) => `<option value="${esc(u.id)}" data-pop="${u.population}" data-gold="${u.price?.gold || 0}" data-max="${u.max_affordable}" ${u.unlocked ? "" : "disabled"}>
+              ${esc(u.label)} ${u.unlocked ? `(tối đa ${fmtNum(u.max_affordable)})` : `(cần Binh Trường Lv.${u.required})`}
+            </option>`,
+          )
+          .join("")}
+      </select>
+    </div>
+    <div class="field">
+      <label>Số lượng</label>
+      <div class="form-row" style="margin:0;">
+        <input id="mil-rc-qty" type="number" min="1" value="1" style="flex:1;">
+        <button id="btn-mil-rc-max" type="button" class="btn-sm">Tối đa</button>
+      </div>
+    </div>
+    <p id="mil-rc-quote" class="hint" style="margin:6px 0 0;"></p>
+    <p id="mil-rc-err" class="hint" style="color:#f87171;margin:4px 0 0;"></p>
+  `;
+  const footer = `
+    <button id="btn-mil-rc-cancel" type="button" class="btn-sm">Hủy</button>
+    <button id="btn-mil-rc-submit" type="button" class="btn-primary btn-sm">🪖 Chiêu binh</button>
+  `;
+  openMilitaryModal("🪖 Chiêu binh vào kho dự bị", body, footer);
+
+  const updateQuote = () => {
+    const opt = $("mil-rc-unit").selectedOptions[0];
+    const maxAff = Number(opt?.dataset?.max || 0);
+    const popC = Number(opt?.dataset?.pop || 1);
+    const goldC = Number(opt?.dataset?.gold || 0);
+    const qty = Math.max(0, Math.floor(Number($("mil-rc-qty").value || 0)));
+    $("mil-rc-quote").textContent = maxAff > 0
+      ? `Chi phí dự kiến: ${fmtNum(qty * popC)} dân · ${fmtNum(qty * goldC)} Vàng (tối đa ${fmtNum(maxAff)})`
+      : "Thiếu dân nhàn rỗi, Vàng hoặc chưa mở khóa đơn vị.";
+    const bad = !opt || opt.disabled || qty <= 0 || qty > maxAff;
+    $("btn-mil-rc-submit").disabled = bad;
+    $("mil-rc-err").textContent = maxAff > 0 && qty > maxAff ? `Vượt mức tối đa (${fmtNum(maxAff)}).` : "";
+  };
+  $("mil-rc-unit").onchange = updateQuote;
+  $("mil-rc-qty").oninput = updateQuote;
+  $("btn-mil-rc-max").onclick = () => {
+    const maxAff = Number($("mil-rc-unit").selectedOptions[0]?.dataset?.max || 0);
+    $("mil-rc-qty").value = Math.max(1, maxAff);
+    updateQuote();
+  };
+  $("btn-mil-rc-cancel").onclick = closeMilitaryModal;
+  $("btn-mil-rc-submit").onclick = async () => {
+    $("btn-mil-rc-submit").disabled = true;
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/military/recruit`, {
+        method: "POST",
+        body: JSON.stringify({
+          city_id: cityId,
+          unit_id: $("mil-rc-unit").value,
+          quantity: Number($("mil-rc-qty").value || 0),
+          barracks_copy: mil.barracks_copy || 1,
+        }),
+      });
+      applyMilitaryResponseState(res);
+      closeMilitaryModal();
+      showToast(`Đã chiêu binh ${fmtNum(res.quantity)} quân.`, "success");
+      renderActiveTab();
+    } catch (err) {
+      $("mil-rc-err").textContent = err.message;
+      $("btn-mil-rc-submit").disabled = false;
+    }
+  };
+  updateQuote();
+}
+
+function openTransferModal(fromArmy) {
+  const cs = getTpCityState();
+  const armies = cs?.armies || [];
+  const cityId = state.profile?.thao_phat?.city_id || cs?.city?.id || "";
+  const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
+  const weights = state.catalogs.troop_load_weight || { infantry: 1, archery: 1, cavalry: 1, siege: 5 };
+  const order = state.catalogs.troop_order || ["infantry", "archery", "cavalry", "siege"];
+
+  const receivers = armies.filter((a) => a.id !== fromArmy.id && a.transfer_eligible);
+  if (!receivers.length) {
+    showToast("Cần ít nhất 1 đội quân khác đang nhàn rỗi tại thành.", "error");
+    return;
+  }
+  const availFams = order.filter((k) => Number(fromArmy.counts?.[k] || 0) > 0);
+  if (!availFams.length) {
+    showToast("Đội chuyển không còn quân.", "error");
+    return;
+  }
+  const body = `
+    <div class="mil-grid-2">
+      <div class="field"><label>Đội chuyển</label><input type="text" value="${esc(fromArmy.officerTitle || fromArmy.id)} (${fmtNum(fromArmy.units)} quân)" disabled></div>
+      <div class="field">
+        <label>Đội nhận</label>
+        <select id="mil-tr-to">
+          ${receivers.map((a) => `<option value="${esc(a.id)}">${esc(a.officerTitle || a.id)} (${fmtNum(a.load)}/${fmtNum(a.capacity)} chỗ)</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label>Binh chủng</label>
+      <select id="mil-tr-fam">${availFams.map((k) => `<option value="${k}">${esc(kinds[k] || k)} (đang có ${fmtNum(fromArmy.counts[k])})</option>`).join("")}</select>
+    </div>
+    <div class="field">
+      <label>Số lượng</label>
+      <div class="form-row" style="margin:0;">
+        <input id="mil-tr-qty" type="number" min="1" value="1" style="flex:1;">
+        <button id="btn-mil-tr-max" type="button" class="btn-sm">Tối đa</button>
+      </div>
+    </div>
+    <label id="mil-tr-rel-wrap" style="display:none;margin-top:6px;"><input id="mil-tr-rel" type="checkbox"> Chuyển hết và giải biên chế đội chuyển</label>
+    <p id="mil-tr-info" class="hint" style="margin:6px 0 0;"></p>
+    <p id="mil-tr-err" class="hint" style="color:#f87171;margin:4px 0 0;"></p>
+  `;
+  const footer = `
+    <button id="btn-mil-tr-cancel" type="button" class="btn-sm">Hủy</button>
+    <button id="btn-mil-tr-submit" type="button" class="btn-primary btn-sm">⇄ Chuyển quân</button>
+  `;
+  openMilitaryModal(`⇄ Chuyển quân từ ${fromArmy.officerTitle || fromArmy.id}`, body, footer);
+
+  const calcMax = () => {
+    const dst = receivers.find((a) => a.id === $("mil-tr-to").value);
+    const fam = $("mil-tr-fam").value;
+    if (!dst) return { max: 0, err: "Thiếu đội nhận." };
+    const srcGroups = (fromArmy.groups || []).filter((g) => g.kind === fam && g.count > 0);
+    const dstGroups = (dst.groups || []).filter((g) => g.kind === fam && g.count > 0);
+    if (!srcGroups.length) return { max: 0, err: "Đội chuyển không còn binh chủng này." };
+    const sig = normalizeGearSigJs(srcGroups[0].gear);
+    if ([...srcGroups, ...dstGroups].some((g) => normalizeGearSigJs(g.gear) !== sig)) {
+      return { max: 0, err: "Hai đội dùng Quân giới khác nhau." };
+    }
+    const room = Math.floor((Number(dst.capacity || 0) - Number(dst.load || 0)) / (weights[fam] || 1));
+    if (room <= 0) return { max: 0, err: "Đội nhận đã đủ sức dẫn quân." };
+    const srcCnt = Number(fromArmy.counts?.[fam] || 0);
+    return { max: Math.min(room, srcCnt), err: "" };
+  };
+
+  const refreshTr = () => {
+    const { max, err } = calcMax();
+    const qty = Math.max(0, Math.floor(Number($("mil-tr-qty").value || 0)));
+    const isAll = max > 0 && qty === Number(fromArmy.units || 0);
+    $("mil-tr-rel-wrap").style.display = isAll ? "inline-flex" : "none";
+    if (!isAll) $("mil-tr-rel").checked = false;
+    $("mil-tr-info").textContent = err ? "" : `Tối đa chuyển được: ${fmtNum(max)} quân.`;
+    const relErr = isAll && !$("mil-tr-rel").checked ? "Cần xác nhận giải đội khi chuyển hết quân." : "";
+    const finalErr = err || (qty <= 0 || qty > max ? `Nhập từ 1 đến ${fmtNum(max)}.` : "") || relErr;
+    $("mil-tr-err").textContent = finalErr;
+    $("btn-mil-tr-submit").disabled = !!finalErr;
+  };
+  $("mil-tr-to").onchange = refreshTr;
+  $("mil-tr-fam").onchange = refreshTr;
+  $("mil-tr-qty").oninput = refreshTr;
+  $("mil-tr-rel").onchange = refreshTr;
+  $("btn-mil-tr-max").onclick = () => {
+    const { max } = calcMax();
+    $("mil-tr-qty").value = Math.max(1, max);
+    refreshTr();
+  };
+  $("btn-mil-tr-cancel").onclick = closeMilitaryModal;
+  $("btn-mil-tr-submit").onclick = async () => {
+    $("btn-mil-tr-submit").disabled = true;
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/military/transfer`, {
+        method: "POST",
+        body: JSON.stringify({
+          city_id: cityId,
+          from_army_id: fromArmy.id,
+          to_army_id: $("mil-tr-to").value,
+          family: $("mil-tr-fam").value,
+          quantity: Number($("mil-tr-qty").value || 0),
+          release: $("mil-tr-rel").checked,
+        }),
+      });
+      applyMilitaryResponseState(res);
+      closeMilitaryModal();
+      showToast("Đã điều chuyển quân.", "success");
+      renderActiveTab();
+    } catch (err) {
+      $("mil-tr-err").textContent = err.message;
+      $("btn-mil-tr-submit").disabled = false;
+    }
+  };
+  refreshTr();
+}
+
 function renderThaoPhatTab(root) {
   const tp = state.profile?.thao_phat;
   if (!tp) return;
+  const cs = getTpCityState();
+  const mil = cs?.military || null;
   const cities = getKnownCities();
   const cityOpts = [
     `<option value="" ${!tp.city_id ? "selected" : ""}>Mặc định (Thành chính)</option>`,
     ...cities.map((c) => `<option value="${esc(c.id)}" ${tp.city_id === c.id ? "selected" : ""}>${esc(c.title)}</option>`),
   ].join("");
-  const campInfoMap = Object.fromEntries((state.currentState?.campaigns || []).map((c) => [c.id, c]));
+  const campInfoMap = Object.fromEntries((cs?.campaigns || []).map((c) => [c.id, c]));
   const campOpts = Object.entries(state.catalogs.campaigns || {})
     .map(([k, v]) => {
       const info = campInfoMap[k];
@@ -1751,11 +2346,16 @@ function renderThaoPhatTab(root) {
       return `<option value="${esc(k)}" ${tp.camp_id === k ? "selected" : ""}>${esc(v + suffix)}</option>`;
     })
     .join("");
-  const armies = state.currentState?.armies || [];
+  const armies = cs?.armies || [];
   const selectedIds = new Set((tp.army_ids || []).map(String));
+  const targets = tp.squad_targets || {};
   const bt = state.profile?.battle || {};
   const btModeLbl = state.catalogs.target_modes?.[bt.target_mode || "spread"] || "Phân bổ đồng đều";
   const btCounterLbl = bt.auto_counter_formation !== false ? "Tự khắc chế đội hình" : "Giữ trận mặc định";
+
+  const reserveText = mil
+    ? (mil.recruits || []).map((r) => `${r.name}: ${fmtNum(r.count)}`).join(" · ") || "Kho dự bị trống"
+    : "—";
 
   root.innerHTML = `
     <div class="card">
@@ -1778,6 +2378,14 @@ function renderThaoPhatTab(root) {
         <label>Mục tiêu sĩ khí <select id="tp-train-goal">${optsHtml(state.catalogs.train_morale_goals, String(tp.train_morale_goal ?? 60))}</select></label>
         <label>Chu kỳ <input id="tp-interval" class="num-sm" type="number" min="2" value="${tp.interval_seconds ?? 10}">s</label>
       </div>
+      <div class="form-row" style="margin-top:2px;">
+        <label><input id="tp-auto-refill" type="checkbox" ${tp.auto_refill ? "checked" : ""}> Tự bù quân</label>
+        <label><input id="tp-allow-partial" type="checkbox" ${tp.allow_partial_refill ? "checked" : ""}> Cho phép xuất quân khi bù chưa đủ</label>
+        <label><input id="tp-auto-balance" type="checkbox" ${tp.auto_balance ? "checked" : ""}> Tự san đều quân</label>
+        <label><input id="tp-auto-recruit" type="checkbox" ${tp.auto_recruit ? "checked" : ""}> Tự chiêu binh</label>
+        <label>Dự trữ Dân <input id="tp-rsv-pop" class="num-sm" type="number" min="0" value="${tp.recruit_reserve_pop ?? 0}"></label>
+        <label>Dự trữ Vàng <input id="tp-rsv-gold" class="num-sm" type="number" min="0" value="${tp.recruit_reserve_gold ?? 0}"></label>
+      </div>
       <div class="hint" style="margin:4px 0 0;">
         💡 Chiến thuật giao chiến đang dùng chung từ lõi <b>Chiến Trường</b>:
         <strong>${esc(btModeLbl)}</strong> · <strong>${esc(btCounterLbl)}</strong>.
@@ -1787,27 +2395,70 @@ function renderThaoPhatTab(root) {
 
     <div class="card">
       <div class="card-title">
-        <span>🛡️ Đội quân xuất kích</span>
-        <span class="hint" style="margin:0;">(Bắt buộc tick chọn các đội quân xuất kích — toàn bộ đội đã tick phải đạt Sĩ khí tối thiểu)</span>
+        <span>🛡️ Đội quân &amp; Biên chế Quân đội</span>
+        <div class="form-row" style="margin:0;">
+          <button id="btn-mil-new" type="button" class="btn-primary btn-sm">➕ Lập đội mới</button>
+          <button id="btn-mil-recruit" type="button" class="btn-sm">🪖 Chiêu binh</button>
+          <button id="btn-tp-snapshot" type="button" class="btn-sm">📌 Lấy làm định mức</button>
+          <button id="btn-tp-balance" type="button" class="btn-sm">⚖️ San đều quân</button>
+        </div>
       </div>
-      <div class="table-wrap" style="max-height:240px;">
+      <div class="mil-summary-bar">
+        <span>Giới hạn đội: <strong>${armies.length}/${mil?.army_limit || "?"}</strong></span>
+        <span>Dự bị: <strong>${esc(reserveText)}</strong></span>
+        ${mil ? `<span>Dân rảnh: <strong>${fmtNum(mil.available_pop || 0)}</strong> · Vàng: <strong>${fmtNum(Math.floor(mil.gold || 0))}</strong></span>` : ""}
+      </div>
+      <div class="table-wrap" style="max-height:310px;">
         <table>
-          <thead><tr><th class="center">Chọn</th><th>Tướng</th><th class="num">Quân số</th><th class="center">Sĩ khí</th><th>Trạng thái</th></tr></thead>
+          <thead>
+            <tr>
+              <th class="center">Chọn</th>
+              <th>Võ tướng / Mưu sĩ</th>
+              <th class="num">Quân / Sức chứa</th>
+              <th>Định mức Biên chế</th>
+              <th>Quân giới</th>
+              <th class="center">Sĩ khí</th>
+              <th>Trạng thái</th>
+              <th class="center">Thao tác</th>
+            </tr>
+          </thead>
           <tbody>
             ${
               armies.length
                 ? armies
-                    .map(
-                      (a) => `<tr>
+                    .map((a) => {
+                      const advTxt = a.advisorTitle ? `<br><small class="hint" style="margin:0;">Mưu sĩ: ${esc(a.advisorTitle)}</small>` : "";
+                      const stTxt = a.wounded
+                        ? "Trọng thương"
+                        : a.missingCore
+                          ? "Thiếu Lõi xa"
+                          : a.ready
+                            ? "Sẵn sàng"
+                            : esc(a.status || "Bận");
+                      const loadTxt = a.capacity ? `${fmtNum(a.load)}/${fmtNum(a.capacity)}` : fmtNum(a.units);
+                      const editDis = a.edit_locked ? "disabled" : "";
+                      const eqDis = a.equip_locked ? "disabled" : "";
+                      const trDis = !a.transfer_eligible ? "disabled" : "";
+                      return `<tr>
                         <td class="center"><input type="checkbox" class="tp-army-chk" value="${esc(a.id)}" ${selectedIds.has(String(a.id)) ? "checked" : ""}></td>
-                        <td>${esc(a.officerTitle || a.id)}</td>
-                        <td class="num">${fmtNum(a.units)}</td>
+                        <td><strong>${esc(a.officerTitle || a.id)}</strong>${advTxt}</td>
+                        <td class="num">${fmtNum(a.units)}<br><small class="hint" style="margin:0;">${loadTxt} chỗ</small></td>
+                        <td>${esc(formatTroopTarget(targets[a.id]))}</td>
+                        <td title="${esc(a.gear_summary || "")}">${esc((a.gear_summary || "—").slice(0, 36))}${(a.gear_summary || "").length > 36 ? "…" : ""}</td>
                         <td class="center">${a.morale}</td>
-                        <td>${a.ready ? "Sẵn sàng" : esc(a.status || "Bận")}</td>
-                      </tr>`,
-                    )
+                        <td>${stTxt}</td>
+                        <td class="center">
+                          <div class="mil-row-actions">
+                            <button type="button" class="btn-sm btn-mil-edit" data-aid="${esc(a.id)}" ${editDis}>Sửa</button>
+                            <button type="button" class="btn-sm btn-mil-equip" data-aid="${esc(a.id)}" ${eqDis}>Quân giới</button>
+                            <button type="button" class="btn-sm btn-mil-transfer" data-aid="${esc(a.id)}" ${trDis}>Chuyển</button>
+                            <button type="button" class="btn-sm btn-danger btn-mil-release" data-aid="${esc(a.id)}" ${editDis}>Giải</button>
+                          </div>
+                        </td>
+                      </tr>`;
+                    })
                     .join("")
-                : `<tr><td colspan="5" class="hint" style="text-align:center;">Bấm "Tải quân" để nạp danh sách đội quân hiện có.</td></tr>`
+                : `<tr><td colspan="8" class="hint" style="text-align:center;">Bấm "Tải quân" để nạp danh sách đội quân hiện có.</td></tr>`
             }
           </tbody>
         </table>
@@ -1823,7 +2474,7 @@ function renderThaoPhatTab(root) {
     </div>`;
 
   const getTp = () => state.profile?.thao_phat;
-  const syncTp = () => {
+  const syncTp = ({ includeArmies = true } = {}) => {
     const liveTp = getTp();
     if (!liveTp) return;
     liveTp.city_id = $("tp-city").value;
@@ -1835,19 +2486,114 @@ function renderThaoPhatTab(root) {
     liveTp.auto_train_morale = $("tp-train").checked;
     liveTp.train_morale_goal = Number($("tp-train-goal").value || 0);
     liveTp.interval_seconds = Math.max(2, Number($("tp-interval").value || 10));
-    liveTp.army_ids = Array.from(root.querySelectorAll(".tp-army-chk:checked")).map((c) => c.value);
+    liveTp.auto_refill = $("tp-auto-refill").checked;
+    liveTp.allow_partial_refill = $("tp-allow-partial").checked;
+    liveTp.auto_balance = $("tp-auto-balance").checked;
+    liveTp.auto_recruit = $("tp-auto-recruit").checked;
+    liveTp.recruit_reserve_pop = Math.max(0, Math.floor(Number($("tp-rsv-pop").value || 0)));
+    liveTp.recruit_reserve_gold = Math.max(0, Math.floor(Number($("tp-rsv-gold").value || 0)));
+    const chkNodes = root.querySelectorAll(".tp-army-chk");
+    if (includeArmies && chkNodes.length > 0) {
+      liveTp.army_ids = Array.from(chkNodes)
+        .filter((c) => c.checked)
+        .map((c) => c.value);
+    }
     scheduleProfileSave();
   };
-  ["tp-city", "tp-camp", "tp-stage-mode", "tp-stage", "tp-max-runs", "tp-min-morale", "tp-train", "tp-train-goal", "tp-interval"].forEach(
-    (id) => ($(id).onchange = syncTp),
-  );
+  [
+    "tp-camp", "tp-stage-mode", "tp-stage", "tp-max-runs", "tp-min-morale",
+    "tp-train", "tp-train-goal", "tp-interval", "tp-auto-refill",
+    "tp-allow-partial", "tp-auto-balance", "tp-auto-recruit", "tp-rsv-pop", "tp-rsv-gold",
+  ].forEach((id) => ($(id).onchange = () => syncTp()));
+  $("tp-city").onchange = () => {
+    syncTp({ includeArmies: false });
+    loadMilitaryCityState(getTp()?.city_id || "");
+  };
   root.querySelectorAll(".tp-army-chk").forEach((c) => (c.onchange = syncTp));
   $("btn-go-battle-tab").onclick = () => {
     state.activeTab = "battle";
     renderActiveTab();
   };
   $("btn-tgl-tp").onclick = () => toggleTask("thaophat");
-  $("btn-tp-refresh").onclick = () => refreshActiveState();
+  $("btn-tp-refresh").onclick = () => loadMilitaryCityState(getTp()?.city_id || "");
+  $("btn-mil-new").onclick = () => openSaveArmyModal(null);
+  $("btn-mil-recruit").onclick = () => openRecruitModal();
+  $("btn-tp-snapshot").onclick = async () => {
+    syncTp();
+    const liveTp = getTp();
+    if (!liveTp?.army_ids?.length) {
+      showToast("Chưa chọn đội quân nào — hãy tick ít nhất 1 đội.", "error");
+      return;
+    }
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/thaophat/snapshot-targets`, {
+        method: "POST",
+        body: JSON.stringify({ army_ids: liveTp.army_ids, city_id: liveTp.city_id }),
+      });
+      applyMilitaryResponseState(res);
+      const cnt = Object.keys(res.updated || {}).length;
+      showToast(`Đã lưu Định mức Biên chế cho ${cnt} đội.`, "success");
+      renderActiveTab();
+    } catch (err) {
+      showToast(`Không chụp định mức được: ${err.message}`, "error");
+    }
+  };
+  $("btn-tp-balance").onclick = async () => {
+    syncTp();
+    const liveTp = getTp();
+    if (!liveTp?.army_ids || liveTp.army_ids.length < 2) {
+      showToast("Cần tick ít nhất 2 đội quân để San đều Quân.", "error");
+      return;
+    }
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/thaophat/balance`, {
+        method: "POST",
+        body: JSON.stringify({ army_ids: liveTp.army_ids, city_id: liveTp.city_id }),
+      });
+      applyMilitaryResponseState(res);
+      const moved = (res.transfers || []).length;
+      showToast(moved ? `Đã gửi ${moved} lệnh san đều quân.` : "Các đội đã cân bằng (xem nhật ký).", "success");
+      renderActiveTab();
+    } catch (err) {
+      showToast(`Không san đều được: ${err.message}`, "error");
+    }
+  };
+  root.querySelectorAll(".btn-mil-edit").forEach((btn) => {
+    btn.onclick = () => {
+      const a = armies.find((x) => x.id === btn.dataset.aid);
+      if (a) openSaveArmyModal(a);
+    };
+  });
+  root.querySelectorAll(".btn-mil-equip").forEach((btn) => {
+    btn.onclick = () => {
+      const a = armies.find((x) => x.id === btn.dataset.aid);
+      if (a) openEquipArmyModal(a);
+    };
+  });
+  root.querySelectorAll(".btn-mil-transfer").forEach((btn) => {
+    btn.onclick = () => {
+      const a = armies.find((x) => x.id === btn.dataset.aid);
+      if (a) openTransferModal(a);
+    };
+  });
+  root.querySelectorAll(".btn-mil-release").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = armies.find((x) => x.id === btn.dataset.aid);
+      if (!a) return;
+      if (!confirm(`Giải thể đội quân của ${a.officerTitle || a.id}? Quân sẽ trở về kho dự bị.`)) return;
+      try {
+        const res = await api(`/api/accounts/${encKey(state.currentKey)}/military/release-army`, {
+          method: "POST",
+          body: JSON.stringify({ city_id: getTp()?.city_id || "", army_id: a.id }),
+        });
+        applyMilitaryResponseState(res);
+        showToast("Đã giải thể đội quân.", "success");
+        renderActiveTab();
+      } catch (err) {
+        showToast(`Không giải đội được: ${err.message}`, "error");
+      }
+    };
+  });
   $("btn-tp-train-now").onclick = async () => {
     syncTp();
     const liveTp = getTp();
@@ -1866,10 +2612,7 @@ function renderThaoPhatTab(root) {
           city_id: liveTp.city_id,
         }),
       });
-      if (res.state) {
-        state.currentState = res.state;
-        if (res.state.city?.id) state.stateByCity[res.state.city.id] = res.state;
-      }
+      applyMilitaryResponseState(res);
       if (res.started && res.started.length) {
         showToast(`Đã bắt đầu luyện sĩ khí cho ${res.started.length} đội.`, "success");
       } else {

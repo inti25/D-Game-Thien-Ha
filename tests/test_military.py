@@ -5,10 +5,27 @@ import json
 from dthienha.catalog import (
     barracks_slots_for_level,
     barracks_training_slots,
+    calc_officer_capacity,
+    calc_recruit_max,
+    calc_troop_load,
     counter_formation,
     effective_train_goal,
+    normalize_gear_signature,
 )
-from dthienha.military import provision_squads, train_army_morale
+from dthienha.military import (
+    balance_selected_squads,
+    calc_gear_limited_troop_cap,
+    equip_army_gear,
+    evaluate_transfer,
+    plan_balance_transfers,
+    provision_squads,
+    refill_selected_squads,
+    release_army,
+    save_army,
+    summarize_military_state,
+    train_army_morale,
+    transfer_troops,
+)
 
 
 class _FakeGateway:
@@ -187,3 +204,455 @@ def test_train_army_morale_one_round_goal_zero():
     assert out2["started"] is False
     assert out2["reason"] == "already_at_goal"
     assert gw2.calls == []
+
+
+def test_officer_capacity_load_signature_and_recruit_max():
+    # Kiểm tra công thức Us(level, leadership)
+    assert calc_officer_capacity(1, 0) > 1000
+    assert calc_officer_capacity(10, 10) > calc_officer_capacity(10, 0)
+    assert calc_troop_load({"infantry": 100, "archery": 50, "cavalry": 0, "siege": 10}) == 200
+    assert normalize_gear_signature(["gear:armor:1", "gear:weapon:2", "gear:mount:1"]) == (
+        "gear:armor:1",
+        "gear:mount:1",
+        "gear:weapon:2",
+    )
+    unit_spec = {"population": 2, "price": {"gold": 100}}
+    assert calc_recruit_max(unit_spec, 500, 15000, reserve_pop=100, reserve_gold=5000) == 100
+
+
+def test_save_equip_release_transfer_payloads():
+    gw = _FakeGateway({})
+    save_army(
+        gw,
+        "c1",
+        "vo1",
+        "van1",
+        {"siege": 2, "infantry": 100, "cavalry": 50},
+        army_id="a1",
+        default_formation="co",
+        default_tactic="guard",
+        retreat_below=30,
+        default_plan="flood",
+    )
+    assert gw.calls[-1][:2] == ("save-army", "a1")
+    assert json.loads(gw.calls[-1][2]) == [
+        "vo1",
+        "van1",
+        [["infantry", 100], ["cavalry", 50], ["siege", 2]],
+        "co",
+        "guard",
+        30,
+        "flood",
+    ]
+
+    # Không có Mưu sĩ -> defaultPlan luôn rỗng
+    save_army(gw, "c1", "vo1", None, {"infantry": 10}, default_plan="flood")
+    assert json.loads(gw.calls[-1][2])[6] == ""
+
+    equip_army_gear(
+        gw,
+        "c1",
+        "a1",
+        [("infantry_1", ["gear:armor:1", None, "gear:weapon:1"]), ("siege_1", ["gear:core:1", "gear:armor:1", None])],
+    )
+    assert gw.calls[-1][:2] == ("equip", "a1")
+    assert json.loads(gw.calls[-1][2]) == [
+        ["infantry_1", ["gear:armor:1", None, "gear:weapon:1"]],
+        ["siege_1", ["gear:core:1", None, None]],
+    ]
+
+    release_army(gw, "c1", "a1")
+    assert gw.calls[-1][:3] == ("release-army", "a1", "")
+
+    transfer_troops(gw, "c1", "a1", "a2", "infantry", 50, release=False)
+    assert gw.calls[-1][:2] == ("transfer-troops", "a1")
+    assert json.loads(gw.calls[-1][2]) == ["a2", "infantry", 50, False]
+
+
+def test_gear_cap_and_evaluate_transfer():
+    groups = [
+        {"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": ["gear:armor:1", "gear:weapon:1", None]},
+        {"unit": "archery_1", "kind": "archery", "count": 50, "gear": ["gear:weapon:1", None, None]},
+    ]
+    cap, bottlenecks = calc_gear_limited_troop_cap(
+        groups,
+        {"gear:armor:1": 200, "gear:weapon:1": 30},
+        "infantry",
+        {"infantry": 100, "archery": 50},
+    )
+    # gear:weapon:1 tổng = 30 + 100 + 50 = 180; archery dùng 50 -> còn 130 cho infantry
+    assert cap == 130
+    assert bottlenecks == ["gear:weapon:1"]
+
+    a1 = {
+        "id": "a1",
+        "officer": "vo1",
+        "officerTitle": "A",
+        "status": "idle",
+        "stationed": True,
+        "load": 200,
+        "capacity": 500,
+        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 200, "gear": ["gear:armor:1", "gear:weapon:1", None]}],
+    }
+    a2 = {
+        "id": "a2",
+        "officer": "vo2",
+        "officerTitle": "B",
+        "status": "idle",
+        "stationed": True,
+        "load": 450,
+        "capacity": 500,
+        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": ["gear:armor:1", None, "gear:weapon:1"]}],
+    }
+    ev = evaluate_transfer(a1, a2, "infantry")
+    assert ev["error"] == ""
+    assert ev["max"] == 50
+
+    a2_diff = {**a2, "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": ["gear:armor:2", None, None]}]}
+    assert evaluate_transfer(a1, a2_diff, "infantry")["max"] == 0
+
+
+def test_refill_selected_squads_deficit_only_reserves_gear_and_locks():
+    state = {
+        "resources": {"gold": 10000, "grain": 5000},
+        "city": {"id": "c1", "title": "Càn", "available": 300, "buildings": [{"type": "barracks", "copy": 1, "level": 5}]},
+        "services": {
+            "technology": {"leadership": 0},
+            "military": {
+                "armyLimit": 5,
+                "jobs": [],
+                "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 50}],
+                "availableUnits": [
+                    {
+                        "copy": 1,
+                        "units": [
+                            {"id": "infantry_1", "name": "Bộ binh", "type": "infantry", "tier": 1, "required": 1, "population": 1, "price": {"gold": 50}}
+                        ],
+                    }
+                ],
+                "workshops": {
+                    "armory": [{"id": "gear:armor:1", "type": "armor", "tier": 1, "label": "Bì Giáp", "count": 120}]
+                },
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 200,
+                        "load": 200,
+                        "capacity": 500,
+                        "defaultFormation": "truy",
+                        "defaultTactic": "assault",
+                        "retreatBelow": 20,
+                        "defaultPlan": "",
+                        "groups": [
+                            {"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": ["gear:armor:1", None, None]},
+                            {"unit": "archery_1", "kind": "archery", "count": 100, "gear": [None, None, None]},
+                        ],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "B",
+                        "status": "training",
+                        "stationed": True,
+                        "trainingUntil": 99999,
+                        "units": 50,
+                        "load": 50,
+                        "capacity": 500,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 50, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+        },
+    }
+    class _RecruitFakeGw(_FakeGateway):
+        def district_action(self, action, target="", option="", **kwargs):
+            super().district_action(action, target=target, option=option, **kwargs)
+            if action == "recruit-troops":
+                fam = target.split("_", 1)[0]
+                qty = int(option.split("~")[1])
+                recs = state["services"]["military"]["recruits"]
+                for r in recs:
+                    if r["id"] == fam:
+                        r["count"] += qty
+                        return {"ok": True}
+                recs.append({"id": fam, "count": qty})
+            return {"ok": True}
+
+    gw = _RecruitFakeGw(state)
+    res = refill_selected_squads(
+        gw,
+        "c1",
+        state,
+        ["a1", "a2"],
+        {
+            "a1": {"infantry": 300, "archery": 50},  # archery đã vượt -> KHÔNG được cắt giảm
+            "a2": {"infantry": 200},  # đang training -> chờ
+        },
+        auto_recruit=True,
+        reserve_pop=200,  # available=300 -> chỉ chiêu tối đa 100
+        reserve_gold=4000,  # gold=10000 -> còn 6000/50 = 120 -> bị chặn bởi pop=100
+        notify=lambda _: None,
+    )
+    # a1 cần thêm 200 infantry, kho Bì Giáp còn 120 -> chỉ được bù tối đa 120!
+    # Dự bị có 50 -> cần chiêu 70 <= max_aff(100)
+    assert res["recruited"] == {"infantry": 70}
+    save_calls = [c for c in gw.calls if c[0] == "save-army"]
+    assert len(save_calls) == 1
+    assert save_calls[0][1] == "a1"
+    saved_units = dict(json.loads(save_calls[0][2])[2])
+    assert saved_units["infantry"] == 220
+    assert saved_units["archery"] == 100  # giữ nguyên, không bị cắt xuống 50
+    assert res["complete"] is False
+    assert res["waiting_training_dues"] == [99999]
+    assert any("Bì Giáp" in r for r in res["unmet_reasons"])
+    assert any("đang luyện sĩ khí" in r for r in res["unmet_reasons"])
+
+
+def test_refill_reports_wounded_and_missing_core_without_equip():
+    state = {
+        "resources": {"gold": 0},
+        "city": {"id": "c1", "available": 0, "buildings": []},
+        "services": {
+            "military": {
+                "jobs": [],
+                "recruits": [],
+                "armies": [
+                    {"id": "a1", "officer": "vo1", "officerTitle": "W", "wounded": True, "stationed": True, "status": "idle", "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 10}]},
+                    {"id": "a2", "officer": "vo2", "officerTitle": "S", "missingCore": True, "stationed": True, "status": "idle", "groups": [{"unit": "siege_1", "kind": "siege", "count": 1}]},
+                ],
+            }
+        },
+    }
+    class _RecruitFakeGw(_FakeGateway):
+        def district_action(self, action, target="", option="", **kwargs):
+            super().district_action(action, target=target, option=option, **kwargs)
+            if action == "recruit-troops":
+                fam = target.split("_", 1)[0]
+                qty = int(option.split("~")[1])
+                recs = state["services"]["military"]["recruits"]
+                for r in recs:
+                    if r["id"] == fam:
+                        r["count"] += qty
+                        return {"ok": True}
+                recs.append({"id": fam, "count": qty})
+            return {"ok": True}
+
+    gw = _RecruitFakeGw(state)
+    res = refill_selected_squads(gw, "c1", state, ["a1", "a2"], {"a1": {"infantry": 50}, "a2": {"siege": 5}}, notify=lambda _: None)
+    assert res["complete"] is False
+    assert not any(c[0] == "equip" for c in gw.calls)
+    assert any("trọng thương" in r for r in res["unmet_reasons"])
+    assert any("Lõi Công thành xa" in r for r in res["unmet_reasons"])
+
+
+def test_plan_and_execute_balance_transfers():
+    armies = [
+        {
+            "id": "a1",
+            "officer": "vo1",
+            "officerTitle": "A",
+            "status": "idle",
+            "stationed": True,
+            "units": 1000,
+            "load": 1000,
+            "capacity": 1200,
+            "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 1000, "gear": ["gear:armor:1", None, None]}],
+        },
+        {
+            "id": "a2",
+            "officer": "vo2",
+            "officerTitle": "B",
+            "status": "idle",
+            "stationed": True,
+            "units": 0,
+            "load": 0,
+            "capacity": 400,
+            "groups": [],
+        },
+        {
+            "id": "a3",
+            "officer": "vo3",
+            "officerTitle": "C",
+            "status": "idle",
+            "stationed": True,
+            "units": 500,
+            "load": 500,
+            "capacity": 1000,
+            "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 500, "gear": ["gear:armor:2", None, None]}],
+        },
+    ]
+    # a2 có 0 quân -> gia nhập nhóm tương thích có tổng lớn nhất (a1: 1000 > a3: 500)
+    plan = plan_balance_transfers(armies, ["a1", "a2", "a3"])
+    assert len(plan["transfers"]) == 1
+    mv = plan["transfers"][0]
+    assert (mv["from_army_id"], mv["to_army_id"], mv["family"], mv["quantity"]) == ("a1", "a2", "infantry", 400)
+
+    # Spread < 2 -> không tạo lệnh chuyển
+    balanced = [
+        {**armies[0], "units": 500, "load": 500, "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 500, "gear": [None, None, None]}]},
+        {**armies[1], "units": 501, "load": 501, "capacity": 1000, "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 501, "gear": [None, None, None]}]},
+    ]
+    assert plan_balance_transfers(balanced, ["a1", "a2"])["transfers"] == []
+
+    # Donor floor: chỉ 2 quân tổng, chuyển 1 giữ 1 (release=False)
+    tiny = [
+        {**armies[0], "units": 2, "load": 2, "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 2, "gear": [None, None, None]}]},
+        {**armies[1], "units": 0, "load": 0, "capacity": 100, "groups": []},
+    ]
+    state = {"city": {"id": "c1"}, "services": {"military": {"armies": tiny, "jobs": []}}}
+    gw = _FakeGateway(state)
+    out = balance_selected_squads(gw, "c1", state, ["a1", "a2"], notify=lambda _: None)
+    assert len(out["transfers"]) == 1
+    assert out["transfers"][0]["quantity"] == 1
+    assert json.loads(gw.calls[0][2]) == ["a2", "infantry", 1, False]
+
+    # Đội đang training nhưng lệch quân -> waiting_training_dues
+    tr_armies = [
+        {**armies[0], "status": "training", "trainingUntil": 55555},
+        {**armies[1], "units": 100, "load": 100, "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": ["gear:armor:1", None, None]}]},
+    ]
+    tr_plan = plan_balance_transfers(tr_armies, ["a1", "a2"])
+    assert tr_plan["waiting_training_dues"] == [55555]
+    assert tr_plan["transfers"] == []
+
+
+def test_summarize_military_state():
+    state = {
+        "resources": {"gold": 5000},
+        "city": {"id": "c1", "title": "Càn", "available": 100, "buildings": [{"type": "barracks", "copy": 1, "level": 5}]},
+        "services": {
+            "technology": {"leadership": 2},
+            "military": {
+                "armyLimit": 3,
+                "jobs": [{"army": "a1", "due": 12345}],
+                "officers": [
+                    {"id": "vo1", "title": "Quan Vũ", "kind": "Võ", "level": 10, "quality": 5},
+                    {"id": "van1", "title": "Gia Cát", "kind": "Văn", "level": 10, "quality": 5},
+                ],
+                "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 20}],
+                "availableUnits": [{"copy": 1, "units": [{"id": "infantry_1", "name": "Bộ binh", "type": "infantry", "population": 1, "price": {"gold": 50}}]}],
+                "workshops": {"armory": [{"id": "gear:armor:1", "type": "armor", "tier": 1, "label": "Bì Giáp", "count": 10}]},
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "Quan Vũ",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "morale": 80,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": ["gear:armor:1", None, None]}],
+                    }
+                ],
+            },
+        },
+    }
+    ms = summarize_military_state(state)
+    assert ms["army_limit"] == 3
+    assert ms["leadership_tech"] == 2
+    assert ms["officers"][0]["capacity"] == calc_officer_capacity(10, 2)
+    assert ms["armies"][0]["edit_locked"] is True  # do có trong jobs
+    assert ms["armies"][0]["equip_locked"] is False
+    assert ms["recruitable_units"][0]["max_affordable"] == 100
+
+
+def test_refill_shared_gear_same_army_no_double_subtraction():
+    state = {
+        "resources": {"gold": 0, "grain": 0},
+        "city": {"id": "c1", "available": 0, "buildings": []},
+        "services": {
+            "military": {
+                "jobs": [],
+                "recruits": [
+                    {"id": "infantry", "name": "Bộ binh", "count": 100},
+                    {"id": "archery", "name": "Cung thủ", "count": 100},
+                ],
+                "workshops": {
+                    "armory": [{"id": "gear:armor:1", "type": "armor", "tier": 1, "label": "Bì Giáp", "count": 60}]
+                },
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 200,
+                        "load": 200,
+                        "capacity": 1000,
+                        "groups": [
+                            {"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": ["gear:armor:1", None, None]},
+                            {"unit": "archery_1", "kind": "archery", "count": 100, "gear": ["gear:armor:1", None, None]},
+                        ],
+                    }
+                ],
+            }
+        },
+    }
+    gw = _FakeGateway(state)
+    res = refill_selected_squads(
+        gw,
+        "c1",
+        state,
+        ["a1"],
+        {"a1": {"infantry": 150, "archery": 150}},
+        auto_recruit=False,
+        notify=lambda _: None,
+    )
+    # 60 Bì Giáp dư: infantry lấy 50 -> archery PHẢI lấy được đúng 10 còn lại (KHÔNG phải 0)
+    save_calls = [c for c in gw.calls if c[0] == "save-army"]
+    assert len(save_calls) == 1
+    saved_units = dict(json.loads(save_calls[0][2])[2])
+    assert saved_units["infantry"] == 150
+    assert saved_units["archery"] == 110
+    assert res["complete"] is False
+
+
+def test_equip_rejects_invalid_siege_core_and_edit_lock_checks_training_status():
+    import pytest
+    from dthienha.military import is_army_locked_for_edit
+
+    gw = _FakeGateway({})
+    with pytest.raises(ValueError, match="gear:core:1"):
+        equip_army_gear(gw, "c1", "a1", [("siege_1", ["gear:armor:1", None, None])])
+
+    # status == "training" khóa chỉnh sửa kể cả khi jobs rỗng
+    assert is_army_locked_for_edit({"id": "a1", "status": "training", "stationed": True}, []) is True
+    # Craft job không khóa chỉnh sửa đội quân
+    assert is_army_locked_for_edit({"id": "a1", "status": "idle", "stationed": True}, [{"army": "a1", "workshop": "armory"}]) is False
+
+
+def test_plan_balance_training_ignores_ineligible_wounded_army():
+    armies = [
+        {
+            "id": "a1",
+            "officer": "vo1",
+            "officerTitle": "Train",
+            "status": "training",
+            "trainingUntil": 55555,
+            "stationed": True,
+            "units": 500,
+            "load": 500,
+            "capacity": 1000,
+            "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 500, "gear": [None, None, None]}],
+        },
+        {
+            "id": "a2",
+            "officer": "vo2",
+            "officerTitle": "Wounded",
+            "status": "idle",
+            "wounded": True,
+            "stationed": True,
+            "units": 100,
+            "load": 100,
+            "capacity": 1000,
+            "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+        },
+    ]
+    plan = plan_balance_transfers(armies, ["a1", "a2"])
+    assert plan["waiting_training_dues"] == []
+    assert plan["transfers"] == []

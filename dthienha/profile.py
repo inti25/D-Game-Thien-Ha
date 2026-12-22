@@ -22,6 +22,7 @@ from .catalog import (
     MAX_CAMPAIGN_STAGE,
     MAX_TECH_LEVEL,
     TECH_LABELS,
+    TROOP_ORDER,
     WORKSHOP_CATALOG,
 )
 from .paths import atomic_write_text, profile_path
@@ -317,6 +318,21 @@ class ResearchProfile:
         )
 
 
+def normalize_squad_targets(raw: Any) -> dict[str, dict[str, int]]:
+    """Chuẩn hóa `squad_targets` theo `{army_id: {infantry, archery, cavalry, siege}}`."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for raw_aid, raw_counts in raw.items():
+        aid = str(raw_aid or "").strip()
+        if not aid or not isinstance(raw_counts, dict):
+            continue
+        counts = {k: _to_int(raw_counts.get(k), 0, min_val=0) for k in TROOP_ORDER}
+        if sum(counts.values()) > 0:
+            out[aid] = counts
+    return out
+
+
 @dataclass
 class ThaoPhatProfile:
     city_id: str = ""
@@ -333,7 +349,13 @@ class ThaoPhatProfile:
     min_morale: int = 20
     auto_counter_formation: bool = True
     use_advisor_plan: str = ""
+    auto_refill: bool = False
+    allow_partial_refill: bool = False
+    auto_balance: bool = False
     auto_recruit: bool = False
+    recruit_reserve_pop: int = 0
+    recruit_reserve_gold: int = 0
+    squad_targets: dict[str, dict[str, int]] = field(default_factory=dict)
     recruit_unit_id: str = ""
     recruit_target_count: int = 0
     max_runs: int = 0  # 0 = không giới hạn
@@ -352,6 +374,13 @@ class ThaoPhatProfile:
         if self.train_morale_goal not in (0, 60, 80, 100):
             self.train_morale_goal = 60
         self.min_morale = _to_int(self.min_morale, 20, min_val=20, max_val=100)
+        self.auto_refill = bool(self.auto_refill)
+        self.allow_partial_refill = bool(self.allow_partial_refill)
+        self.auto_balance = bool(self.auto_balance)
+        self.auto_recruit = bool(self.auto_recruit)
+        self.recruit_reserve_pop = _to_int(self.recruit_reserve_pop, 0, min_val=0)
+        self.recruit_reserve_gold = _to_int(self.recruit_reserve_gold, 0, min_val=0)
+        self.squad_targets = normalize_squad_targets(self.squad_targets)
         self.recruit_target_count = _to_int(self.recruit_target_count, 0, min_val=0)
         self.max_runs = _to_int(self.max_runs, 0, min_val=0)
         self.interval_seconds = _to_float(self.interval_seconds, 10.0, min_val=2.0, max_val=600.0)
@@ -384,7 +413,13 @@ class ThaoPhatProfile:
             min_morale=_to_int(data.get("min_morale"), 20, min_val=20, max_val=100),
             auto_counter_formation=bool(data.get("auto_counter_formation", True)),
             use_advisor_plan=str(data.get("use_advisor_plan") or ""),
+            auto_refill=bool(data.get("auto_refill", False)),
+            allow_partial_refill=bool(data.get("allow_partial_refill", False)),
+            auto_balance=bool(data.get("auto_balance", False)),
             auto_recruit=bool(data.get("auto_recruit", False)),
+            recruit_reserve_pop=_to_int(data.get("recruit_reserve_pop"), 0, min_val=0),
+            recruit_reserve_gold=_to_int(data.get("recruit_reserve_gold"), 0, min_val=0),
+            squad_targets=normalize_squad_targets(data.get("squad_targets")),
             recruit_unit_id=str(data.get("recruit_unit_id") or ""),
             recruit_target_count=_to_int(data.get("recruit_target_count"), 0, min_val=0),
             max_runs=_to_int(data.get("max_runs"), 0, min_val=0),

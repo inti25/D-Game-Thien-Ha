@@ -63,6 +63,10 @@ from .catalog import (
     ARENA_SESSIONS,
     ARENA_TACTICS,
     ARENA_TROOP_KINDS,
+    ARMY_DEFAULT_PLAN_OPTIONS,
+    ARMY_FORMATIONS,
+    ARMY_RETREAT_OPTIONS,
+    ARMY_TACTICS,
     BATTLE_PHASE_LABELS,
     BUILDING_LABELS,
     CAMPAIGN_CATALOG,
@@ -81,6 +85,10 @@ from .catalog import (
     TASK_LABELS,
     TECH_LABELS,
     TRAIN_MORALE_GOALS,
+    TROOP_KINDS,
+    TROOP_LOAD_WEIGHT,
+    TROOP_MAIN_GEAR_TYPE,
+    TROOP_ORDER,
     WORKSHOP_LABELS,
     calc_craft_max_affordable,
     calc_craft_quote,
@@ -89,7 +97,16 @@ from .catalog import (
 from .engine import AutomationEngine, TaskStatus
 from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from .logger import setup_logger
-from .military import train_army_morale
+from .military import (
+    balance_selected_squads,
+    equip_army_gear,
+    recruit_troops,
+    release_army,
+    save_army,
+    summarize_military_state,
+    train_army_morale,
+    transfer_troops,
+)
 from .paths import browser_profile_dir, ephemeral_browser_profile_dir, safe_filename_part
 from .profile import (
     BuildingCityConfig,
@@ -811,18 +828,8 @@ class AccountSession:
         building_levels = {f"{b['type']}:{b['copy']}": b["level"] for b in buildings}
         tech_levels = {t["subject"]: t["level"] for t in technologies}
 
-        armies = [
-            {
-                "id": str(a.get("id") or ""),
-                "officerTitle": str(a.get("officerTitle") or ""),
-                "units": int(a.get("units") or 0),
-                "morale": round(float(a.get("morale") or 0)),
-                "status": str(a.get("status") or ""),
-                "ready": is_army_combat_ready(a),
-            }
-            for a in (military.get("armies") or [])
-            if isinstance(a, dict)
-        ]
+        mil_summary = summarize_military_state(state)
+        armies = mil_summary["armies"]
 
         camps = missions.get("camps") or {}
         campaigns = []
@@ -954,6 +961,19 @@ class AccountSession:
             "research_active": list(services.get("research") or []),
             "research_slots": int(services.get("researchSlots") or 1),
             "armies": armies,
+            "military": {
+                "city_id": mil_summary["city_id"],
+                "city_title": mil_summary["city_title"],
+                "barracks_copy": mil_summary["barracks_copy"],
+                "army_limit": mil_summary["army_limit"],
+                "leadership_tech": mil_summary["leadership_tech"],
+                "available_pop": mil_summary["available_pop"],
+                "gold": mil_summary["gold"],
+                "officers": mil_summary["officers"],
+                "recruits": mil_summary["recruits"],
+                "recruitable_units": mil_summary["recruitable_units"],
+                "gear_pieces": mil_summary["gear_pieces"],
+            },
             "campaigns": campaigns,
             "active_runs": active_runs,
             "workshops": workshops_out,
@@ -1253,7 +1273,14 @@ class AccountSession:
             target_mode=bp_tactics.target_mode,
             order_guard=self.order_guard,
             battle_config_getter=lambda: BattleTacticsConfig.from_profile(self.profile.battle),
+            auto_refill=tp.auto_refill,
+            allow_partial_refill=tp.allow_partial_refill,
+            auto_balance=tp.auto_balance,
+            squad_targets=dict(tp.squad_targets),
+            squad_targets_getter=lambda: self.profile.thao_phat.squad_targets,
             auto_recruit=tp.auto_recruit,
+            recruit_reserve_pop=tp.recruit_reserve_pop,
+            recruit_reserve_gold=tp.recruit_reserve_gold,
             recruit_unit_id=tp.recruit_unit_id,
             recruit_target_count=tp.recruit_target_count,
             max_runs=tp.max_runs,
@@ -1262,6 +1289,241 @@ class AccountSession:
         ok = self.engine.start("thaophat", task_tp, interval=tp.interval_seconds)
         self._emit("status_changed", self.to_summary())
         return ok
+
+    def _refresh_military_summary(self, city_id: Optional[str]) -> dict[str, Any]:
+        cid = (city_id or "").strip() or None
+        summary = self.summarize_state(city_id=cid)
+        self._emit("state_updated", {"city_id": str(summary["city"].get("id") or ""), "state": summary})
+        return summary
+
+    def _prune_removed_army(self, army_id: str) -> None:
+        aid = str(army_id or "").strip()
+        if not aid:
+            return
+        tp = self.profile.thao_phat
+        changed = False
+        if aid in tp.army_ids:
+            tp.army_ids = [x for x in tp.army_ids if x != aid]
+            changed = True
+        if aid in tp.squad_targets:
+            tp.squad_targets.pop(aid, None)
+            changed = True
+        if changed:
+            self.save_profile()
+            self._emit("profile_updated", {"profile": self.profile.to_dict()})
+
+    def inspect_military(self, *, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đọc trạng thái Binh Trường đầy đủ tại thành chỉ định (hoặc thành Thảo phạt)."""
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip() or None
+        state = self.fetch_state(city_id=cid, full_sync=True)
+        return summarize_military_state(state)
+
+    def manual_save_army(
+        self,
+        *,
+        city_id: Optional[str] = None,
+        army_id: str = "",
+        officer_id: str,
+        advisor_id: Optional[str] = None,
+        units_by_family: dict[str, int],
+        default_formation: str = "truy",
+        default_tactic: str = "balanced",
+        retreat_below: int = 0,
+        default_plan: str = "",
+        update_target: bool = True,
+        auto_select: bool = False,
+    ) -> dict[str, Any]:
+        """Lập mới hoặc chỉnh sửa một Đội quân tại Binh Trường."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi biên chế quân đội.")
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip()
+        aid = str(army_id or "").strip()
+        clean_units = {k: max(0, int((units_by_family or {}).get(k) or 0)) for k in TROOP_ORDER}
+        before_ids: set[str] = set()
+        if not aid:
+            st_before = self.fetch_state(city_id=cid or None, full_sync=True)
+            before_ids = {
+                str(a.get("id") or "")
+                for a in (((st_before.get("services") or {}).get("military") or {}).get("armies") or [])
+                if isinstance(a, dict) and a.get("id")
+            }
+        save_army(
+            self.gateway,
+            cid,
+            str(officer_id or "").strip(),
+            str(advisor_id).strip() if advisor_id else None,
+            clean_units,
+            army_id=aid,
+            default_formation=default_formation,
+            default_tactic=default_tactic,
+            retreat_below=int(retreat_below or 0),
+            default_plan=default_plan,
+        )
+        summary = self._refresh_military_summary(cid or None)
+        resolved_aid = aid
+        if not resolved_aid:
+            for a in summary.get("armies") or []:
+                cand = str(a.get("id") or "")
+                if cand and cand not in before_ids:
+                    resolved_aid = cand
+                    break
+        profile_changed = False
+        tp = self.profile.thao_phat
+        if update_target and resolved_aid and sum(clean_units.values()) > 0:
+            tp.squad_targets[resolved_aid] = clean_units
+            profile_changed = True
+        if auto_select and resolved_aid and resolved_aid not in tp.army_ids and len(tp.army_ids) < MAX_CAMPAIGN_ARMIES:
+            tp.army_ids.append(resolved_aid)
+            profile_changed = True
+        if profile_changed:
+            self.save_profile()
+            self._emit("profile_updated", {"profile": self.profile.to_dict()})
+        verb = "Cập nhật Đội quân" if aid else "Lập Đội quân mới"
+        unit_desc = ", ".join(f"{TROOP_KINDS[k]}={v:,}" for k, v in clean_units.items() if v > 0)
+        self._append_log("thaophat", f"✏️ {verb} ({resolved_aid or officer_id}): {unit_desc}.")
+        return {
+            "army_id": resolved_aid,
+            "state": summary,
+            "profile": self.profile.to_dict(),
+        }
+
+    def manual_equip_army(
+        self,
+        *,
+        city_id: Optional[str] = None,
+        army_id: str,
+        unit_gears: list[tuple[str, list[Optional[str]]]],
+    ) -> dict[str, Any]:
+        """Trang bị Quân giới thủ công cho một Đội quân."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi trang bị Quân giới.")
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip()
+        aid = str(army_id or "").strip()
+        equip_army_gear(self.gateway, cid, aid, unit_gears)
+        summary = self._refresh_military_summary(cid or None)
+        self._append_log("thaophat", f"🛡️ Đã cập nhật Quân giới cho đội {aid}.")
+        return {"army_id": aid, "state": summary}
+
+    def manual_release_army(
+        self,
+        *,
+        city_id: Optional[str] = None,
+        army_id: str,
+    ) -> dict[str, Any]:
+        """Giải thể một Đội quân và tự gỡ khỏi `army_ids` / `squad_targets`."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi giải đội quân.")
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip()
+        aid = str(army_id or "").strip()
+        release_army(self.gateway, cid, aid)
+        self._prune_removed_army(aid)
+        summary = self._refresh_military_summary(cid or None)
+        self._append_log("thaophat", f"🗑️ Đã giải thể Đội quân {aid}.")
+        return {"army_id": aid, "state": summary, "profile": self.profile.to_dict()}
+
+    def manual_recruit_troops(
+        self,
+        *,
+        city_id: Optional[str] = None,
+        unit_id: str,
+        quantity: int,
+        barracks_copy: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Chiêu binh thủ công vào kho dự bị."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi chiêu binh.")
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip()
+        b_copy = int(barracks_copy) if barracks_copy else int((self.inspect_military(city_id=cid or None)).get("barracks_copy") or 1)
+        recruit_troops(self.gateway, cid, unit_id, int(quantity), barracks_copy=b_copy)
+        summary = self._refresh_military_summary(cid or None)
+        self._append_log("thaophat", f"🪖 Đã chiêu binh {int(quantity):,} {unit_id} (Binh Trường #{b_copy}).")
+        return {"unit_id": unit_id, "quantity": int(quantity), "barracks_copy": b_copy, "state": summary}
+
+    def manual_transfer_troops(
+        self,
+        *,
+        city_id: Optional[str] = None,
+        from_army_id: str,
+        to_army_id: str,
+        family: str,
+        quantity: int,
+        release: bool = False,
+    ) -> dict[str, Any]:
+        """Điều chuyển quân giữa hai Đội quân cùng thành."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi chuyển quân.")
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip()
+        transfer_troops(self.gateway, cid, from_army_id, to_army_id, family, int(quantity), release=bool(release))
+        if release:
+            self._prune_removed_army(from_army_id)
+        summary = self._refresh_military_summary(cid or None)
+        fam_lbl = TROOP_KINDS.get(family, family)
+        self._append_log(
+            "thaophat",
+            f"⇄ Chuyển quân: {from_army_id} → {to_army_id} ({int(quantity):,} {fam_lbl}"
+            + (", giải đội chuyển)." if release else ")."),
+        )
+        return {"state": summary, "profile": self.profile.to_dict()}
+
+    def manual_balance_squads(
+        self,
+        *,
+        city_id: Optional[str] = None,
+        army_ids: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Thực thi San đều Quân thủ công cho các đội đã chọn."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi san đều quân.")
+        raw_ids = army_ids if army_ids is not None else self.profile.thao_phat.army_ids
+        selected = [str(a).strip() for a in (raw_ids or []) if str(a).strip()][:MAX_CAMPAIGN_ARMIES]
+        if len(selected) < 2:
+            raise ValueError("Cần chọn ít nhất 2 đội quân để San đều Quân.")
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip()
+        state = self.fetch_state(city_id=cid or None, full_sync=True)
+        res = balance_selected_squads(
+            self.gateway,
+            cid,
+            state,
+            selected,
+            notify=lambda m: self._append_log("thaophat", m),
+        )
+        if not res["transfers"] and not res["waiting_training_dues"]:
+            extra = "; ".join(res["skipped_reasons"])
+            self._append_log(
+                "thaophat",
+                "⚖️ Các đội đã cân bằng (không cần chuyển quân)" + (f" ({extra})." if extra else "."),
+            )
+        summary = self._refresh_military_summary(cid or None)
+        return {**res, "state": summary}
+
+    def snapshot_thao_phat_targets(
+        self,
+        *,
+        city_id: Optional[str] = None,
+        army_ids: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Chụp nhanh quân số thực tế hiện tại làm Định mức Biên chế cho các đội đã chọn."""
+        raw_ids = army_ids if army_ids is not None else self.profile.thao_phat.army_ids
+        selected = [str(a).strip() for a in (raw_ids or []) if str(a).strip()][:MAX_CAMPAIGN_ARMIES]
+        if not selected:
+            raise ValueError("Chưa chọn đội quân nào — hãy tick ít nhất 1 đội trong danh sách.")
+        cid = (city_id if city_id is not None else self.profile.thao_phat.city_id).strip()
+        summary = self.summarize_state(city_id=cid or None)
+        by_id = {str(a.get("id") or ""): a for a in (summary.get("armies") or [])}
+        updated: dict[str, dict[str, int]] = {}
+        for aid in selected:
+            army = by_id.get(aid)
+            if not army:
+                continue
+            counts = {k: max(0, int((army.get("counts") or {}).get(k) or 0)) for k in TROOP_ORDER}
+            if sum(counts.values()) > 0:
+                self.profile.thao_phat.squad_targets[aid] = counts
+                updated[aid] = counts
+        if updated:
+            self.save_profile()
+            self._emit("profile_updated", {"profile": self.profile.to_dict()})
+            self._append_log("thaophat", f"📌 Đã lưu Định mức Biên chế từ quân số hiện tại cho {len(updated)} đội.")
+        return {"updated": updated, "profile": self.profile.to_dict(), "state": summary}
 
     def manual_train_morale(
         self,
@@ -1907,6 +2169,14 @@ class WorkspaceManager:
             "speedup_modes": SPEED_BUILD_MODES,
             "civic_aids": CIVIC_AID_LABELS,
             "train_morale_goals": TRAIN_MORALE_GOALS,
+            "troop_kinds": TROOP_KINDS,
+            "troop_order": list(TROOP_ORDER),
+            "troop_load_weight": TROOP_LOAD_WEIGHT,
+            "troop_main_gear_type": TROOP_MAIN_GEAR_TYPE,
+            "army_formations": ARMY_FORMATIONS,
+            "army_tactics": ARMY_TACTICS,
+            "army_default_plans": ARMY_DEFAULT_PLAN_OPTIONS,
+            "army_retreat_options": list(ARMY_RETREAT_OPTIONS),
             "target_modes": TARGET_MODES,
             "battle_phases": BATTLE_PHASE_LABELS,
             "arena_max_troops": ARENA_MAX_TROOPS,

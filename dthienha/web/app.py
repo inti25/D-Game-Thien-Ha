@@ -192,6 +192,57 @@ class ManualTrainMoraleRequest(BaseModel):
     city_id: Optional[str] = None
 
 
+class SaveArmyRequest(BaseModel):
+    city_id: str = ""
+    army_id: str = ""
+    officer_id: str
+    advisor_id: Optional[str] = None
+    units: dict[str, int]
+    default_formation: str = "truy"
+    default_tactic: str = "balanced"
+    retreat_below: int = 0
+    default_plan: str = ""
+    update_target: bool = True
+    auto_select: bool = False
+
+
+class EquipArmyRequest(BaseModel):
+    city_id: str = ""
+    army_id: str
+    unit_gears: list[dict[str, Any]]
+
+
+class ReleaseArmyRequest(BaseModel):
+    city_id: str = ""
+    army_id: str
+
+
+class RecruitTroopsRequest(BaseModel):
+    city_id: str = ""
+    unit_id: str
+    quantity: int
+    barracks_copy: Optional[int] = None
+
+
+class TransferTroopsRequest(BaseModel):
+    city_id: str = ""
+    from_army_id: str
+    to_army_id: str
+    family: str
+    quantity: int
+    release: bool = False
+
+
+class BalanceSquadsRequest(BaseModel):
+    city_id: Optional[str] = None
+    army_ids: Optional[list[str]] = None
+
+
+class SnapshotTargetsRequest(BaseModel):
+    city_id: Optional[str] = None
+    army_ids: Optional[list[str]] = None
+
+
 class ArenaJoinRequest(BaseModel):
     warrior_id: Optional[str] = None
     scholar_id: Optional[str] = None
@@ -571,6 +622,125 @@ def create_app(
                 army_ids=req.army_ids if req is not None else None,
                 train_morale_goal=req.train_morale_goal if req is not None else None,
                 city_id=req.city_id if req is not None else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.get("/api/accounts/{key}/military", dependencies=[Depends(require_admin)])
+    def get_military(key: str, city_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return {"military": sess.inspect_military(city_id=city_id)}
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/military/save-army", dependencies=[Depends(require_admin)])
+    def military_save_army(key: str, req: SaveArmyRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_save_army(
+                city_id=req.city_id.strip() or None,
+                army_id=req.army_id,
+                officer_id=req.officer_id,
+                advisor_id=req.advisor_id,
+                units_by_family=req.units,
+                default_formation=req.default_formation,
+                default_tactic=req.default_tactic,
+                retreat_below=req.retreat_below,
+                default_plan=req.default_plan,
+                update_target=req.update_target,
+                auto_select=req.auto_select,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/military/equip", dependencies=[Depends(require_admin)])
+    def military_equip(key: str, req: EquipArmyRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            pairs = [
+                (str(item.get("unit") or ""), list(item.get("gear") or []))
+                for item in req.unit_gears
+            ]
+            return sess.manual_equip_army(
+                city_id=req.city_id.strip() or None,
+                army_id=req.army_id,
+                unit_gears=pairs,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/military/release-army", dependencies=[Depends(require_admin)])
+    def military_release_army(key: str, req: ReleaseArmyRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_release_army(
+                city_id=req.city_id.strip() or None,
+                army_id=req.army_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/military/recruit", dependencies=[Depends(require_admin)])
+    def military_recruit(key: str, req: RecruitTroopsRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_recruit_troops(
+                city_id=req.city_id.strip() or None,
+                unit_id=req.unit_id,
+                quantity=req.quantity,
+                barracks_copy=req.barracks_copy,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/military/transfer", dependencies=[Depends(require_admin)])
+    def military_transfer(key: str, req: TransferTroopsRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_transfer_troops(
+                city_id=req.city_id.strip() or None,
+                from_army_id=req.from_army_id,
+                to_army_id=req.to_army_id,
+                family=req.family,
+                quantity=req.quantity,
+                release=req.release,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/thaophat/balance", dependencies=[Depends(require_admin)])
+    def balance_thaophat_squads(key: str, req: Optional[BalanceSquadsRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_balance_squads(
+                city_id=req.city_id if req is not None else None,
+                army_ids=req.army_ids if req is not None else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/thaophat/snapshot-targets", dependencies=[Depends(require_admin)])
+    def snapshot_thaophat_targets(key: str, req: Optional[SnapshotTargetsRequest] = None) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.snapshot_thao_phat_targets(
+                city_id=req.city_id if req is not None else None,
+                army_ids=req.army_ids if req is not None else None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

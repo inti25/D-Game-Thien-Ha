@@ -108,6 +108,22 @@ _Avoid_: Arena lineup, đội hình tạm
 Trang bị chiến đấu gắn cho từng binh chủng (gồm 5 bậc Giáp, 5 bậc Vũ khí, 5 bậc Chiến mã và *Lõi Công thành xa*), được chế tạo tại **Xưởng Quân giới** để cấp cho quân đội (riêng **Biên chế Lôi Đài** dùng bản bậc 5 miễn phí với 1 ô Chính đúng chủng loại và 2 ô Phụ tùy chọn).
 _Avoid_: Gear, item, equipment
 
+**Đội quân**:
+Một đơn vị tác chiến biên chế tại Binh Trường của **Thành trì**, gồm Võ tướng chỉ huy, Mưu sĩ (tùy chọn), quân số theo 4 binh chủng và **Quân giới** trang bị từ kho thành.
+_Avoid_: army, squad, đạo
+
+**Biên chế Quân đội**:
+Cấu hình và thao tác lập mới, chỉnh sửa, trang bị **Quân giới**, chuyển quân hoặc giải thể **Đội quân** tại Binh Trường (tách biệt với **Biên chế Lôi Đài**).
+_Avoid_: setup quân, build đội, lineup
+
+**Định mức Biên chế**:
+Quân số mục tiêu theo 4 binh chủng gắn với từng **Đội quân** trong cấu hình Thảo phạt làm căn cứ tự động bù quân.
+_Avoid_: squad_targets, preset quân, template đội
+
+**San đều Quân**:
+Thao tác điều chuyển binh lính qua lại giữa các **Đội quân** nhàn rỗi cùng **Thành trì** (cùng bộ **Quân giới** trên binh chủng đó) để cân bằng quân số trước khi xuất kích.
+_Avoid_: balance troops, auto split, chia lại quân
+
 ## Quân giới & Chế tạo
 
 **Xưởng Quân giới**:

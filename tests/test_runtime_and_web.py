@@ -916,3 +916,151 @@ def test_web_craft_sync_manual_start_cancel_and_task(tmp_path):
 
 
 
+
+
+def test_thao_phat_profile_military_roundtrip_and_cli_army_parser(tmp_path):
+    store = ProfileStore("inti25", "S1", base_dir=tmp_path)
+    prof = Profile(username="inti25", server_id="S1")
+    prof.thao_phat.auto_refill = True
+    prof.thao_phat.allow_partial_refill = True
+    prof.thao_phat.auto_balance = True
+    prof.thao_phat.auto_recruit = True
+    prof.thao_phat.recruit_reserve_pop = 250
+    prof.thao_phat.recruit_reserve_gold = 10000
+    prof.thao_phat.squad_targets = {
+        "a1": {"infantry": 500, "archery": 300, "cavalry": 0, "siege": 2},
+        "empty": {"infantry": 0, "archery": 0, "cavalry": 0, "siege": 0},
+    }
+    store.save(prof)
+    loaded = store.load()
+    assert loaded.thao_phat.auto_refill is True
+    assert loaded.thao_phat.allow_partial_refill is True
+    assert loaded.thao_phat.auto_balance is True
+    assert loaded.thao_phat.auto_recruit is True
+    assert loaded.thao_phat.recruit_reserve_pop == 250
+    assert loaded.thao_phat.recruit_reserve_gold == 10000
+    assert loaded.thao_phat.squad_targets == {
+        "a1": {"infantry": 500, "archery": 300, "cavalry": 0, "siege": 2}
+    }
+
+    parser = cli.build_parser()
+    args_army = parser.parse_args(["army", "--action", "save", "--officer", "vo1", "--infantry", "100", "--siege", "2", "--select"])
+    assert args_army.command == "army"
+    assert args_army.action == "save"
+    assert args_army.siege == 2
+    assert args_army.select is True
+
+    args_tp = parser.parse_args([
+        "thao-phat",
+        "--auto-refill",
+        "--allow-partial-refill",
+        "--auto-balance",
+        "--auto-recruit",
+        "--reserve-pop", "100",
+        "--reserve-gold", "5000",
+        "--snapshot-targets",
+    ])
+    assert args_tp.auto_refill is True
+    assert args_tp.auto_balance is True
+    assert args_tp.reserve_pop == 100
+    assert args_tp.snapshot_targets is True
+
+
+def test_web_military_endpoints_and_runtime_prune(tmp_path):
+    class _MockMilGateway:
+        def __init__(self):
+            self.calls = []
+            self.state = {
+                "city": {"id": "c1", "title": "Càn", "level": 2, "available": 500, "buildings": [{"type": "barracks", "copy": 1, "level": 5}]},
+                "resources": {"grain": 5000, "wood": 0, "stone": 0, "iron": 0, "gold": 50000},
+                "lord": {"funds": {"coin": 100}},
+                "services": {
+                    "technology": {"leadership": 1},
+                    "military": {
+                        "armyLimit": 4,
+                        "jobs": [],
+                        "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 500}],
+                        "availableUnits": [{"copy": 1, "units": [{"id": "infantry_1", "name": "Bộ binh", "type": "infantry", "population": 1, "price": {"gold": 50}}]}],
+                        "workshops": {"armory": [{"id": "gear:armor:1", "type": "armor", "tier": 1, "label": "Bì Giáp", "count": 200}]},
+                        "officers": [
+                            {"id": "vo1", "title": "Quan Vũ", "kind": "Võ", "level": 10, "quality": 5},
+                            {"id": "vo2", "title": "Trương Phi", "kind": "Võ", "level": 10, "quality": 5},
+                        ],
+                        "armies": [
+                            {
+                                "id": "a1",
+                                "officer": "vo1",
+                                "officerTitle": "Quan Vũ",
+                                "status": "idle",
+                                "stationed": True,
+                                "units": 100,
+                                "load": 100,
+                                "capacity": 2000,
+                                "morale": 80,
+                                "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                            },
+                            {
+                                "id": "a2",
+                                "officer": "vo2",
+                                "officerTitle": "Trương Phi",
+                                "status": "idle",
+                                "stationed": True,
+                                "units": 40,
+                                "load": 40,
+                                "capacity": 2000,
+                                "morale": 80,
+                                "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 40, "gear": [None, None, None]}],
+                            },
+                        ],
+                    },
+                    "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+                },
+            }
+
+        def get_state(self, city_id=None, **kwargs):
+            return self.state
+
+        def district_action(self, action, target="", option="", **kwargs):
+            self.calls.append((action, target, option))
+            return {"ok": True}
+
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+    sess.logged_in = True
+    gw = _MockMilGateway()
+    sess.gateway = gw
+    sess.profile.thao_phat.army_ids = ["a1", "a2"]
+
+    app = create_app(base_dir=tmp_path, manager=mgr, allow_no_auth=True)
+    client = TestClient(app)
+    enc = quote(sess.key, safe="")
+
+    r = client.get(f"/api/accounts/{enc}/military")
+    assert r.status_code == 200
+    assert r.json()["military"]["army_limit"] == 4
+
+    r = client.post(f"/api/accounts/{enc}/thaophat/snapshot-targets", json={"army_ids": ["a1", "a2"]})
+    assert r.status_code == 200
+    assert sess.profile.thao_phat.squad_targets["a1"]["infantry"] == 100
+
+    r = client.post(f"/api/accounts/{enc}/thaophat/balance", json={"army_ids": ["a1", "a2"]})
+    assert r.status_code == 200
+    assert len(r.json()["transfers"]) == 1
+    assert gw.calls[-1][0] == "transfer-troops"
+
+    r = client.post(f"/api/accounts/{enc}/military/equip", json={"army_id": "a1", "unit_gears": [{"unit": "infantry_1", "gear": ["gear:armor:1", None, None]}]})
+    assert r.status_code == 200
+    assert gw.calls[-1][0] == "equip"
+
+    r = client.post(f"/api/accounts/{enc}/military/recruit", json={"unit_id": "infantry_1", "quantity": 10})
+    assert r.status_code == 200
+    assert gw.calls[-1] == ("recruit-troops", "infantry_1", "1~10")
+
+    r = client.post(f"/api/accounts/{enc}/military/save-army", json={"army_id": "a1", "officer_id": "vo1", "units": {"infantry": 120}})
+    assert r.status_code == 200
+    assert sess.profile.thao_phat.squad_targets["a1"]["infantry"] == 120
+
+    r = client.post(f"/api/accounts/{enc}/military/release-army", json={"army_id": "a1"})
+    assert r.status_code == 200
+    assert "a1" not in sess.profile.thao_phat.army_ids
+    assert "a1" not in sess.profile.thao_phat.squad_targets

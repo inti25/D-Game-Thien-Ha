@@ -3,7 +3,7 @@
 ## Tính năng chính
 1. **Xây dựng (`building`)**: Nâng cấp công trình chính (`copy < 101`) và lô đất phụ (`copy >= 101`), hỗ trợ nâng đồng đều, xếp hàng đợi (`queue`), tự động tăng tốc bằng Coin (`speed-build`: `half`/`hour`), kích hoạt gói 3 suất xây (`build-pass`) và tự động an dân (`civic-aid`).
 2. **Nghiên cứu (`research`)**: Tự động nghiên cứu 21 khoa kỹ tại Đại Học Điện (tối đa Lv.35), tính chính xác chi phí Vàng theo bảng `Kf` (`v2` option), hỗ trợ xếp tối đa 3 đề tài chờ mỗi điện và đa Đại Học Điện.
-3. **Thảo phạt (`thaophat`) & Giám sát Chiến trường (`battle`)**: Tự động đánh 3 chiến dịch (`grass-bandits` Sơn tặc, `raiders` Đổng Trác, `mountain-bandits` Quan Độ), tự luyện sĩ khí (`train-army`), chiêu binh (`recruit-troops`). Lõi chiến thuật dùng chung `dthienha/battle.py` (`profile.battle`) tự động **phân bổ đồng đều** các đạo quân (`spread`) hoặc dồn địch yếu/mạnh nhất, chỉnh **đội hình khắc chế riêng từng đạo** (fallback ma trận 5×5 khi địch chưa lộ trận), chống gửi trùng lệnh giữa Thảo phạt và Giám sát Chiến trường (`OrderGuard`).
+3. **Thảo phạt (`thaophat`) & Giám sát Chiến trường (`battle`)**: Tự động đánh 3 chiến dịch (`grass-bandits` Sơn tặc, `raiders` Đổng Trác, `mountain-bandits` Quan Độ), **Biên chế Quân đội** đầy đủ (`save-army`, `equip`, `release-army`, `recruit-troops`, `transfer-troops` cho cả 4 binh chủng), tự bù quân theo **Định mức Biên chế** từng đội, **San đều Quân**, tự luyện sĩ khí (`train-army`). Lõi chiến thuật dùng chung `dthienha/battle.py` (`profile.battle`) tự động **phân bổ đồng đều** các đạo quân (`spread`) hoặc dồn địch yếu/mạnh nhất, chỉnh **đội hình khắc chế riêng từng đạo** (fallback ma trận 5×5 khi địch chưa lộ trận), chống gửi trùng lệnh giữa Thảo phạt và Giám sát Chiến trường (`OrderGuard`).
 4. **3 giao diện dùng chung lõi**: CLI (`dthienha`), Web Dashboard (`dthienha-web` / FastAPI), và Desktop GUI (`DThienHa.py` / Tkinter). Cả Web Dashboard và Desktop GUI đều theo bố cục Sidebar đa tài khoản của `auto-linhvuong-tq`: tab **Nội Chính & Nghiên Cứu** hiển thị bảng công trình thực tế theo từng thành (gom nhóm, chỉnh `Cấp MT` 1..35, **Đồng bộ Bảo toàn**), bảng đủ 21 khoa kỹ tiếng Việt, tab **Thảo Phạt** chọn đội quân trực tiếp kèm nhật ký, tab **Tổng Quan & Quân Đội**, tự động lưu hồ sơ và nút toggle riêng cho từng tính năng.
 
 ## Lưu ý đăng nhập (Cloudflare Turnstile)
@@ -38,6 +38,7 @@ dthienha inspect --browser-login
 dthienha build
 dthienha research
 dthienha thao-phat --camp grass-bandits --target-mode spread
+dthienha army --action list
 dthienha battle --target-mode spread
 
 # Chạy đồng thời cả 3 tác vụ

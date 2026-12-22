@@ -39,6 +39,7 @@ from ..catalog import (
     resolve_auto_train_goal,
 )
 from ..gateway import DThienHaGateway, GatewayError, SessionExpiredError
+from ..military import balance_selected_squads, refill_selected_squads
 from .base import format_duration_s, is_army_combat_ready, now_ms_from_state
 
 logger = logging.getLogger("dthienha.tasks.thao_phat")
@@ -111,7 +112,14 @@ class ThaoPhatTask:
         target_mode: str = "spread",
         order_guard: Optional[OrderGuard] = None,
         battle_config_getter: Optional[Callable[[], BattleTacticsConfig]] = None,
+        auto_refill: bool = False,
+        allow_partial_refill: bool = False,
+        auto_balance: bool = False,
+        squad_targets: Optional[dict[str, dict[str, int]]] = None,
+        squad_targets_getter: Optional[Callable[[], dict[str, dict[str, int]]]] = None,
         auto_recruit: bool = False,
+        recruit_reserve_pop: int = 0,
+        recruit_reserve_gold: int = 0,
         recruit_unit_id: str = "",
         recruit_target_count: int = 0,
         max_runs: int = 0,
@@ -142,7 +150,14 @@ class ThaoPhatTask:
         self.target_mode = target_mode if target_mode in TARGET_MODES else "spread"
         self.order_guard = order_guard if order_guard is not None else OrderGuard()
         self._battle_config_getter = battle_config_getter
+        self.auto_refill = bool(auto_refill)
+        self.allow_partial_refill = bool(allow_partial_refill)
+        self.auto_balance = bool(auto_balance)
+        self.squad_targets: dict[str, dict[str, int]] = dict(squad_targets or {})
+        self._squad_targets_getter = squad_targets_getter
         self.auto_recruit = bool(auto_recruit)
+        self.recruit_reserve_pop = max(0, int(recruit_reserve_pop or 0))
+        self.recruit_reserve_gold = max(0, int(recruit_reserve_gold or 0))
         self.recruit_unit_id = str(recruit_unit_id or "")
         self.recruit_target_count = max(0, int(recruit_target_count))
         self.max_runs = max(0, int(max_runs))
@@ -164,6 +179,11 @@ class ThaoPhatTask:
             use_advisor_plan=self.use_advisor_plan or self.plan,
             retreat_below=self.retreat_below,
         )
+
+    def _current_squad_targets(self) -> dict[str, dict[str, int]]:
+        if self._squad_targets_getter is not None:
+            return self._squad_targets_getter() or {}
+        return self.squad_targets
 
     def reset(self) -> None:
         self.order_guard.clear()
@@ -226,7 +246,11 @@ class ThaoPhatTask:
         for a in found:
             name = str(a.get("officerTitle") or a.get("id") or "?")
             morale_f = float(a.get("morale") or 0)
-            if morale_f < self.min_morale:
+            if a.get("wounded"):
+                reasons.append(f"{name} (tướng trọng thương)")
+            elif a.get("missingCore"):
+                reasons.append(f"{name} (thiếu Lõi Công thành xa)")
+            elif morale_f < self.min_morale:
                 reasons.append(f"{name} (sĩ khí {int(round(morale_f))}/{self.min_morale})")
             elif not is_army_combat_ready(a):
                 reasons.append(f"{name} ({a.get('status') or 'chưa sẵn sàng'})")
@@ -470,7 +494,7 @@ class ThaoPhatTask:
             self.notify(f"Đã hoàn thành đủ {self.runs_completed}/{self.max_runs} lượt Thảo phạt.")
             return "max_runs_reached"
 
-        if self._maybe_recruit(state):
+        if not self.auto_refill and self._maybe_recruit(state):
             self._next_wait_s = 3.0
             return "recruited"
 
@@ -478,6 +502,71 @@ class ThaoPhatTask:
             self.notify("Chưa chọn đội quân xuất kích — hãy tick ít nhất 1 đội trong danh sách.")
             self._next_wait_s = 25.0
             return "no_army_selected"
+
+        # Bước 1: Tự bù quân theo Định mức Biên chế (chạy trước San đều & Luyện sĩ khí)
+        if self.auto_refill:
+            targets = self._current_squad_targets()
+            try:
+                refill_res = refill_selected_squads(
+                    self.gateway,
+                    self.city_id or str(city.get("id") or ""),
+                    state,
+                    self.army_ids,
+                    targets,
+                    auto_recruit=self.auto_recruit,
+                    reserve_pop=self.recruit_reserve_pop,
+                    reserve_gold=self.recruit_reserve_gold,
+                    notify=self.notify,
+                )
+            except SessionExpiredError:
+                raise
+            except GatewayError as exc:
+                self.notify(f"Lỗi khi tự bù quân: {exc}")
+                self._next_wait_s = 15.0
+                return "refill_failed"
+            if refill_res["refilled"] or refill_res["recruited"]:
+                self._next_wait_s = 3.0
+                return "refilled"
+            if not refill_res["complete"]:
+                reasons_txt = "; ".join(refill_res["unmet_reasons"]) or "chưa rõ nguyên nhân"
+                if not self.allow_partial_refill:
+                    dues = refill_res["waiting_training_dues"]
+                    if dues:
+                        rem_s = max(2.0, (min(dues) - now_ms) / 1000.0)
+                        self._next_wait_s = min(rem_s + 1.0, 60.0)
+                    else:
+                        self._next_wait_s = 20.0
+                    self.notify(f"Tạm chờ bù đủ Định mức Biên chế: {reasons_txt}.")
+                    return "waiting_refill"
+                self.notify(f"Cảnh báo: bù quân chưa đủ ({reasons_txt}), vẫn tiếp tục theo tùy chọn cho phép xuất quân thiếu.")
+
+        # Bước 2: Tự san đều quân (chạy trước Luyện sĩ khí vì máy chủ khóa khi training)
+        if self.auto_balance:
+            try:
+                bal_res = balance_selected_squads(
+                    self.gateway,
+                    self.city_id or str(city.get("id") or ""),
+                    state,
+                    self.army_ids,
+                    notify=self.notify,
+                )
+            except SessionExpiredError:
+                raise
+            except GatewayError as exc:
+                self.notify(f"Lỗi khi tự san đều quân: {exc}")
+                self._next_wait_s = 15.0
+                return "balance_failed"
+            if bal_res["transfers"]:
+                self._next_wait_s = 3.0
+                return "balanced"
+            if bal_res["waiting_training_dues"]:
+                soonest = min(bal_res["waiting_training_dues"])
+                rem_s = max(2.0, (soonest - now_ms) / 1000.0)
+                self._next_wait_s = min(rem_s + 1.0, 60.0)
+                self.notify(
+                    f"Đang chờ luyện sĩ khí xong để san đều quân (sớm nhất còn {format_duration_s(rem_s)})."
+                )
+                return "waiting_balance"
 
         train_status = self._check_and_train_morale(state, now_ms)
         if train_status is not None:

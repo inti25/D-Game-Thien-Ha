@@ -31,13 +31,26 @@ from .catalog import (
     CAMPAIGN_CATALOG,
     DEFAULT_BASE_URL,
     GEAR_CATALOG,
+    MAX_CAMPAIGN_ARMIES,
     TARGET_MODES,
     TECH_LABELS,
+    TROOP_KINDS,
+    TROOP_ORDER,
     WORKSHOP_LABELS,
 )
 from .engine import AutomationEngine
 from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
-from .military import provision_squads, train_army_morale
+from .military import (
+    balance_selected_squads,
+    equip_army_gear,
+    provision_squads,
+    recruit_troops,
+    release_army,
+    save_army,
+    summarize_military_state,
+    train_army_morale,
+    transfer_troops,
+)
 from .paths import browser_profile_dir
 from .profile import BuildingCityConfig, BuildingPlan, CraftPlan, ProfileStore, TechPlan
 from .session_store import SessionCookieStore
@@ -584,14 +597,175 @@ def _cmd_battle(args: argparse.Namespace) -> int:
     return _run_loop(engine, "Giám sát Chiến trường")
 
 
+def _cmd_army(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    store = ProfileStore(username, server_id)
+    profile = store.load()
+    tp = profile.thao_phat
+    city_id = args.city_id or cfg.get("city_id") or tp.city_id
+    state = gw.get_state(city_id=city_id or None, full_sync=True)
+    resolved_city = city_id or str((state.get("city") or {}).get("id") or "")
+    action = args.action
+
+    if action == "list":
+        mil = summarize_military_state(state)
+        print(
+            f"=== Binh Trường {mil['city_title'] or resolved_city} "
+            f"({len(mil['armies'])}/{mil['army_limit']} đội | Binh Trường #{mil['barracks_copy']} | "
+            f"Dân rảnh: {mil['available_pop']:,} | Vàng: {int(mil['gold']):,}) ==="
+        )
+        res_txt = ", ".join(f"{r['name']}={r['count']:,}" for r in mil["recruits"]) or "trống"
+        print(f"Kho dự bị: {res_txt}")
+        for a in mil["armies"]:
+            cnt_txt = ", ".join(f"{TROOP_KINDS[k]}={a['counts'][k]:,}" for k in TROOP_ORDER if a["counts"][k] > 0)
+            tgt = tp.squad_targets.get(a["id"])
+            tgt_txt = ", ".join(f"{k}={v}" for k, v in (tgt or {}).items() if v > 0) or "—"
+            print(
+                f"  • id={a['id']} | {a['officerTitle']} + {a['advisorTitle'] or '—'} "
+                f"| {cnt_txt} | {a['load']}/{a['capacity']} chỗ | định mức={tgt_txt} "
+                f"| sĩ khí={a['morale']} | trạng thái={a['status']}"
+            )
+            if a["gear_summary"]:
+                print(f"      Quân giới: {a['gear_summary']}")
+        return 0
+
+    if action == "save":
+        if not args.officer:
+            raise ValueError("Cần truyền --officer khi dùng --action save.")
+        units = {
+            "infantry": int(args.infantry or 0),
+            "archery": int(args.archery or 0),
+            "cavalry": int(args.cavalry or 0),
+            "siege": int(args.siege or 0),
+        }
+        before_ids = {
+            str(a.get("id") or "")
+            for a in (((state.get("services") or {}).get("military") or {}).get("armies") or [])
+            if isinstance(a, dict) and a.get("id")
+        }
+        save_army(
+            gw,
+            resolved_city,
+            args.officer,
+            args.advisor or None,
+            units,
+            army_id=args.army_id or "",
+            default_formation=args.formation or "truy",
+            default_tactic=args.tactic or "balanced",
+            retreat_below=int(args.retreat_below or 0),
+            default_plan=args.plan or "",
+        )
+        aid = args.army_id or ""
+        if not aid:
+            after = gw.get_state(city_id=resolved_city, full_sync=True)
+            for a in (((after.get("services") or {}).get("military") or {}).get("armies") or []):
+                cand = str(a.get("id") or "")
+                if cand and cand not in before_ids:
+                    aid = cand
+                    break
+        changed = False
+        if not args.no_update_target and aid and sum(units.values()) > 0:
+            tp.squad_targets[aid] = units
+            changed = True
+        if args.select and aid and aid not in tp.army_ids and len(tp.army_ids) < MAX_CAMPAIGN_ARMIES:
+            tp.army_ids.append(aid)
+            changed = True
+        if changed:
+            store.save(profile)
+        print(f"Đã lưu Đội quân {aid or '(mới)'}: {units}")
+        return 0
+
+    if action == "equip":
+        if not args.army_id or not args.gear:
+            raise ValueError("Cần truyền --army-id và --gear dạng 'infantry_1=gear:armor:1,,;archery_1=gear:weapon:1,,'.")
+        unit_gears: list[tuple[str, list[Optional[str]]]] = []
+        for seg in str(args.gear).split(";"):
+            seg = seg.strip()
+            if not seg or "=" not in seg:
+                continue
+            uid, raw_slots = seg.split("=", 1)
+            slots: list[Optional[str]] = [s.strip() or None for s in raw_slots.split(",")]
+            while len(slots) < 3:
+                slots.append(None)
+            unit_gears.append((uid.strip(), slots[:3]))
+        equip_army_gear(gw, resolved_city, args.army_id, unit_gears)
+        print(f"Đã cập nhật Quân giới cho đội {args.army_id}.")
+        return 0
+
+    if action == "release":
+        if not args.army_id:
+            raise ValueError("Cần truyền --army-id khi dùng --action release.")
+        release_army(gw, resolved_city, args.army_id)
+        if args.army_id in tp.army_ids or args.army_id in tp.squad_targets:
+            tp.army_ids = [x for x in tp.army_ids if x != args.army_id]
+            tp.squad_targets.pop(args.army_id, None)
+            store.save(profile)
+        print(f"Đã giải thể Đội quân {args.army_id}.")
+        return 0
+
+    if action == "recruit":
+        if not args.unit or not args.qty or int(args.qty) <= 0:
+            raise ValueError("Cần truyền --unit và --qty > 0 khi dùng --action recruit.")
+        mil = summarize_military_state(state)
+        b_copy = int(args.barracks_copy) if args.barracks_copy else int(mil["barracks_copy"] or 1)
+        recruit_troops(gw, resolved_city, args.unit, int(args.qty), barracks_copy=b_copy)
+        print(f"Đã chiêu binh {int(args.qty):,} {args.unit} (Binh Trường #{b_copy}).")
+        return 0
+
+    if action == "transfer":
+        if not args.from_army or not args.to_army or not args.family or not args.qty:
+            raise ValueError("Cần truyền --from-army, --to-army, --family và --qty.")
+        transfer_troops(
+            gw,
+            resolved_city,
+            args.from_army,
+            args.to_army,
+            args.family,
+            int(args.qty),
+            release=bool(args.release),
+        )
+        if args.release:
+            tp.army_ids = [x for x in tp.army_ids if x != args.from_army]
+            tp.squad_targets.pop(args.from_army, None)
+            store.save(profile)
+        print(f"Đã chuyển {int(args.qty):,} {args.family}: {args.from_army} → {args.to_army}.")
+        return 0
+
+    if action == "balance":
+        army_ids = [a.strip() for a in str(args.army_ids).split(",") if a.strip()] if args.army_ids else tp.army_ids
+        if len(army_ids) < 2:
+            raise ValueError("Cần ít nhất 2 đội quân (--army-ids hoặc chọn sẵn trong hồ sơ).")
+        res = balance_selected_squads(gw, resolved_city, state, army_ids, notify=print)
+        if not res["transfers"]:
+            print("Không có lệnh chuyển quân nào cần thực thi.")
+        return 0
+
+    raise ValueError(f"Hành động không hợp lệ: {action}")
+
+
 def _cmd_thao_phat(args: argparse.Namespace) -> int:
     cfg = _load_json_config(args.config)
     gw, username, server_id = _authenticate(args, cfg)
-    profile = ProfileStore(username, server_id).load()
+    store = ProfileStore(username, server_id)
+    profile = store.load()
     tp = profile.thao_phat
     bp = profile.battle
     city_id = args.city_id or cfg.get("city_id") or tp.city_id
     army_ids = [a.strip() for a in args.army_ids.split(",") if a.strip()] if args.army_ids else tp.army_ids
+    if args.snapshot_targets:
+        if not army_ids:
+            raise ValueError("Cần chọn đội quân (--army-ids hoặc trong hồ sơ) trước khi --snapshot-targets.")
+        snap_st = gw.get_state(city_id=city_id or None, full_sync=True)
+        mil = summarize_military_state(snap_st)
+        by_id = {a["id"]: a for a in mil["armies"]}
+        cnt = 0
+        for aid in army_ids:
+            if aid in by_id and sum(by_id[aid]["counts"].values()) > 0:
+                tp.squad_targets[aid] = dict(by_id[aid]["counts"])
+                cnt += 1
+        store.save(profile)
+        print(f"Đã chụp Định mức Biên chế cho {cnt} đội quân.")
     train_goal = args.train_morale if args.train_morale is not None else tp.train_morale_goal
     auto_train = (args.train_morale is not None) or tp.auto_train_morale
     min_morale = args.min_morale if args.min_morale is not None else tp.min_morale
@@ -611,7 +785,13 @@ def _cmd_thao_phat(args: argparse.Namespace) -> int:
         auto_counter_formation=False if args.no_counter_formation else bp.auto_counter_formation,
         use_advisor_plan=args.advisor_plan if args.advisor_plan is not None else bp.use_advisor_plan,
         target_mode=args.target_mode or bp.target_mode,
-        auto_recruit=tp.auto_recruit,
+        auto_refill=True if args.auto_refill else tp.auto_refill,
+        allow_partial_refill=True if args.allow_partial_refill else tp.allow_partial_refill,
+        auto_balance=True if args.auto_balance else tp.auto_balance,
+        squad_targets=dict(tp.squad_targets),
+        auto_recruit=True if args.auto_recruit else tp.auto_recruit,
+        recruit_reserve_pop=args.reserve_pop if args.reserve_pop is not None else tp.recruit_reserve_pop,
+        recruit_reserve_gold=args.reserve_gold if args.reserve_gold is not None else tp.recruit_reserve_gold,
         recruit_unit_id=tp.recruit_unit_id,
         recruit_target_count=tp.recruit_target_count,
         max_runs=args.max_runs if args.max_runs is not None else tp.max_runs,
@@ -777,6 +957,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("--train-morale", type=int, default=100, help="Luyện sĩ khí đến mức này (0 = không luyện)")
     p_pa.set_defaults(func=_cmd_prepare_armies)
 
+    p_army = sub.add_parser("army", help="Quản lý Biên chế Quân đội (list/save/equip/release/recruit/transfer/balance)")
+    _add_auth_args(p_army)
+    p_army.add_argument("--action", choices=["list", "save", "equip", "release", "recruit", "transfer", "balance"], default="list")
+    p_army.add_argument("--army-id", default=None)
+    p_army.add_argument("--officer", default=None)
+    p_army.add_argument("--advisor", default=None)
+    p_army.add_argument("--infantry", type=int, default=0)
+    p_army.add_argument("--archery", type=int, default=0)
+    p_army.add_argument("--cavalry", type=int, default=0)
+    p_army.add_argument("--siege", type=int, default=0)
+    p_army.add_argument("--formation", default="truy")
+    p_army.add_argument("--tactic", default="balanced")
+    p_army.add_argument("--retreat-below", type=int, default=0)
+    p_army.add_argument("--plan", default="")
+    p_army.add_argument("--no-update-target", action="store_true")
+    p_army.add_argument("--select", action="store_true")
+    p_army.add_argument("--unit", default=None)
+    p_army.add_argument("--gear", default=None, help="VD: infantry_1=gear:armor:1,,;archery_1=gear:weapon:1,,")
+    p_army.add_argument("--qty", type=int, default=None)
+    p_army.add_argument("--barracks-copy", type=int, default=None)
+    p_army.add_argument("--from-army", default=None)
+    p_army.add_argument("--to-army", default=None)
+    p_army.add_argument("--family", choices=list(TROOP_ORDER), default=None)
+    p_army.add_argument("--release", action="store_true")
+    p_army.add_argument("--army-ids", default=None)
+    p_army.set_defaults(func=_cmd_army)
+
     p_tp = sub.add_parser("thao-phat", help="Chạy tự động Thảo phạt")
     _add_auth_args(p_tp)
     p_tp.add_argument("--camp", choices=list(CAMPAIGN_CATALOG.keys()), default=None)
@@ -791,6 +998,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--no-counter-formation", action="store_true")
     p_tp.add_argument("--target-mode", choices=list(TARGET_MODES.keys()), default=None, help="Chế độ phân bổ mục tiêu")
     p_tp.add_argument("--advisor-plan", default=None, help="Mưu kế Mưu sĩ: auto|ambush|onslaught|flood|fire|counter")
+    p_tp.add_argument("--auto-refill", action="store_true", help="Tự bù quân theo Định mức Biên chế")
+    p_tp.add_argument("--allow-partial-refill", action="store_true", help="Cho phép xuất quân khi bù chưa đủ")
+    p_tp.add_argument("--auto-balance", action="store_true", help="Tự san đều quân giữa các đội đã chọn")
+    p_tp.add_argument("--auto-recruit", action="store_true", help="Tự chiêu binh khi kho dự bị thiếu")
+    p_tp.add_argument("--reserve-pop", type=int, default=None, help="Ngưỡng Dự trữ Dân nhàn rỗi")
+    p_tp.add_argument("--reserve-gold", type=int, default=None, help="Ngưỡng Dự trữ Vàng")
+    p_tp.add_argument("--snapshot-targets", action="store_true", help="Chụp quân số hiện tại làm Định mức Biên chế")
     p_tp.add_argument("--max-runs", type=int, default=None)
     p_tp.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_tp.set_defaults(func=_cmd_thao_phat)

@@ -20,6 +20,10 @@ from .catalog import (
     ARENA_SESSIONS,
     ARENA_TACTICS,
     ARENA_TROOP_KINDS,
+    ARMY_DEFAULT_PLAN_OPTIONS,
+    ARMY_FORMATIONS,
+    ARMY_RETREAT_OPTIONS,
+    ARMY_TACTICS,
     BUILDING_LABELS,
     CAMPAIGN_LABELS,
     CIVIC_AID_LABELS,
@@ -35,10 +39,15 @@ from .catalog import (
     TASK_LABELS,
     TECH_LABELS,
     TRAIN_MORALE_GOALS,
+    TROOP_KINDS,
+    TROOP_LOAD_WEIGHT,
+    TROOP_MAIN_GEAR_TYPE,
+    TROOP_ORDER,
     WORKSHOP_CATALOG,
     WORKSHOP_LABELS,
 )
 from .gateway import GatewayError
+from .military import calc_gear_limited_troop_cap, evaluate_transfer
 from .paths import browser_profile_dir, ephemeral_browser_profile_dir
 from .profile import (
     BuildingCityConfig,
@@ -738,11 +747,17 @@ class DThienHaApp(tk.Tk):
         self.var_tp_min_morale = tk.IntVar(value=20)
         self.var_tp_train = tk.BooleanVar(value=False)
         self.var_tp_interval = tk.IntVar(value=10)
+        self.var_tp_auto_refill = tk.BooleanVar(value=False)
+        self.var_tp_allow_partial = tk.BooleanVar(value=False)
+        self.var_tp_auto_balance = tk.BooleanVar(value=False)
+        self.var_tp_auto_recruit = tk.BooleanVar(value=False)
+        self.var_tp_rsv_pop = tk.IntVar(value=0)
+        self.var_tp_rsv_gold = tk.IntVar(value=0)
 
         grid = tk.Frame(f_cfg, bg=CARD)
         grid.pack(fill="x", padx=8, pady=6)
         tk.Label(grid, text="Thành trì:", bg=CARD, fg=MUTED).grid(row=0, column=0, sticky="w", pady=3)
-        self.cb_tp_city = _LabeledCombobox(grid, {"": "Mặc định (Thành chính)"}, width=20, on_change=self._schedule_auto_save)
+        self.cb_tp_city = _LabeledCombobox(grid, {"": "Mặc định (Thành chính)"}, width=20, on_change=self._on_tp_city_changed)
         self.cb_tp_city.widget.grid(row=0, column=1, padx=4, sticky="w")
 
         tk.Label(grid, text="Chiến dịch:", bg=CARD, fg=MUTED).grid(row=0, column=2, sticky="w")
@@ -788,22 +803,55 @@ class DThienHaApp(tk.Tk):
         self.btn_tgl_tp.pack(side="right", padx=4)
         self.btn_tp_train_now = ttk.Button(act, text="🏋️ Luyện sĩ khí", style="Action.TButton", command=self._on_manual_train_morale)
         self.btn_tp_train_now.pack(side="right", padx=4)
-        ttk.Button(act, text="🔄 Tải quân", style="Primary.TButton", command=self._on_refresh_all).pack(side="right", padx=4)
+        ttk.Button(act, text="🔄 Tải quân", style="Primary.TButton", command=self._on_tp_refresh).pack(side="right", padx=4)
 
-        f_armies = ttk.LabelFrame(tab, text="🛡️ Đội quân xuất kích (bắt buộc tick chọn — toàn bộ đội đã tick phải đạt Sĩ khí tối thiểu)", style="Card.TLabelframe")
+        act2 = tk.Frame(f_cfg, bg=CARD)
+        act2.pack(fill="x", padx=8, pady=(0, 6))
+        ttk.Checkbutton(act2, text="Tự bù quân", variable=self.var_tp_auto_refill, command=self._schedule_auto_save).pack(side="left")
+        ttk.Checkbutton(act2, text="Cho phép xuất quân thiếu", variable=self.var_tp_allow_partial, command=self._schedule_auto_save).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(act2, text="Tự san đều quân", variable=self.var_tp_auto_balance, command=self._schedule_auto_save).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(act2, text="Tự chiêu binh", variable=self.var_tp_auto_recruit, command=self._schedule_auto_save).pack(side="left", padx=(8, 0))
+        tk.Label(act2, text="Dự trữ Dân:", bg=CARD, fg=MUTED).pack(side="left", padx=(10, 2))
+        ttk.Spinbox(act2, from_=0, to=9999999, textvariable=self.var_tp_rsv_pop, width=8, command=self._schedule_auto_save).pack(side="left")
+        tk.Label(act2, text="Dự trữ Vàng:", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(act2, from_=0, to=999999999, textvariable=self.var_tp_rsv_gold, width=10, command=self._schedule_auto_save).pack(side="left")
+
+        f_armies = ttk.LabelFrame(tab, text="🛡️ Đội quân & Biên chế Quân đội", style="Card.TLabelframe")
         f_armies.pack(fill="x", padx=8, pady=4)
-        self.army_tree = ttk.Treeview(f_armies, columns=("sel", "units", "morale", "status"), show="tree headings", height=6)
-        self.army_tree.heading("#0", text="Tướng")
+        mbar = tk.Frame(f_armies, bg=CARD)
+        mbar.pack(fill="x", padx=6, pady=(6, 2))
+        ttk.Button(mbar, text="➕ Lập đội mới", style="Primary.TButton", command=lambda: self._open_save_army_dialog(None)).pack(side="left", padx=(0, 4))
+        ttk.Button(mbar, text="✏️ Sửa", style="Action.TButton", command=self._on_edit_selected_army).pack(side="left", padx=2)
+        ttk.Button(mbar, text="🛡️ Quân giới", style="Action.TButton", command=self._on_equip_selected_army).pack(side="left", padx=2)
+        ttk.Button(mbar, text="⇄ Chuyển quân", style="Action.TButton", command=self._on_transfer_selected_army).pack(side="left", padx=2)
+        ttk.Button(mbar, text="🗑️ Giải đội", style="Action.TButton", command=self._on_release_selected_army).pack(side="left", padx=2)
+        ttk.Button(mbar, text="🪖 Chiêu binh", style="Action.TButton", command=self._open_recruit_dialog).pack(side="left", padx=(10, 2))
+        ttk.Button(mbar, text="📌 Lấy làm Định mức", style="Action.TButton", command=self._on_snapshot_tp_targets).pack(side="left", padx=2)
+        ttk.Button(mbar, text="⚖️ San đều Quân", style="Action.TButton", command=self._on_balance_tp_squads).pack(side="left", padx=2)
+        self.lbl_tp_mil_info = tk.Label(mbar, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9))
+        self.lbl_tp_mil_info.pack(side="right")
+
+        self.army_tree = ttk.Treeview(
+            f_armies,
+            columns=("sel", "units", "target", "gear", "morale", "status"),
+            show="tree headings",
+            height=6,
+        )
+        self.army_tree.heading("#0", text="Võ tướng / Mưu sĩ")
         self.army_tree.heading("sel", text="Chọn")
-        self.army_tree.heading("units", text="Quân số")
+        self.army_tree.heading("units", text="Quân / Sức chứa")
+        self.army_tree.heading("target", text="Định mức Biên chế")
+        self.army_tree.heading("gear", text="Quân giới")
         self.army_tree.heading("morale", text="Sĩ khí")
         self.army_tree.heading("status", text="Trạng thái")
-        self.army_tree.column("#0", width=220)
-        self.army_tree.column("sel", width=55, anchor="center")
-        self.army_tree.column("units", width=100, anchor="e")
-        self.army_tree.column("morale", width=80, anchor="center")
-        self.army_tree.column("status", width=140)
-        self.army_tree.pack(fill="x", padx=6, pady=6)
+        self.army_tree.column("#0", width=210)
+        self.army_tree.column("sel", width=46, anchor="center")
+        self.army_tree.column("units", width=130, anchor="e")
+        self.army_tree.column("target", width=170)
+        self.army_tree.column("gear", width=200)
+        self.army_tree.column("morale", width=62, anchor="center")
+        self.army_tree.column("status", width=110)
+        self.army_tree.pack(fill="x", padx=6, pady=(2, 6))
         self.army_tree.bind("<ButtonRelease-1>", self._on_army_tree_click)
 
         f_log = ttk.LabelFrame(tab, text="📜 Nhật ký Thảo Phạt", style="Card.TLabelframe")
@@ -1382,6 +1430,12 @@ class DThienHaApp(tk.Tk):
             self.var_tp_train.set(tp.auto_train_morale)
             self.cb_tp_train_goal.set_key(str(tp.train_morale_goal))
             self.var_tp_interval.set(int(tp.interval_seconds))
+            self.var_tp_auto_refill.set(tp.auto_refill)
+            self.var_tp_allow_partial.set(tp.allow_partial_refill)
+            self.var_tp_auto_balance.set(tp.auto_balance)
+            self.var_tp_auto_recruit.set(tp.auto_recruit)
+            self.var_tp_rsv_pop.set(tp.recruit_reserve_pop)
+            self.var_tp_rsv_gold.set(tp.recruit_reserve_gold)
             self._selected_army_ids = set(tp.army_ids)
 
             bt = prof.battle
@@ -1490,6 +1544,18 @@ class DThienHaApp(tk.Tk):
         tp.auto_train_morale = self.var_tp_train.get()
         tp.train_morale_goal = int(self.cb_tp_train_goal.get_key() or 0)
         tp.interval_seconds = max(2.0, float(self.var_tp_interval.get() or 10))
+        tp.auto_refill = bool(self.var_tp_auto_refill.get())
+        tp.allow_partial_refill = bool(self.var_tp_allow_partial.get())
+        tp.auto_balance = bool(self.var_tp_auto_balance.get())
+        tp.auto_recruit = bool(self.var_tp_auto_recruit.get())
+        try:
+            tp.recruit_reserve_pop = max(0, int(self.var_tp_rsv_pop.get() or 0))
+        except (tk.TclError, ValueError):
+            pass
+        try:
+            tp.recruit_reserve_gold = max(0, int(self.var_tp_rsv_gold.get() or 0))
+        except (tk.TclError, ValueError):
+            pass
         tp.army_ids = sorted(self._selected_army_ids)
 
         bt = prof.battle
@@ -1677,16 +1743,47 @@ class DThienHaApp(tk.Tk):
             self.ov_cities_tree.insert("", "end", text=ci.get("title"), values=(ci.get("level"), "Thành chính" if ci.get("main") else "Thành phụ"))
         for cp in st.get("campaigns") or []:
             self.ov_camps_tree.insert("", "end", text=cp.get("title"), values=(cp.get("cleared"), "Đã mở" if cp.get("unlocked") else "Chưa mở"))
-        for a in st.get("armies") or []:
+        tp_city_id = self.current_session.profile.thao_phat.city_id if self.current_session else ""
+        tp_st = self._state_by_city.get(tp_city_id) if tp_city_id else st
+        if tp_st is None:
+            tp_st = st
+        mil = tp_st.get("military") or {}
+        tp_armies = tp_st.get("armies") or []
+        targets = self.current_session.profile.thao_phat.squad_targets if self.current_session else {}
+        if mil:
+            res_parts = [f"{r['name']}: {r['count']:,}" for r in (mil.get("recruits") or [])]
+            self.lbl_tp_mil_info.config(
+                text=f"Đội: {len(tp_armies)}/{mil.get('army_limit', '?')} | Dự bị: {' · '.join(res_parts) or 'trống'}"
+            )
+        else:
+            self.lbl_tp_mil_info.config(text="")
+        short_map = {"infantry": "Bộ", "archery": "Cung", "cavalry": "Kỵ", "siege": "Xa"}
+        for a in tp_armies:
             aid = str(a.get("id") or "")
-            status = "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
+            if a.get("wounded"):
+                status = "Trọng thương"
+            elif a.get("missingCore"):
+                status = "Thiếu Lõi xa"
+            else:
+                status = "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
+            adv = a.get("advisorTitle")
+            title_txt = f"{a.get('officerTitle') or aid}" + (f" / {adv}" if adv else "")
+            cap = int(a.get("capacity") or 0)
+            load = int(a.get("load") or a.get("units") or 0)
+            unit_txt = f"{a.get('units', 0):,} ({load:,}/{cap:,})" if cap > 0 else f"{a.get('units', 0):,}"
+            tgt = targets.get(aid) or {}
+            tgt_txt = " · ".join(f"{short_map[k]} {tgt[k]:,}" for k in TROOP_ORDER if int(tgt.get(k) or 0) > 0) or "—"
+            gear_txt = str(a.get("gear_summary") or "—")
             self.army_tree.insert(
                 "",
                 "end",
                 iid=aid,
-                text=str(a.get("officerTitle") or aid),
-                values=("☑" if aid in self._selected_army_ids else "☐", f"{a.get('units', 0):,}", a.get("morale", 0), status),
+                text=title_txt,
+                values=("☑" if aid in self._selected_army_ids else "☐", unit_txt, tgt_txt, gear_txt, a.get("morale", 0), status),
             )
+        for a in st.get("armies") or []:
+            aid = str(a.get("id") or "")
+            status = "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
             self.ov_armies_tree.insert(
                 "",
                 "end",
@@ -1961,6 +2058,676 @@ class DThienHaApp(tk.Tk):
                 self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi tải khoa kỹ", m))
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def _get_tp_city_state(self) -> Optional[dict]:
+        tp_cid = self.current_session.profile.thao_phat.city_id if self.current_session else ""
+        if tp_cid and tp_cid in self._state_by_city:
+            return self._state_by_city[tp_cid]
+        return self._current_state
+
+    def _on_tp_city_changed(self, _key: str = "") -> None:
+        if self.current_session:
+            # Chỉ cập nhật city_id; không ghi đè army_ids của thành cũ vào thành mới trước khi nạp xong
+            self.current_session.profile.thao_phat.city_id = self.cb_tp_city.get_key().strip()
+            self._schedule_auto_save()
+        self._on_tp_refresh(save_ui=False)
+
+    def _on_tp_refresh(self, *, save_ui: bool = True) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        if save_ui:
+            self._save_ui_to_profile()
+        cid = sess.profile.thao_phat.city_id or None
+
+        def _work() -> None:
+            try:
+                summary = sess.summarize_state(city_id=cid)
+
+                def _ok() -> None:
+                    if self.current_session is not sess:
+                        return
+                    self._current_state = summary
+                    rcid = str((summary.get("city") or {}).get("id") or "")
+                    if rcid:
+                        self._state_by_city[rcid] = summary
+                    self._render_overview_and_armies()
+
+                self.after(0, _ok)
+            except GatewayError as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi tải quân đội", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _get_selected_tree_army(self) -> Optional[dict]:
+        sel = self.army_tree.selection()
+        if not sel:
+            messagebox.showinfo("Chọn đội quân", "Hãy bấm chọn một dòng Đội quân trong bảng trước.")
+            return None
+        aid = sel[0]
+        st = self._get_tp_city_state() or {}
+        army = next((a for a in (st.get("armies") or []) if str(a.get("id") or "") == aid), None)
+        if army is None:
+            messagebox.showwarning("Không tìm thấy", "Không tìm thấy thông tin đội quân đã chọn.")
+        return army
+
+    def _apply_mil_action_result(self, sess: AccountSession, res: dict) -> None:
+        if self.current_session is not sess:
+            return
+        st = res.get("state")
+        if st:
+            self._current_state = st
+            rcid = str((st.get("city") or {}).get("id") or "")
+            if rcid:
+                self._state_by_city[rcid] = st
+        if res.get("profile"):
+            self._selected_army_ids = set(sess.profile.thao_phat.army_ids)
+        self._render_overview_and_armies()
+        self._render_logs_now()
+
+    def _on_edit_selected_army(self) -> None:
+        army = self._get_selected_tree_army()
+        if army:
+            if army.get("edit_locked"):
+                messagebox.showwarning("Bị khóa", "Đội quân đang luyện sĩ khí, giao chiến hoặc ở ngoài thành.")
+                return
+            self._open_save_army_dialog(army)
+
+    def _on_equip_selected_army(self) -> None:
+        army = self._get_selected_tree_army()
+        if army:
+            if army.get("equip_locked"):
+                messagebox.showwarning("Bị khóa", "Không thể đổi Quân giới khi đội đang trọng thương, giao chiến hoặc ngoài thành.")
+                return
+            self._open_equip_army_dialog(army)
+
+    def _on_transfer_selected_army(self) -> None:
+        army = self._get_selected_tree_army()
+        if army:
+            if not army.get("transfer_eligible"):
+                messagebox.showwarning("Không hợp lệ", "Chỉ có thể chuyển quân giữa các đội đang nhàn rỗi tại thành.")
+                return
+            self._open_transfer_dialog(army)
+
+    def _on_release_selected_army(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        army = self._get_selected_tree_army()
+        if not army:
+            return
+        if army.get("edit_locked"):
+            messagebox.showwarning("Bị khóa", "Không thể giải đội khi đang luyện sĩ khí, giao chiến hoặc ngoài thành.")
+            return
+        if not messagebox.askyesno("Xác nhận giải đội", f"Giải thể đội quân của {army.get('officerTitle') or army['id']}?\nQuân sẽ trở về kho dự bị."):
+            return
+        cid = sess.profile.thao_phat.city_id or None
+
+        def _work() -> None:
+            try:
+                res = sess.manual_release_army(city_id=cid, army_id=str(army["id"]))
+                self.after(0, lambda: self._apply_mil_action_result(sess, res))
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi giải đội", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_snapshot_tp_targets(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        self._save_ui_to_profile()
+        if not sess.profile.thao_phat.army_ids:
+            messagebox.showwarning("Chưa chọn đội", "Hãy tick chọn ít nhất 1 đội quân trước khi chụp định mức.")
+            return
+
+        def _work() -> None:
+            try:
+                res = sess.snapshot_thao_phat_targets()
+                self.after(0, lambda: (self._apply_mil_action_result(sess, res), messagebox.showinfo("Định mức", f"Đã lưu Định mức Biên chế cho {len(res.get('updated') or {})} đội.")))
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi chụp định mức", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_balance_tp_squads(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        self._save_ui_to_profile()
+        if len(sess.profile.thao_phat.army_ids) < 2:
+            messagebox.showwarning("Thiếu đội quân", "Cần tick chọn ít nhất 2 đội quân để San đều Quân.")
+            return
+
+        def _work() -> None:
+            try:
+                res = sess.manual_balance_squads()
+                moved = len(res.get("transfers") or [])
+                msg = f"Đã thực thi {moved} lệnh san đều quân." if moved else "Các đội đã cân bằng (xem nhật ký)."
+                self.after(0, lambda: (self._apply_mil_action_result(sess, res), messagebox.showinfo("San đều Quân", msg)))
+            except (ValueError, GatewayError) as exc:
+                self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi san đều quân", m))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _open_save_army_dialog(self, existing: Optional[dict]) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        st = self._get_tp_city_state() or {}
+        mil = st.get("military") or {}
+        if not mil:
+            messagebox.showinfo("Chưa tải quân", "Hãy bấm 'Tải quân' trước khi biên chế đội quân.")
+            return
+        cur_aid = str(existing["id"]) if existing else ""
+        free_vo = [o for o in (mil.get("officers") or []) if o.get("kind") == "Võ" and not o.get("unavailable") and (not o.get("assigned_army_id") or o.get("assigned_army_id") == cur_aid)]
+        free_van = [o for o in (mil.get("officers") or []) if o.get("kind") == "Văn" and not o.get("unavailable") and (not o.get("assigned_army_id") or o.get("assigned_army_id") == cur_aid)]
+        if not free_vo:
+            messagebox.showwarning("Hết Võ tướng", "Không còn Võ tướng rảnh để biên chế đội quân.")
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Sửa biên chế Đội quân" if existing else "Lập Đội quân mới")
+        dlg.configure(bg=CARD)
+        dlg.grab_set()
+        vo_opts = {o["id"]: f"{o['title']} (Lv.{o['level']} · {o['capacity']:,} chỗ)" for o in free_vo}
+        van_opts = {"": "— Không dùng —", **{o["id"]: f"{o['title']} (Lv.{o['level']})" for o in free_van}}
+        cap_by_vo = {o["id"]: int(o.get("capacity") or 0) for o in free_vo}
+        res_map = {r["id"]: int(r.get("count") or 0) for r in (mil.get("recruits") or [])}
+        gear_stock = {str(g["id"]): int(g.get("count") or 0) for g in (mil.get("gear_pieces") or [])}
+        cur_counts = (existing.get("counts") if existing else {}) or {}
+        existing_groups = list(existing.get("groups") or []) if existing else []
+        cnt_vars: dict[str, tk.IntVar] = {}
+        lbl_cap = tk.Label(dlg, text="", bg=CARD, fg="#4ade80")
+        lbl_cap.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+        lbl_warn = tk.Label(dlg, text="", bg=CARD, fg="#f87171", font=("Segoe UI", 9))
+        lbl_warn.grid(row=12, column=0, columnspan=3, sticky="w", padx=8, pady=2)
+        btn_save_ref: list[ttk.Button] = []
+
+        def _read_units() -> dict[str, int]:
+            out: dict[str, int] = {}
+            for f in TROOP_ORDER:
+                try:
+                    out[f] = max(0, int(cnt_vars[f].get() or 0))
+                except (tk.TclError, ValueError):
+                    out[f] = 0
+            return out
+
+        def _validate_form() -> str:
+            units = _read_units()
+            cap = cap_by_vo.get(cb_vo.get_key(), 0)
+            load = sum(units[f] * TROOP_LOAD_WEIGHT[f] for f in TROOP_ORDER)
+            for f in TROOP_ORDER:
+                max_res = res_map.get(f, 0) + int(cur_counts.get(f) or 0)
+                if units[f] > max_res:
+                    return f"{TROOP_KINDS[f]} vượt quân dự bị + sẵn có (tối đa {max_res:,})."
+                if existing_groups:
+                    g_cap, _ = calc_gear_limited_troop_cap(existing_groups, gear_stock, f, units)
+                    if g_cap is not None and units[f] > g_cap:
+                        return f"{TROOP_KINDS[f]} vượt tồn kho Quân giới đang mặc (tối đa {g_cap:,})."
+            if cap > 0 and load > cap:
+                return f"Vượt sức chứa Võ tướng ({load:,} / {cap:,})."
+            if sum(units.values()) <= 0:
+                return "Đội quân phải có ít nhất 1 binh chủng > 0."
+            return ""
+
+        def _update_cap(*_) -> None:
+            units = _read_units()
+            cap = cap_by_vo.get(cb_vo.get_key(), 0)
+            load = sum(units[f] * TROOP_LOAD_WEIGHT[f] for f in TROOP_ORDER)
+            lbl_cap.config(text=f"Sức chứa Võ tướng: {load:,} / {cap:,} chỗ", fg="#f87171" if load > cap else "#4ade80")
+            has_adv = bool(cb_van.get_key())
+            cb_plan.widget.configure(state="readonly" if has_adv else "disabled")
+            if not has_adv:
+                cb_plan.set_key("")
+            err = _validate_form()
+            lbl_warn.config(text=err)
+            if btn_save_ref:
+                btn_save_ref[0].configure(state="disabled" if err else "normal")
+
+        tk.Label(dlg, text="Võ tướng:", bg=CARD, fg=MUTED).grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        cb_vo = _LabeledCombobox(dlg, vo_opts, initial_key=(existing.get("officer") if existing else free_vo[0]["id"]), width=32, on_change=_update_cap)
+        cb_vo.widget.grid(row=0, column=1, columnspan=2, padx=8, pady=4, sticky="we")
+
+        tk.Label(dlg, text="Mưu sĩ:", bg=CARD, fg=MUTED).grid(row=1, column=0, sticky="w", padx=8, pady=4)
+        cb_van = _LabeledCombobox(dlg, van_opts, initial_key=(existing.get("advisor") if existing else ""), width=32, on_change=_update_cap)
+        cb_van.widget.grid(row=1, column=1, columnspan=2, padx=8, pady=4, sticky="we")
+
+        for i, fam in enumerate(TROOP_ORDER):
+            tk.Label(dlg, text=f"{TROOP_KINDS[fam]}" + (" (5 chỗ)" if fam == "siege" else "") + ":", bg=CARD, fg=MUTED).grid(row=3 + i, column=0, sticky="w", padx=8, pady=3)
+            var = tk.IntVar(value=int(cur_counts.get(fam) or 0))
+            var.trace_add("write", _update_cap)
+            cnt_vars[fam] = var
+            ttk.Spinbox(dlg, from_=0, to=999999, textvariable=var, width=12).grid(row=3 + i, column=1, padx=8, pady=3, sticky="w")
+            tk.Label(dlg, text=f"Dự bị: {res_map.get(fam, 0):,} · Sẵn: {int(cur_counts.get(fam) or 0):,}", bg=CARD, fg=MUTED).grid(row=3 + i, column=2, sticky="w", padx=8)
+
+        tk.Label(dlg, text="Trận hình:", bg=CARD, fg=MUTED).grid(row=7, column=0, sticky="w", padx=8, pady=3)
+        cb_fmt = _LabeledCombobox(dlg, ARMY_FORMATIONS, initial_key=(existing.get("defaultFormation") if existing else "truy"), width=20)
+        cb_fmt.widget.grid(row=7, column=1, padx=8, pady=3, sticky="w")
+
+        tk.Label(dlg, text="Lệnh:", bg=CARD, fg=MUTED).grid(row=8, column=0, sticky="w", padx=8, pady=3)
+        cb_tac = _LabeledCombobox(dlg, ARMY_TACTICS, initial_key=(existing.get("defaultTactic") if existing else "balanced"), width=20)
+        cb_tac.widget.grid(row=8, column=1, padx=8, pady=3, sticky="w")
+
+        tk.Label(dlg, text="Rút khi ≤ %:", bg=CARD, fg=MUTED).grid(row=9, column=0, sticky="w", padx=8, pady=3)
+        cb_ret = _LabeledCombobox(dlg, {str(v): (f"{v}%" if v else "Tắt") for v in ARMY_RETREAT_OPTIONS}, initial_key=str(existing.get("retreatBelow") or 0 if existing else 0), width=12)
+        cb_ret.widget.grid(row=9, column=1, padx=8, pady=3, sticky="w")
+
+        tk.Label(dlg, text="Mưu kế mặc định:", bg=CARD, fg=MUTED).grid(row=10, column=0, sticky="w", padx=8, pady=3)
+        cb_plan = _LabeledCombobox(dlg, ARMY_DEFAULT_PLAN_OPTIONS, initial_key=(existing.get("defaultPlan") if existing else ""), width=22)
+        cb_plan.widget.grid(row=10, column=1, columnspan=2, padx=8, pady=3, sticky="w")
+
+        var_upd = tk.BooleanVar(value=True)
+        var_sel = tk.BooleanVar(value=(existing is None))
+        ttk.Checkbutton(dlg, text="Cập nhật làm Định mức Biên chế", variable=var_upd).grid(row=11, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+        ttk.Checkbutton(dlg, text="Tick xuất kích Thảo phạt", variable=var_sel).grid(row=11, column=2, sticky="w", padx=8, pady=4)
+
+        def _submit() -> None:
+            err = _validate_form()
+            if err:
+                messagebox.showwarning("Biên chế chưa hợp lệ", err, parent=dlg)
+                return
+            units = _read_units()
+            # Chụp toàn bộ giá trị widget trên main thread trước khi chạy thread nền
+            cid = sess.profile.thao_phat.city_id or None
+            officer_id = cb_vo.get_key()
+            advisor_id = cb_van.get_key() or None
+            fmt = cb_fmt.get_key() or "truy"
+            tac = cb_tac.get_key() or "balanced"
+            ret_below = int(cb_ret.get_key() or 0)
+            def_plan = cb_plan.get_key() if advisor_id else ""
+            upd_target = bool(var_upd.get())
+            auto_sel = bool(var_sel.get())
+            btn_save_ref[0].configure(state="disabled")
+
+            def _work() -> None:
+                try:
+                    res = sess.manual_save_army(
+                        city_id=cid,
+                        army_id=cur_aid,
+                        officer_id=officer_id,
+                        advisor_id=advisor_id,
+                        units_by_family=units,
+                        default_formation=fmt,
+                        default_tactic=tac,
+                        retreat_below=ret_below,
+                        default_plan=def_plan,
+                        update_target=upd_target,
+                        auto_select=auto_sel,
+                    )
+                    def _done() -> None:
+                        if dlg.winfo_exists():
+                            dlg.destroy()
+                        self._apply_mil_action_result(sess, res)
+                    self.after(0, _done)
+                except (ValueError, GatewayError) as exc:
+                    def _err(m=str(exc)) -> None:
+                        parent = dlg if dlg.winfo_exists() else self
+                        if dlg.winfo_exists():
+                            btn_save_ref[0].configure(state="normal")
+                        messagebox.showerror("Lỗi lưu đội quân", m, parent=parent)
+                    self.after(0, _err)
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        f_btn = tk.Frame(dlg, bg=CARD)
+        f_btn.grid(row=13, column=0, columnspan=3, pady=8)
+        btn_save = ttk.Button(f_btn, text="💾 Lưu", style="Primary.TButton", command=_submit)
+        btn_save.pack(side="left", padx=6)
+        btn_save_ref.append(btn_save)
+        ttk.Button(f_btn, text="Hủy", style="Action.TButton", command=dlg.destroy).pack(side="left", padx=6)
+        _update_cap()
+
+    def _open_equip_army_dialog(self, army: dict) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        st = self._get_tp_city_state() or {}
+        mil = st.get("military") or {}
+        pieces = list(mil.get("gear_pieces") or [])
+        base_stock = {str(p["id"]): int(p.get("count") or 0) for p in pieces}
+
+        rows: list[dict] = []
+        seen_k: set[str] = set()
+        for g in army.get("groups") or []:
+            k = str(g.get("kind") or "")
+            if not k or k in seen_k:
+                continue
+            seen_k.add(k)
+            same = [x for x in (army.get("groups") or []) if x.get("kind") == k]
+            cnt = sum(int(x.get("count") or 0) for x in same)
+            for x in same:
+                for gid in x.get("gear") or []:
+                    if gid:
+                        base_stock[gid] = base_stock.get(gid, 0) + int(x.get("count") or 0)
+            common = [
+                (same[0].get("gear") or [None, None, None])[i]
+                if all(((x.get("gear") or [None, None, None])[i]) == ((same[0].get("gear") or [None, None, None])[i]) for x in same)
+                else None
+                for i in range(3)
+            ]
+            rows.append({"kind": k, "unit": str(g.get("unit") or f"{k}_1"), "count": cnt, "gear": common})
+
+        if not rows:
+            messagebox.showinfo("Trống", "Đội quân chưa có binh chủng nào.")
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Quân giới: {army.get('officerTitle') or army['id']}")
+        dlg.configure(bg=CARD)
+        dlg.grab_set()
+        cbs: dict[tuple[int, int], _LabeledCombobox] = {}
+        lbl_eq_warn = tk.Label(dlg, text="", bg=CARD, fg="#f87171", font=("Segoe UI", 9))
+        lbl_eq_warn.grid(row=len(rows), column=0, columnspan=4, sticky="w", padx=8, pady=2)
+        btn_eq_save_ref: list[ttk.Button] = []
+
+        def _refresh_opts(*_) -> None:
+            invalid_missing = False
+            for r_idx, r in enumerate(rows):
+                slot_cnt = 1 if r["kind"] == "siege" else 3
+                for si in range(slot_cnt):
+                    cb = cbs.get((r_idx, si))
+                    if cb is None:
+                        continue
+                    avail = dict(base_stock)
+                    for oi, orow in enumerate(rows):
+                        for osi, gid in enumerate(orow["gear"]):
+                            if gid and not (oi == r_idx and osi == si):
+                                avail[gid] = avail.get(gid, 0) - orow["count"]
+                    cur_v = str(r["gear"][si] or "")
+                    opts = {"": "Để trống"}
+                    for p in pieces:
+                        pid = str(p["id"])
+                        type_ok = (p.get("type") == TROOP_MAIN_GEAR_TYPE[r["kind"]]) if si == 0 else (p.get("type") != "core")
+                        if type_ok and avail.get(pid, 0) >= r["count"]:
+                            opts[pid] = f"{p['label']} · {avail.get(pid, 0):,}"
+                    if cur_v and cur_v not in opts:
+                        invalid_missing = True
+                        meta = next((p for p in pieces if str(p.get("id")) == cur_v), None)
+                        opts[cur_v] = f"⚠ {(meta or {}).get('label') or cur_v} (thiếu kho)"
+                    cb.set_options(opts, selected_key=cur_v if cur_v in opts else "")
+            lbl_eq_warn.config(text="Có món Quân giới không đủ số lượng trong kho." if invalid_missing else "")
+            if btn_eq_save_ref:
+                btn_eq_save_ref[0].configure(state="disabled" if invalid_missing else "normal")
+
+        for r_idx, r in enumerate(rows):
+            tk.Label(dlg, text=f"{TROOP_KINDS.get(r['kind'], r['kind'])} ({r['count']:,})", bg=CARD, fg=FG).grid(row=r_idx, column=0, sticky="w", padx=8, pady=5)
+            slot_cnt = 1 if r["kind"] == "siege" else 3
+            for si in range(slot_cnt):
+                def _on_pick(ri=r_idx, s=si) -> None:
+                    picked_cb = cbs.get((ri, s))
+                    if picked_cb is not None:
+                        rows[ri]["gear"][s] = picked_cb.get_key() or None
+                        _refresh_opts()
+                cb = _LabeledCombobox(dlg, {"": "Để trống"}, initial_key="", width=26, on_change=_on_pick)
+                cb.widget.grid(row=r_idx, column=1 + si, padx=4, pady=5)
+                cbs[(r_idx, si)] = cb
+        _refresh_opts()
+
+        def _save() -> None:
+            pairs = [
+                (r["unit"], ([r["gear"][0], None, None] if r["kind"] == "siege" else list(r["gear"])))
+                for r in rows
+            ]
+            cid = sess.profile.thao_phat.city_id or None
+            aid = str(army["id"])
+            btn_eq_save_ref[0].configure(state="disabled")
+
+            def _work() -> None:
+                try:
+                    res = sess.manual_equip_army(city_id=cid, army_id=aid, unit_gears=pairs)
+                    def _done() -> None:
+                        if dlg.winfo_exists():
+                            dlg.destroy()
+                        self._apply_mil_action_result(sess, res)
+                    self.after(0, _done)
+                except (ValueError, GatewayError) as exc:
+                    def _err(m=str(exc)) -> None:
+                        parent = dlg if dlg.winfo_exists() else self
+                        if dlg.winfo_exists():
+                            btn_eq_save_ref[0].configure(state="normal")
+                        messagebox.showerror("Lỗi trang bị", m, parent=parent)
+                    self.after(0, _err)
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        f_btn = tk.Frame(dlg, bg=CARD)
+        f_btn.grid(row=len(rows) + 1, column=0, columnspan=4, pady=8)
+        btn_eq_save = ttk.Button(f_btn, text="💾 Lưu Quân giới", style="Primary.TButton", command=_save)
+        btn_eq_save.pack(side="left", padx=6)
+        btn_eq_save_ref.append(btn_eq_save)
+        ttk.Button(f_btn, text="Hủy", style="Action.TButton", command=dlg.destroy).pack(side="left", padx=6)
+
+    def _open_recruit_dialog(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        st = self._get_tp_city_state() or {}
+        mil = st.get("military") or {}
+        units = [u for u in (mil.get("recruitable_units") or []) if u.get("unlocked")]
+        if not units:
+            messagebox.showinfo("Chưa sẵn sàng", "Chưa có đơn vị chiêu binh khả dụng (hãy bấm Tải quân).")
+            return
+        unit_by_id = {str(u["id"]): u for u in units}
+        dlg = tk.Toplevel(self)
+        dlg.title("Chiêu binh vào kho dự bị")
+        dlg.configure(bg=CARD)
+        dlg.grab_set()
+        opts = {u["id"]: f"{u['label']} (tối đa {u['max_affordable']:,})" for u in units}
+        tk.Label(dlg, text=f"Dân rảnh: {mil.get('available_pop', 0):,}  |  Vàng: {int(mil.get('gold', 0)):,}", bg=CARD, fg=MUTED).grid(row=0, column=0, columnspan=3, padx=8, pady=6, sticky="w")
+        tk.Label(dlg, text="Đơn vị:", bg=CARD, fg=MUTED).grid(row=1, column=0, padx=8, pady=4, sticky="w")
+        var_q = tk.IntVar(value=1)
+        lbl_quote = tk.Label(dlg, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9))
+        lbl_quote.grid(row=3, column=0, columnspan=3, padx=8, pady=2, sticky="w")
+        btn_rc_ref: list[ttk.Button] = []
+
+        def _update_quote(*_) -> None:
+            u = unit_by_id.get(cb_u.get_key()) or {}
+            max_aff = int(u.get("max_affordable") or 0)
+            pop_c = max(1, int(u.get("population") or 1))
+            gold_c = float((u.get("price") or {}).get("gold") or 0)
+            try:
+                qty = max(0, int(var_q.get() or 0))
+            except (tk.TclError, ValueError):
+                qty = 0
+            if max_aff > 0:
+                lbl_quote.config(
+                    text=f"Dự kiến: {qty * pop_c:,} dân · {int(qty * gold_c):,} Vàng (tối đa {max_aff:,})",
+                    fg="#f87171" if qty > max_aff else MUTED,
+                )
+            else:
+                lbl_quote.config(text="Thiếu dân nhàn rỗi hoặc Vàng để chiêu binh.", fg="#f87171")
+            if btn_rc_ref:
+                btn_rc_ref[0].configure(state="disabled" if (qty <= 0 or qty > max_aff) else "normal")
+
+        cb_u = _LabeledCombobox(dlg, opts, initial_key=units[0]["id"], width=30, on_change=_update_quote)
+        cb_u.widget.grid(row=1, column=1, columnspan=2, padx=8, pady=4)
+        tk.Label(dlg, text="Số lượng:", bg=CARD, fg=MUTED).grid(row=2, column=0, padx=8, pady=4, sticky="w")
+        var_q.trace_add("write", _update_quote)
+        ttk.Spinbox(dlg, from_=1, to=999999, textvariable=var_q, width=14).grid(row=2, column=1, padx=8, pady=4, sticky="w")
+        ttk.Button(
+            dlg,
+            text="Tối đa",
+            style="Action.TButton",
+            command=lambda: var_q.set(max(1, int((unit_by_id.get(cb_u.get_key()) or {}).get("max_affordable") or 1))),
+        ).grid(row=2, column=2, padx=6, pady=4)
+
+        def _submit() -> None:
+            u = unit_by_id.get(cb_u.get_key()) or {}
+            max_aff = int(u.get("max_affordable") or 0)
+            try:
+                qty = int(var_q.get() or 0)
+            except (tk.TclError, ValueError):
+                qty = 0
+            if qty <= 0 or qty > max_aff:
+                messagebox.showwarning("Số lượng không hợp lệ", f"Nhập từ 1 đến {max_aff:,}.", parent=dlg)
+                return
+            cid = sess.profile.thao_phat.city_id or None
+            unit_id = cb_u.get_key()
+            b_copy = mil.get("barracks_copy")
+            btn_rc_ref[0].configure(state="disabled")
+
+            def _work() -> None:
+                try:
+                    res = sess.manual_recruit_troops(city_id=cid, unit_id=unit_id, quantity=qty, barracks_copy=b_copy)
+                    def _done() -> None:
+                        if dlg.winfo_exists():
+                            dlg.destroy()
+                        self._apply_mil_action_result(sess, res)
+                    self.after(0, _done)
+                except (ValueError, GatewayError) as exc:
+                    def _err(m=str(exc)) -> None:
+                        parent = dlg if dlg.winfo_exists() else self
+                        if dlg.winfo_exists():
+                            btn_rc_ref[0].configure(state="normal")
+                        messagebox.showerror("Lỗi chiêu binh", m, parent=parent)
+                    self.after(0, _err)
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        f_btn = tk.Frame(dlg, bg=CARD)
+        f_btn.grid(row=4, column=0, columnspan=3, pady=8)
+        btn_rc = ttk.Button(f_btn, text="🪖 Chiêu binh", style="Primary.TButton", command=_submit)
+        btn_rc.pack(side="left", padx=6)
+        btn_rc_ref.append(btn_rc)
+        ttk.Button(f_btn, text="Hủy", style="Action.TButton", command=dlg.destroy).pack(side="left", padx=6)
+        _update_quote()
+
+    def _open_transfer_dialog(self, from_army: dict) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        st = self._get_tp_city_state() or {}
+        receivers = [a for a in (st.get("armies") or []) if a.get("id") != from_army.get("id") and a.get("transfer_eligible")]
+        if not receivers:
+            messagebox.showwarning("Thiếu đội nhận", "Cần ít nhất 1 đội quân khác đang nhàn rỗi tại thành.")
+            return
+        fams = [k for k in TROOP_ORDER if int((from_army.get("counts") or {}).get(k) or 0) > 0]
+        if not fams:
+            messagebox.showwarning("Không còn quân", "Đội chuyển không còn quân.")
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Chuyển quân từ {from_army.get('officerTitle') or from_army['id']}")
+        dlg.configure(bg=CARD)
+        dlg.grab_set()
+        dst_opts = {str(a["id"]): f"{a.get('officerTitle') or a['id']} ({a.get('load', 0):,}/{a.get('capacity', 0):,})" for a in receivers}
+        fam_opts = {k: f"{TROOP_KINDS[k]} ({from_army['counts'][k]:,})" for k in fams}
+        var_q = tk.IntVar(value=1)
+        var_rel = tk.BooleanVar(value=False)
+        lbl_tr_info = tk.Label(dlg, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9))
+        lbl_tr_info.grid(row=4, column=0, columnspan=3, padx=8, pady=2, sticky="w")
+        btn_tr_ref: list[ttk.Button] = []
+
+        def _eval() -> dict:
+            dst = next((a for a in receivers if str(a["id"]) == cb_dst.get_key()), None)
+            if dst is None:
+                return {"max": 0, "error": "Thiếu đội nhận."}
+            return evaluate_transfer(from_army, dst, cb_fam.get_key())
+
+        def _update_tr(*_) -> None:
+            ev = _eval()
+            max_qty = int(ev.get("max") or 0)
+            err = str(ev.get("error") or "")
+            try:
+                qty = max(0, int(var_q.get() or 0))
+            except (tk.TclError, ValueError):
+                qty = 0
+            is_all = max_qty > 0 and qty == int(from_army.get("units") or 0)
+            if is_all:
+                chk_rel.grid()
+            else:
+                var_rel.set(False)
+                chk_rel.grid_remove()
+            if err:
+                lbl_tr_info.config(text=err, fg="#f87171")
+                bad = True
+            elif qty <= 0 or qty > max_qty:
+                lbl_tr_info.config(text=f"Tối đa chuyển được: {max_qty:,} quân.", fg="#f87171")
+                bad = True
+            elif is_all and not var_rel.get():
+                lbl_tr_info.config(text="Cần xác nhận giải đội khi chuyển hết quân.", fg="#fbbf24")
+                bad = True
+            else:
+                lbl_tr_info.config(text=f"Tối đa chuyển được: {max_qty:,} quân.", fg=MUTED)
+                bad = False
+            if btn_tr_ref:
+                btn_tr_ref[0].configure(state="disabled" if bad else "normal")
+
+        tk.Label(dlg, text="Đội nhận:", bg=CARD, fg=MUTED).grid(row=0, column=0, padx=8, pady=4, sticky="w")
+        cb_dst = _LabeledCombobox(dlg, dst_opts, initial_key=str(receivers[0]["id"]), width=30, on_change=_update_tr)
+        cb_dst.widget.grid(row=0, column=1, columnspan=2, padx=8, pady=4)
+        tk.Label(dlg, text="Binh chủng:", bg=CARD, fg=MUTED).grid(row=1, column=0, padx=8, pady=4, sticky="w")
+        cb_fam = _LabeledCombobox(dlg, fam_opts, initial_key=fams[0], width=24, on_change=_update_tr)
+        cb_fam.widget.grid(row=1, column=1, columnspan=2, padx=8, pady=4, sticky="w")
+        tk.Label(dlg, text="Số lượng:", bg=CARD, fg=MUTED).grid(row=2, column=0, padx=8, pady=4, sticky="w")
+        var_q.trace_add("write", _update_tr)
+        ttk.Spinbox(dlg, from_=1, to=999999, textvariable=var_q, width=14).grid(row=2, column=1, padx=8, pady=4, sticky="w")
+        ttk.Button(
+            dlg,
+            text="Tối đa",
+            style="Action.TButton",
+            command=lambda: var_q.set(max(1, int(_eval().get("max") or 1))),
+        ).grid(row=2, column=2, padx=6, pady=4)
+        chk_rel = ttk.Checkbutton(dlg, text="Chuyển hết và giải biên chế đội chuyển", variable=var_rel, command=_update_tr)
+        chk_rel.grid(row=3, column=0, columnspan=3, padx=8, pady=4, sticky="w")
+        chk_rel.grid_remove()
+
+        def _submit() -> None:
+            ev = _eval()
+            if ev.get("error"):
+                messagebox.showwarning("Không hợp lệ", str(ev["error"]), parent=dlg)
+                return
+            try:
+                qty = int(var_q.get() or 0)
+            except (tk.TclError, ValueError):
+                qty = 0
+            if qty <= 0 or qty > int(ev.get("max") or 0):
+                messagebox.showwarning("Số lượng không hợp lệ", f"Nhập từ 1 đến {int(ev.get('max') or 0):,}.", parent=dlg)
+                return
+            is_all = qty == int(from_army.get("units") or 0)
+            rel_flag = bool(var_rel.get()) if is_all else False
+            if is_all and not rel_flag:
+                messagebox.showwarning("Cần xác nhận", "Cần tick xác nhận giải đội khi chuyển hết quân.", parent=dlg)
+                return
+            # Chụp toàn bộ giá trị widget trên main thread
+            cid = sess.profile.thao_phat.city_id or None
+            src_id = str(from_army["id"])
+            dst_id = cb_dst.get_key()
+            fam = cb_fam.get_key()
+            btn_tr_ref[0].configure(state="disabled")
+
+            def _work() -> None:
+                try:
+                    res = sess.manual_transfer_troops(
+                        city_id=cid,
+                        from_army_id=src_id,
+                        to_army_id=dst_id,
+                        family=fam,
+                        quantity=qty,
+                        release=rel_flag,
+                    )
+                    def _done() -> None:
+                        if dlg.winfo_exists():
+                            dlg.destroy()
+                        self._apply_mil_action_result(sess, res)
+                    self.after(0, _done)
+                except (ValueError, GatewayError) as exc:
+                    def _err(m=str(exc)) -> None:
+                        parent = dlg if dlg.winfo_exists() else self
+                        if dlg.winfo_exists():
+                            btn_tr_ref[0].configure(state="normal")
+                        messagebox.showerror("Lỗi chuyển quân", m, parent=parent)
+                    self.after(0, _err)
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        f_btn = tk.Frame(dlg, bg=CARD)
+        f_btn.grid(row=5, column=0, columnspan=3, pady=8)
+        btn_tr = ttk.Button(f_btn, text="⇄ Chuyển quân", style="Primary.TButton", command=_submit)
+        btn_tr.pack(side="left", padx=6)
+        btn_tr_ref.append(btn_tr)
+        ttk.Button(f_btn, text="Hủy", style="Action.TButton", command=dlg.destroy).pack(side="left", padx=6)
+        _update_tr()
 
     def _on_manual_train_morale(self) -> None:
         self._save_ui_to_profile()
