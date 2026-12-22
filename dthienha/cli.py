@@ -587,6 +587,10 @@ def _cmd_web(args: argparse.Namespace) -> int:
     from .web.server import main as web_main
 
     web_args = ["--host", args.host, "--port", str(args.port)]
+    if getattr(args, "data_dir", None):
+        web_args.extend(["--data-dir", str(args.data_dir)])
+    if getattr(args, "no_auth", False):
+        web_args.append("--no-auth")
     return web_main(web_args)
 
 
@@ -675,8 +679,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.set_defaults(func=_cmd_run)
 
     p_web = sub.add_parser("web", help="Khởi động Bảng điều khiển Web Dashboard")
-    p_web.add_argument("--host", default="127.0.0.1")
-    p_web.add_argument("--port", type=int, default=8080)
+    p_web.add_argument("--host", default=os.environ.get("DTHIENHA_WEB_HOST") or "127.0.0.1")
+    p_web.add_argument("--port", type=int, default=int(os.environ.get("DTHIENHA_WEB_PORT") or "8080"))
+    p_web.add_argument("--data-dir", default=None, help="Thư mục lưu cấu hình, hồ sơ, logs và web_auth.json")
+    p_web.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Tắt xác thực Phiên Quản Trị Web (chỉ có hiệu lực khi bind loopback)",
+    )
     p_web.set_defaults(func=_cmd_web)
 
     return parser

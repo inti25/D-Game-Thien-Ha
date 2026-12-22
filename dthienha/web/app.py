@@ -2,10 +2,11 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -15,6 +16,7 @@ from ..catalog import DEFAULT_BASE_URL
 from ..gateway import GatewayError
 from ..profile import Profile
 from ..runtime import WorkspaceManager
+from ..security import SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, WEB_COOKIE_SECURE_ENV, WebAdminAuth
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -68,6 +70,29 @@ class WebSocketHub:
             loop.call_soon_threadsafe(lambda: loop.create_task(self._broadcast(message)))
         except RuntimeError:
             pass
+
+
+class AdminLoginRequest(BaseModel):
+    username: str = "admin"
+    password: str = ""
+
+
+class AdminPasswordChangeRequest(BaseModel):
+    current_password: str = ""
+    new_password: str
+    new_username: Optional[str] = None
+
+
+def _should_use_secure_cookie(request: Request) -> bool:
+    override = os.environ.get(WEB_COOKIE_SECURE_ENV, "").strip().lower()
+    if override in {"1", "true", "yes"}:
+        return True
+    if override in {"0", "false", "no"}:
+        return False
+    if request.url.scheme == "https":
+        return True
+    fwd = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return fwd == "https"
 
 
 class AccountCreateRequest(BaseModel):
@@ -128,8 +153,16 @@ class ArenaCityRequest(BaseModel):
     city_id: Optional[str] = None
 
 
-def create_app(base_dir: Optional[Path] = None) -> FastAPI:
-    manager = WorkspaceManager(base_dir=base_dir)
+def create_app(
+    base_dir: Optional[Path] = None,
+    *,
+    manager: Optional[WorkspaceManager] = None,
+    auth: Optional[WebAdminAuth] = None,
+    host: str = "127.0.0.1",
+    allow_no_auth: bool = False,
+) -> FastAPI:
+    manager = manager or WorkspaceManager(base_dir=base_dir)
+    admin_auth = auth or WebAdminAuth(base_dir=manager.base_dir, host=host, allow_no_auth=allow_no_auth)
     hub = WebSocketHub()
 
     @asynccontextmanager
@@ -145,10 +178,88 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
 
     app = FastAPI(title="Auto D-Game: Thiên Hạ", version="0.1.0", lifespan=lifespan)
     app.state.manager = manager
+    app.state.auth = admin_auth
     app.state.hub = hub
 
     if STATIC_DIR.is_dir():
         app.mount("/static", NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def require_admin(request: Request) -> None:
+        if not admin_auth.auth_enabled:
+            return
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if not admin_auth.verify_session_token(token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Phiên Quản Trị Web chưa đăng nhập hoặc đã hết hạn.",
+            )
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True, "auth_enabled": admin_auth.auth_enabled}
+
+    @app.get("/api/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        return {
+            "auth_enabled": admin_auth.auth_enabled,
+            "authenticated": admin_auth.verify_session_token(token),
+            "username": admin_auth.username,
+            "password_from_env": admin_auth.password_from_env,
+        }
+
+    @app.post("/api/auth/login")
+    def auth_login(req: AdminLoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        if not admin_auth.verify_credentials(req.username, req.password):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Sai tên đăng nhập hoặc mật khẩu quản trị.",
+            )
+        token = admin_auth.create_session_token()
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            secure=_should_use_secure_cookie(request),
+            max_age=SESSION_TTL_SECONDS,
+            path="/",
+        )
+        return {"ok": True, "username": admin_auth.username}
+
+    @app.post("/api/auth/logout")
+    def auth_logout(response: Response) -> dict[str, Any]:
+        response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+        return {"ok": True}
+
+    @app.post("/api/auth/password", dependencies=[Depends(require_admin)])
+    def auth_change_password(
+        req: AdminPasswordChangeRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        if admin_auth.auth_enabled and not admin_auth.verify_credentials(admin_auth.username, req.current_password):
+            raise HTTPException(status_code=400, detail="Mật khẩu hiện tại không đúng.")
+        try:
+            admin_auth.change_password(req.new_password, req.new_username)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if admin_auth.auth_enabled:
+            token = admin_auth.create_session_token()
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=token,
+                httponly=True,
+                samesite="lax",
+                secure=_should_use_secure_cookie(request),
+                max_age=SESSION_TTL_SECONDS,
+                path="/",
+            )
+        return {
+            "ok": True,
+            "username": admin_auth.username,
+            "password_from_env": admin_auth.password_from_env,
+        }
 
     @app.get("/", include_in_schema=False)
     def index():
@@ -159,6 +270,11 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
+        if admin_auth.auth_enabled:
+            token = ws.cookies.get(SESSION_COOKIE_NAME)
+            if not admin_auth.verify_session_token(token):
+                await ws.close(code=4401)
+                return
         await hub.connect(ws)
         try:
             await ws.send_json({"event": "connected", "accounts": manager.list_accounts()})
@@ -173,15 +289,15 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         finally:
             hub.disconnect(ws)
 
-    @app.get("/api/catalogs")
+    @app.get("/api/catalogs", dependencies=[Depends(require_admin)])
     def get_catalogs() -> dict[str, Any]:
         return manager.catalogs()
 
-    @app.get("/api/accounts")
+    @app.get("/api/accounts", dependencies=[Depends(require_admin)])
     def list_accounts() -> dict[str, Any]:
         return {"accounts": manager.list_accounts()}
 
-    @app.post("/api/accounts")
+    @app.post("/api/accounts", dependencies=[Depends(require_admin)])
     def create_account(req: AccountCreateRequest) -> dict[str, Any]:
         try:
             sess = manager.upsert_account(
@@ -196,7 +312,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.delete("/api/accounts/{key:path}")
+    @app.delete("/api/accounts/{key:path}", dependencies=[Depends(require_admin)])
     def delete_account(key: str) -> dict[str, Any]:
         ok = manager.remove_account(key)
         if not ok:
@@ -209,7 +325,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản.")
         return sess
 
-    @app.post("/api/accounts/{key}/login")
+    @app.post("/api/accounts/{key}/login", dependencies=[Depends(require_admin)])
     def login_account(key: str, req: AccountLoginRequest) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -228,7 +344,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except LoginError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/browser-login")
+    @app.post("/api/browser-login", dependencies=[Depends(require_admin)])
     def start_quick_browser_login(req: BrowserLoginRequest) -> dict[str, Any]:
         try:
             job = manager.start_browser_login(
@@ -244,7 +360,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except (ValueError, LoginError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/browser-login")
+    @app.post("/api/accounts/{key}/browser-login", dependencies=[Depends(require_admin)])
     def start_account_browser_login(key: str, req: Optional[BrowserLoginRequest] = None) -> dict[str, Any]:
         _require_session(key)
         timeout = req.timeout_seconds if req is not None else 300.0
@@ -256,27 +372,27 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except (ValueError, LoginError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get("/api/browser-login/{job_id}")
+    @app.get("/api/browser-login/{job_id}", dependencies=[Depends(require_admin)])
     def get_browser_login_status(job_id: str) -> dict[str, Any]:
         job = manager.get_browser_login_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ đăng nhập trình duyệt.")
         return {"job": job}
 
-    @app.post("/api/browser-login/{job_id}/cancel")
+    @app.post("/api/browser-login/{job_id}/cancel", dependencies=[Depends(require_admin)])
     def cancel_browser_login_job(job_id: str) -> dict[str, Any]:
         job = manager.cancel_browser_login(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ đăng nhập trình duyệt.")
         return {"job": job}
 
-    @app.post("/api/accounts/{key}/logout")
+    @app.post("/api/accounts/{key}/logout", dependencies=[Depends(require_admin)])
     def logout_account(key: str) -> dict[str, Any]:
         sess = _require_session(key)
         sess.logout()
         return {"account": sess.to_summary()}
 
-    @app.post("/api/accounts/{key}/session/renew")
+    @app.post("/api/accounts/{key}/session/renew", dependencies=[Depends(require_admin)])
     def renew_account_session(key: str) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -284,7 +400,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except (LoginError, GatewayError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get("/api/accounts/{key}/state")
+    @app.get("/api/accounts/{key}/state", dependencies=[Depends(require_admin)])
     def get_account_state(key: str, city_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -292,12 +408,12 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.get("/api/accounts/{key}/profile")
+    @app.get("/api/accounts/{key}/profile", dependencies=[Depends(require_admin)])
     def get_profile(key: str) -> dict[str, Any]:
         sess = _require_session(key)
         return {"profile": sess.profile.to_dict()}
 
-    @app.get("/api/accounts/{key}/profile/export")
+    @app.get("/api/accounts/{key}/profile/export", dependencies=[Depends(require_admin)])
     def export_profile(key: str) -> Response:
         import json
 
@@ -310,14 +426,14 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
-    @app.put("/api/accounts/{key}/profile")
+    @app.put("/api/accounts/{key}/profile", dependencies=[Depends(require_admin)])
     def update_profile(key: str, payload: dict[str, Any]) -> dict[str, Any]:
         sess = _require_session(key)
         new_prof = Profile.from_dict(payload, username=sess.entry.username, server_id=sess.entry.server_id)
         sess.save_profile(new_prof)
         return {"profile": new_prof.to_dict()}
 
-    @app.post("/api/accounts/{key}/sync/buildings")
+    @app.post("/api/accounts/{key}/sync/buildings", dependencies=[Depends(require_admin)])
     def sync_buildings(key: str, req: Optional[SyncRequest] = None) -> dict[str, Any]:
         sess = _require_session(key)
         cid = (req.city_id if req is not None else "").strip() or None
@@ -326,7 +442,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/sync/technologies")
+    @app.post("/api/accounts/{key}/sync/technologies", dependencies=[Depends(require_admin)])
     def sync_technologies(key: str, req: Optional[SyncRequest] = None) -> dict[str, Any]:
         sess = _require_session(key)
         cid = (req.city_id if req is not None else "").strip() or None
@@ -335,7 +451,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/tasks/start")
+    @app.post("/api/accounts/{key}/tasks/start", dependencies=[Depends(require_admin)])
     def start_task(key: str, req: TaskControlRequest) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -344,25 +460,25 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except (ValueError, GatewayError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/tasks/stop")
+    @app.post("/api/accounts/{key}/tasks/stop", dependencies=[Depends(require_admin)])
     def stop_task(key: str, req: TaskControlRequest) -> dict[str, Any]:
         sess = _require_session(key)
         stopped = sess.stop_task(req.task_id)
         return {"stopped": stopped, "account": sess.to_summary()}
 
-    @app.get("/api/accounts/{key}/logs")
+    @app.get("/api/accounts/{key}/logs", dependencies=[Depends(require_admin)])
     def get_logs(key: str, channel: Optional[str] = None, limit: int = 200) -> dict[str, Any]:
         sess = _require_session(key)
         return {"logs": sess.get_logs(channel=channel, limit=limit)}
 
-    @app.post("/api/accounts/{key}/logs/clear")
+    @app.post("/api/accounts/{key}/logs/clear", dependencies=[Depends(require_admin)])
     def clear_logs(key: str, req: Optional[ClearLogsRequest] = None) -> dict[str, Any]:
         sess = _require_session(key)
         ch = (req.channel if req is not None else "").strip() or None
         sess.clear_logs(channel=ch)
         return {"ok": True}
 
-    @app.post("/api/accounts/{key}/thaophat/train-morale")
+    @app.post("/api/accounts/{key}/thaophat/train-morale", dependencies=[Depends(require_admin)])
     def train_thaophat_morale(key: str, req: Optional[ManualTrainMoraleRequest] = None) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -376,7 +492,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.get("/api/accounts/{key}/arena")
+    @app.get("/api/accounts/{key}/arena", dependencies=[Depends(require_admin)])
     def get_arena(key: str, city_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -384,7 +500,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/arena/join")
+    @app.post("/api/accounts/{key}/arena/join", dependencies=[Depends(require_admin)])
     def join_arena(key: str, req: Optional[ArenaJoinRequest] = None) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -399,7 +515,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/arena/save")
+    @app.post("/api/accounts/{key}/arena/save", dependencies=[Depends(require_admin)])
     def save_arena_lineup(key: str, req: Optional[ArenaCityRequest] = None) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -409,7 +525,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/arena/withdraw")
+    @app.post("/api/accounts/{key}/arena/withdraw", dependencies=[Depends(require_admin)])
     def withdraw_arena(key: str, req: Optional[ArenaCityRequest] = None) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -419,7 +535,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.get("/api/accounts/{key}/battles")
+    @app.get("/api/accounts/{key}/battles", dependencies=[Depends(require_admin)])
     def get_battles(key: str, run_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -427,7 +543,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/battles/{run_id}/formation")
+    @app.post("/api/accounts/{key}/battles/{run_id}/formation", dependencies=[Depends(require_admin)])
     def change_battle_formation(key: str, run_id: str, req: ManualFormationRequest) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -437,7 +553,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 
-    @app.post("/api/accounts/{key}/battles/{run_id}/retreat")
+    @app.post("/api/accounts/{key}/battles/{run_id}/retreat", dependencies=[Depends(require_admin)])
     def retreat_from_battle(key: str, run_id: str) -> dict[str, Any]:
         sess = _require_session(key)
         try:
@@ -448,4 +564,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
     return app
 
 
-app = create_app()
+def __getattr__(name: str):
+    if name == "app":
+        return create_app(host=os.environ.get("DTHIENHA_WEB_HOST") or "127.0.0.1")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

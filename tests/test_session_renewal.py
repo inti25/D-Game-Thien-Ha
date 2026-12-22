@@ -335,7 +335,7 @@ def test_keepalive_proactive_renew_and_cooldown(tmp_path, monkeypatch):
 
 
 def test_web_api_renew_session_and_profile_session_roundtrip(tmp_path, monkeypatch):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     client = TestClient(app)
 
     acc = client.post("/api/accounts", json={"username": "quilia", "server_id": "S1"}).json()["account"]

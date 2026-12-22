@@ -24,6 +24,10 @@ _Avoid_: Auto-relogin, bypass session
 Thời điểm hết hiệu lực của phiên đăng nhập hiện tại do máy chủ trò chơi cung cấp, làm căn cứ để hiển thị và chủ động **Gia hạn Phiên** trước khi gián đoạn.
 _Avoid_: TTL, token timeout
 
+**Phiên Quản Trị Web**:
+Phiên đăng nhập bảo vệ quyền truy cập vào Bảng Điều Khiển Web, tách biệt hoàn toàn với phiên đăng nhập vào trò chơi của từng **Hồ sơ Tài khoản**.
+_Avoid_: Admin token, web cookie, đăng nhập game
+
 ## Quản trị Thành trì
 
 **Thành trì**:

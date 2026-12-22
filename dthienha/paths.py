@@ -35,6 +35,10 @@ def session_store_path(base: Path | None = None) -> Path:
     return ensure_data_dir(base) / "session_store.json"
 
 
+def web_auth_path(base: Path | None = None) -> Path:
+    return ensure_data_dir(base) / "web_auth.json"
+
+
 def safe_filename_part(raw: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(raw or "").strip())
     return cleaned.strip("._") or "account"
@@ -54,7 +58,13 @@ def profile_path(username: str, server_id: str, base: Path | None = None) -> Pat
     return ensure_data_dir(base) / f"auto_profile_{u}_{s}.json"
 
 
-def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+def atomic_write_text(
+    path: Path,
+    content: str,
+    encoding: str = "utf-8",
+    *,
+    mode: int | None = None,
+) -> None:
     """Ghi tệp nguyên tử thông qua tệp tạm cùng thư mục để tránh hỏng dữ liệu."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -68,6 +78,11 @@ def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None
             fh.flush()
             try:
                 os.fsync(fh.fileno())
+            except OSError:
+                pass
+        if mode is not None:
+            try:
+                os.chmod(tmp_name, mode)
             except OSError:
                 pass
         os.replace(tmp_name, path)

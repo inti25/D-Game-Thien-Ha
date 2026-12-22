@@ -19,7 +19,7 @@ def _recv_event(ws, expected_event: str, *, max_frames: int = 20) -> dict:
 
 
 def test_static_no_cache_and_ws_pill_in_index(tmp_path):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     client = TestClient(app)
 
     idx = client.get("/")
@@ -35,7 +35,7 @@ def test_static_no_cache_and_ws_pill_in_index(tmp_path):
 
 
 def test_ws_connect_snapshot_and_ping_pong(tmp_path):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     with TestClient(app) as client:
         with client.websocket_connect("/ws") as ws:
             hello = ws.receive_json()
@@ -47,7 +47,7 @@ def test_ws_connect_snapshot_and_ping_pong(tmp_path):
 
 
 def test_ws_broadcasts_accounts_logs_profile_status_and_browser_login(tmp_path, monkeypatch):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     manager = app.state.manager
 
     monkeypatch.setattr(

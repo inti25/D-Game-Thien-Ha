@@ -55,7 +55,86 @@ const state = {
   wsPingTimer: null,
   pendingSelfProfileUpdates: 0,
   pendingSelfProfileExpiresAt: 0,
+  pollTimer: null,
+  auth: {
+    auth_enabled: true,
+    authenticated: false,
+    username: "admin",
+    password_from_env: false,
+  },
 };
+
+function stopPolling() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  if (state.browserPollTimer) {
+    clearInterval(state.browserPollTimer);
+    state.browserPollTimer = null;
+  }
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+}
+
+function disconnectWebSocket() {
+  if (state.wsReconnectTimer) {
+    clearTimeout(state.wsReconnectTimer);
+    state.wsReconnectTimer = null;
+  }
+  if (state.wsPingTimer) {
+    clearInterval(state.wsPingTimer);
+    state.wsPingTimer = null;
+  }
+  const ws = state.ws;
+  state.ws = null;
+  state.wsConnected = false;
+  if (ws) {
+    try {
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.close();
+    } catch {}
+  }
+  setWsPill(false);
+}
+
+function closePasswordModal() {
+  $("admin-password-modal")?.classList.add("hidden");
+  if ($("pwd-modal-error")) $("pwd-modal-error").textContent = "";
+}
+
+function openPasswordModal() {
+  if ($("pwd-username")) $("pwd-username").value = state.auth.username || "admin";
+  if ($("pwd-current")) $("pwd-current").value = "";
+  if ($("pwd-new")) $("pwd-new").value = "";
+  if ($("pwd-confirm")) $("pwd-confirm").value = "";
+  if ($("pwd-modal-error")) $("pwd-modal-error").textContent = "";
+  $("pwd-env-warning")?.classList.toggle("hidden", !state.auth.password_from_env);
+  $("admin-password-modal")?.classList.remove("hidden");
+  $("pwd-current")?.focus();
+}
+
+function showAdminLoginView(errMsg = "") {
+  state.auth.authenticated = false;
+  disconnectWebSocket();
+  stopPolling();
+  closePasswordModal();
+  $("app-shell")?.classList.add("hidden");
+  $("admin-login-view")?.classList.remove("hidden");
+  if ($("admin-user")) $("admin-user").value = state.auth.username || "admin";
+  if ($("admin-pass")) $("admin-pass").value = "";
+  if ($("admin-login-error")) $("admin-login-error").textContent = errMsg || "";
+  $("admin-pass")?.focus();
+}
+
+function showAppShell() {
+  $("admin-login-view")?.classList.add("hidden");
+  $("app-shell")?.classList.remove("hidden");
+  $("sidebar-footer")?.classList.toggle("hidden", !state.auth.auth_enabled);
+}
 
 function markSelfProfileEcho() {
   state.pendingSelfProfileUpdates += 1;
@@ -122,6 +201,9 @@ async function api(url, opts = {}) {
   if (!res.ok) {
     const detail = data?.detail;
     const msg = typeof detail === "string" ? detail : detail?.message || `HTTP ${res.status}`;
+    if (res.status === 401 && !String(url).startsWith("/api/auth/login")) {
+      showAdminLoginView(msg);
+    }
     throw new Error(msg);
   }
   return data;
@@ -1965,6 +2047,67 @@ async function cancelBrowserLogin() {
 // BOOTSTRAP & GLOBAL EVENTS
 // ---------------------------------------------------------------------------
 function bindEvents() {
+  $("admin-login-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const errEl = $("admin-login-error");
+    errEl.textContent = "";
+    const username = $("admin-user").value.trim() || "admin";
+    const password = $("admin-pass").value;
+    try {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      state.auth.authenticated = true;
+      state.auth.username = res.username || username;
+      await bootstrapDashboard();
+    } catch (err) {
+      errEl.textContent = err.message;
+    }
+  };
+  $("btn-admin-logout").onclick = async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {}
+    showAdminLoginView("");
+  };
+  $("btn-admin-password").onclick = () => openPasswordModal();
+  $("btn-pwd-modal-close").onclick = () => closePasswordModal();
+  $("btn-pwd-modal-cancel").onclick = () => closePasswordModal();
+  $("admin-password-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const errEl = $("pwd-modal-error");
+    errEl.textContent = "";
+    const newUsername = $("pwd-username").value.trim();
+    const currentPassword = $("pwd-current").value;
+    const newPassword = $("pwd-new").value;
+    const confirmPassword = $("pwd-confirm").value;
+    if (newPassword.length < 6) {
+      errEl.textContent = "Mật khẩu mới phải có ít nhất 6 ký tự.";
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      errEl.textContent = "Xác nhận mật khẩu mới không khớp.";
+      return;
+    }
+    try {
+      const res = await api("/api/auth/password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+          new_username: newUsername || null,
+        }),
+      });
+      state.auth.username = res.username || state.auth.username;
+      state.auth.password_from_env = !!res.password_from_env;
+      closePasswordModal();
+      showToast("Đã cập nhật mật khẩu Phiên Quản Trị Web.", "success");
+    } catch (err) {
+      errEl.textContent = err.message;
+    }
+  };
+
   $("btn-mobile-menu").onclick = () => $("sidebar").classList.toggle("open");
   $("btn-add-account").onclick = () => {
     state.addingNew = true;
@@ -2279,14 +2422,20 @@ function connectWebSocket() {
       handleWsEvent(msg).catch(() => {});
     } catch {}
   };
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
     if (state.wsPingTimer) {
       clearInterval(state.wsPingTimer);
       state.wsPingTimer = null;
     }
     state.wsConnected = false;
     setWsPill(false);
-    state.wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+    if (ev && ev.code === 4401) {
+      showAdminLoginView("Phiên Quản Trị Web đã hết hạn. Vui lòng đăng nhập lại.");
+      return;
+    }
+    if (!state.auth.auth_enabled || state.auth.authenticated) {
+      state.wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+    }
   };
   ws.onerror = () => {
     try {
@@ -2295,15 +2444,17 @@ function connectWebSocket() {
   };
 }
 
-(async () => {
-  bindEvents();
+async function bootstrapDashboard() {
+  showAppShell();
+  stopPolling();
+  disconnectWebSocket();
   await loadCatalogs();
   await loadAccounts({ keepSelection: false });
   if (state.currentKey && currentAccount()?.logged_in) {
     await selectAccount(state.currentKey);
   }
   connectWebSocket();
-  setInterval(async () => {
+  state.pollTimer = setInterval(async () => {
     if (state.wsConnected) {
       if (
         !state.addingNew &&
@@ -2338,4 +2489,24 @@ function connectWebSocket() {
       }
     } catch {}
   }, 3000);
+}
+
+(async () => {
+  bindEvents();
+  try {
+    const authInfo = await api("/api/auth/status");
+    state.auth = {
+      auth_enabled: authInfo.auth_enabled !== false,
+      authenticated: !!authInfo.authenticated,
+      username: authInfo.username || "admin",
+      password_from_env: !!authInfo.password_from_env,
+    };
+    if (!state.auth.auth_enabled || state.auth.authenticated) {
+      await bootstrapDashboard();
+    } else {
+      showAdminLoginView("");
+    }
+  } catch (err) {
+    showAdminLoginView(err.message || "Không kiểm tra được trạng thái xác thực.");
+  }
 })();

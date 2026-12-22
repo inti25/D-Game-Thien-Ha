@@ -7,7 +7,29 @@
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <div class="app-shell">
+  <!-- Màn hình đăng nhập Phiên Quản Trị Web -->
+  <div id="admin-login-view" class="center-card-wrap hidden">
+    <div class="login-card">
+      <h2>🔐 Phiên Quản Trị Web</h2>
+      <p class="hint" style="text-align:center;">
+        Đăng nhập để truy cập Bảng Điều Khiển Web Auto D-Game: Thiên Hạ.
+      </p>
+      <form id="admin-login-form">
+        <div class="field">
+          <label>Tài khoản quản trị</label>
+          <input id="admin-user" type="text" value="admin" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label>Mật khẩu quản trị</label>
+          <input id="admin-pass" type="password" autocomplete="current-password" required>
+        </div>
+        <p id="admin-login-error" class="hint" style="color:#f87171;margin-bottom:8px;"></p>
+        <button type="submit" class="btn-primary" style="width:100%;">🔑 Đăng nhập Web Dashboard</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-header">
         <div class="brand-row">
@@ -16,6 +38,10 @@
         <button id="btn-add-account" class="btn-primary" type="button" style="width:100%;">➕ Thêm tài khoản</button>
       </div>
       <div id="account-list" class="account-list"></div>
+      <div id="sidebar-footer" class="sidebar-footer hidden">
+        <button id="btn-admin-password" class="btn-sm" type="button">🔐 Đổi mật khẩu Web</button>
+        <button id="btn-admin-logout" class="btn-sm" type="button">🚪 Thoát Quản Trị Web</button>
+      </div>
     </aside>
 
     <main class="workspace">
@@ -111,6 +137,44 @@
         <div id="tab-content" class="ws-body"></div>
       </div>
     </main>
+  </div>
+
+  <!-- Modal đổi mật khẩu Phiên Quản Trị Web -->
+  <div id="admin-password-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <span>🔐 Đổi mật khẩu Phiên Quản Trị Web</span>
+        <button id="btn-pwd-modal-close" class="btn-sm" type="button">✖</button>
+      </div>
+      <form id="admin-password-form">
+        <div class="modal-body">
+          <p id="pwd-env-warning" class="hint hidden" style="color:#fbbf24;">
+            Lưu ý: Máy chủ đang dùng mật khẩu từ biến môi trường <code>DTHIENHA_WEB_PASSWORD</code>; biến môi trường sẽ ghi đè khi khởi động lại.
+          </p>
+          <div class="field">
+            <label>Tài khoản quản trị</label>
+            <input id="pwd-username" type="text" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label>Mật khẩu hiện tại</label>
+            <input id="pwd-current" type="password" autocomplete="current-password" required>
+          </div>
+          <div class="field">
+            <label>Mật khẩu mới (tối thiểu 6 ký tự)</label>
+            <input id="pwd-new" type="password" minlength="6" autocomplete="new-password" required>
+          </div>
+          <div class="field">
+            <label>Xác nhận mật khẩu mới</label>
+            <input id="pwd-confirm" type="password" minlength="6" autocomplete="new-password" required>
+          </div>
+          <p id="pwd-modal-error" class="hint" style="color:#f87171;margin:0;"></p>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-pwd-modal-cancel" class="btn-sm" type="button">Hủy</button>
+          <button type="submit" class="btn-primary btn-sm">💾 Lưu mật khẩu</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <div id="toast-stack" class="toast-stack"></div>

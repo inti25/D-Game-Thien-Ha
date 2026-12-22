@@ -134,7 +134,7 @@ def test_gui_label_mapping_roundtrip_all_catalogs():
 
 
 def test_web_api_accounts_catalogs_and_profile(tmp_path):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     client = TestClient(app)
 
     assert client.get("/").status_code == 200
@@ -179,7 +179,7 @@ def test_web_api_accounts_catalogs_and_profile(tmp_path):
 
 
 def test_web_api_browser_login_quick_and_account_cancel(tmp_path, monkeypatch):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     client = TestClient(app)
 
     monkeypatch.setattr(
@@ -359,7 +359,7 @@ def test_account_session_sync_buildings_and_technologies_multi_city(tmp_path):
 
 
 def test_web_api_sync_export_clear_logs_and_no_global_start_all(tmp_path):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     client = TestClient(app)
 
     html = client.get("/").text
@@ -479,7 +479,7 @@ def test_cli_battle_subcommand_and_target_mode_flag():
 
 
 def test_web_api_battles_and_shared_tactics(tmp_path):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     client = TestClient(app)
 
     html = client.get("/").text
@@ -603,7 +603,7 @@ def test_sync_city_buildings_removes_and_migrates_legacy_main_placeholder(tmp_pa
 
 
 def test_web_api_manual_train_morale_and_min_morale_profile(tmp_path):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     client = TestClient(app)
 
     acc = client.post("/api/accounts", json={"username": "quilia", "server_id": "S1"}).json()["account"]
@@ -691,7 +691,7 @@ def test_web_api_manual_train_morale_and_min_morale_profile(tmp_path):
 
 
 def test_web_api_arena_lifecycle_and_profile(tmp_path):
-    app = create_app(base_dir=tmp_path)
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
     client = TestClient(app)
 
     catalogs = client.get("/api/catalogs").json()

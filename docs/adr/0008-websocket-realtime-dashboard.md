@@ -14,3 +14,4 @@ Chúng tôi triển khai tầng đẩy sự kiện thời gian thực cho Web Da
 - Khi người dùng tự lưu hồ sơ ở tab hiện tại, cơ chế chống vọng (`pendingSelfProfileUpdates`) bỏ qua lượt `renderActiveTab()` từ sự kiện `profile_updated` dội lại để không làm mất tiêu điểm ô nhập liệu; các tab hoặc thiết bị khác vẫn được cập nhật đồng bộ.
 - Các sự kiện `AccountSession._emit` và `WorkspaceManager._broadcast` luôn được gọi sau khi giải phóng lock để tránh deadlock và cô lập lỗi giữa các listener.
 - Không thêm gói phụ thuộc mới (`uvicorn[standard]` đã bao gồm hỗ trợ WebSocket) và giữ `GLOSSARY.md` chỉ chứa thuật ngữ nghiệp vụ game.
+- Từ [ADR 0009](0009-web-admin-authentication.md), endpoint `/ws` được bảo vệ bởi **Phiên Quản Trị Web** và đóng với mã `4401` khi chưa xác thực.
