@@ -384,6 +384,64 @@ tr.row-done td { color: #4ade80; }
   align-items: center;
   gap: 4px;
 }
+.craft-city-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-height: 156px;
+  overflow-y: auto;
+  margin-bottom: 10px;
+  padding: 2px 0;
+}
+.craft-city-chip {
+  display: inline-flex;
+  align-items: stretch;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  transition: border-color .15s, background .15s;
+}
+.craft-city-chip.enabled {
+  border-color: rgba(74, 222, 128, 0.45);
+  background: rgba(40, 167, 69, 0.10);
+}
+.craft-city-chip.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(108, 123, 255, 0.45);
+  background: rgba(108, 123, 255, 0.16);
+}
+.craft-city-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px 6px 10px;
+  cursor: pointer;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+}
+.craft-city-toggle input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+.craft-city-pick {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 6px 10px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.craft-city-pick:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: transparent;
+}
+.craft-city-chip.selected .craft-city-pick:hover:not(:disabled) {
+  background: rgba(108, 123, 255, 0.12);
+}
+.craft-city-chip.selected .craft-city-name {
+  font-weight: 700;
+}
 td.center, th.center { text-align: center; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 

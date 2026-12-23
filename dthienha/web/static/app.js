@@ -42,6 +42,8 @@ const state = {
   stateByCity: {},
   selectedBldCityId: "",
   selectedCraftCityId: "",
+  craftSyncSeq: 0,
+  craftSyncLoadingCityId: "",
   expandedBldGroups: new Set(),
   selectedBldKey: "", // "group:<type>" | "plan:<type>:<copy>"
   selectedBattleRunId: "",
@@ -640,6 +642,8 @@ async function selectAccount(key) {
   state.stateByCity = {};
   state.selectedBldCityId = "";
   state.selectedCraftCityId = "";
+  state.craftSyncSeq += 1;
+  state.craftSyncLoadingCityId = "";
   state.binhManData = null;
   state.binhManScanSites = [];
   state.selectedBinhManBaseId = "";
@@ -750,32 +754,84 @@ async function syncCraft(cityId = "", { silent = false, skipRender = false, reqK
   const targetKey = reqKey || state.currentKey;
   const expectedSeq = reqSeq ?? state.selectSeq;
   if (!targetKey) return;
-  if (!skipRender && (!reqKey || reqKey === state.currentKey) && (state.saveTimer || state.profileSaveInFlight)) {
-    await saveProfileNow({ silent: true }).catch(() => {});
-  }
-  markSelfProfileEcho();
+  state.craftSyncSeq += 1;
+  const craftReqSeq = state.craftSyncSeq;
+  const requestedCityId = String(cityId || state.selectedCraftCityId || "");
+  state.craftSyncLoadingCityId = requestedCityId;
+  let echoMarked = false;
   try {
+    if (!skipRender && (!reqKey || reqKey === state.currentKey) && (state.saveTimer || state.profileSaveInFlight)) {
+      await saveProfileNow({ silent: true }).catch(() => {});
+    }
+    if (
+      state.currentKey !== targetKey ||
+      state.selectSeq !== expectedSeq ||
+      state.addingNew ||
+      state.craftSyncSeq !== craftReqSeq
+    ) {
+      return;
+    }
+    const baseRevision = state.profileRevision;
+    markSelfProfileEcho();
+    echoMarked = true;
     const res = await api(`/api/accounts/${encKey(targetKey)}/sync/craft`, {
       method: "POST",
       body: JSON.stringify({ city_id: cityId || "" }),
     });
-    if (state.currentKey !== targetKey || state.selectSeq !== expectedSeq || state.addingNew) {
+    if (
+      state.currentKey !== targetKey ||
+      state.selectSeq !== expectedSeq ||
+      state.addingNew ||
+      state.craftSyncSeq !== craftReqSeq
+    ) {
       unmarkSelfProfileEcho();
+      echoMarked = false;
       return;
     }
-    state.profile = res.profile;
-    state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
-    ensureCraftProfile(state.profile);
-    state.profileRevision += 1;
+    const hasLocalEdits =
+      state.profileRevision !== baseRevision ||
+      !!state.saveTimer ||
+      state.profileSaveInFlight ||
+      state.profileSaveQueued;
+    if (!hasLocalEdits) {
+      state.profile = res.profile;
+      state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
+      ensureCraftProfile(state.profile);
+      state.profileRevision += 1;
+    } else if (state.profile && res.profile?.craft?.cities) {
+      ensureCraftProfile(state.profile);
+      for (const [cid, srvCfg] of Object.entries(res.profile.craft.cities)) {
+        const existing = state.profile.craft.cities[cid];
+        if (!existing) {
+          state.profile.craft.cities[cid] = {
+            enabled: false,
+            name: srvCfg.name || cid,
+            plans: ensureAll16CraftPlans(srvCfg.plans),
+          };
+        } else if (!existing.name && srvCfg.name) {
+          existing.name = srvCfg.name;
+        }
+      }
+    }
     state.selectedCraftCityId = res.city_id;
     state.currentState = res.state;
     state.stateByCity[res.city_id] = res.state;
     if (!silent) showToast(`Đã tải xưởng & kho quân giới cho ${res.state.city.title}.`, "success");
-    if (!skipRender) renderActiveTab();
+    if (!skipRender) {
+      if (state.craftSyncSeq === craftReqSeq) state.craftSyncLoadingCityId = "";
+      renderActiveTab();
+    }
   } catch (err) {
-    unmarkSelfProfileEcho();
-    if (!silent && state.currentKey === targetKey && state.selectSeq === expectedSeq) {
+    if (echoMarked) {
+      unmarkSelfProfileEcho();
+      echoMarked = false;
+    }
+    if (!silent && state.currentKey === targetKey && state.selectSeq === expectedSeq && state.craftSyncSeq === craftReqSeq) {
       showToast(`Lỗi tải xưởng quân giới: ${err.message}`, "error");
+    }
+  } finally {
+    if (state.craftSyncSeq === craftReqSeq) {
+      state.craftSyncLoadingCityId = "";
     }
   }
 }
@@ -1375,21 +1431,33 @@ function getCraftCityList() {
 }
 
 function renderCraftTab(root) {
+  const prevCraftCityScroll = root.querySelector("#craft-city-list")?.scrollTop;
   ensureCraftProfile(state.profile);
   const cp = state.profile.craft;
   const cities = getCraftCityList();
+  const ensureCraftCityEntry = (targetCp, cid) => {
+    if (!cid) return null;
+    if (!targetCp.cities[cid]) {
+      const meta = cities.find((c) => c.id === cid);
+      targetCp.cities[cid] = {
+        enabled: false,
+        name: meta?.title || cid,
+        plans: ensureAll16CraftPlans([]),
+      };
+    }
+    return targetCp.cities[cid];
+  };
   if (!state.selectedCraftCityId && cities.length) {
     state.selectedCraftCityId = cities[0].id;
   }
   const activeCityId = state.selectedCraftCityId || (cities[0]?.id || "");
-  if (activeCityId && !cp.cities[activeCityId]) {
-    const meta = cities.find((c) => c.id === activeCityId);
-    cp.cities[activeCityId] = { enabled: false, name: meta?.title || activeCityId, plans: ensureAll16CraftPlans([]) };
-  }
-  const cityCfg = activeCityId ? cp.cities[activeCityId] : null;
+  const activeCityMeta = cities.find((c) => c.id === activeCityId) || null;
+  const cityCfg = ensureCraftCityEntry(cp, activeCityId);
   if (cityCfg) {
     cityCfg.plans = ensureAll16CraftPlans(cityCfg.plans);
   }
+  const enabledCount = cities.filter((c) => !!cp.cities[c.id]?.enabled).length;
+  const isSyncingActive = !!activeCityId && state.craftSyncLoadingCityId === activeCityId;
 
   let cityState = (activeCityId && state.stateByCity[activeCityId]) || null;
   if (!cityState && state.currentState && String(state.currentState.city?.id || "") === activeCityId) {
@@ -1410,15 +1478,22 @@ function renderCraftTab(root) {
     if (w.idle) idleByWorkshop[w.type] = (idleByWorkshop[w.type] || 0) + 1;
   }
 
-  const cityOpts = cities.length
+  const cityChipsHtml = cities.length
     ? cities
         .map((c) => {
-          const cfg = cp.cities[c.id];
-          const mark = cfg?.enabled ? "☑ " : "☐ ";
-          return `<option value="${esc(c.id)}" ${c.id === activeCityId ? "selected" : ""}>${esc(mark + c.title + (c.level ? ` (Lv.${c.level})` : ""))}</option>`;
+          const isEnabled = !!cp.cities[c.id]?.enabled;
+          return `<div class="craft-city-chip ${c.id === activeCityId ? "selected" : ""} ${isEnabled ? "enabled" : ""}" data-cid="${esc(c.id)}">
+            <label class="craft-city-toggle" title="Bật/tắt chế tạo ở ${esc(c.title)}">
+              <input type="checkbox" class="craft-city-chk" data-cid="${esc(c.id)}" ${isEnabled ? "checked" : ""}>
+            </label>
+            <button type="button" class="craft-city-pick" data-cid="${esc(c.id)}" title="Xem xưởng &amp; quy hoạch của ${esc(c.title)}">
+              <span class="craft-city-name">${esc(c.title)}</span>
+              ${c.level ? `<span class="hint">Lv.${c.level}</span>` : ""}
+            </button>
+          </div>`;
         })
         .join("")
-    : `<option value="">Chưa có thành trì</option>`;
+    : `<span class="hint">Chưa có thành trì — bấm "Tải xưởng &amp; kho".</span>`;
 
   const activeJobsHtml = craftJobs.length
     ? craftJobs
@@ -1533,13 +1608,21 @@ function renderCraftTab(root) {
 
     <div class="card">
       <div class="card-title">
-        <span>🏰 Thành trì &amp; Đồng bộ Xưởng</span>
-        <button id="btn-craft-sync" class="btn-primary btn-sm" type="button">🔄 Tải xưởng &amp; kho</button>
+        <span>
+          🏰 Thành trì &amp; Đồng bộ Xưởng
+          <span id="craft-enabled-summary" class="pill ${enabledCount > 0 ? "ok" : ""}">Đã bật ${enabledCount}/${cities.length} thành</span>
+        </span>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <button id="btn-craft-cities-all" class="btn-sm" type="button">☑ Chọn hết</button>
+          <button id="btn-craft-cities-none" class="btn-sm" type="button">☐ Bỏ hết</button>
+          <button id="btn-craft-sync" class="btn-primary btn-sm" type="button">${isSyncingActive ? "⏳ Đang tải..." : "🔄 Tải xưởng &amp; kho"}</button>
+        </div>
       </div>
-      <div class="form-row">
-        <label>Chọn thành: <select id="craft-city-select">${cityOpts}</select></label>
+      <div id="craft-city-list" class="craft-city-grid">${cityChipsHtml}</div>
+      <div class="form-row" style="margin-bottom:0;">
+        <span>Đang xem: <strong>${esc(activeCityMeta?.title || activeCityId || "Chưa chọn thành")}</strong></span>
         ${cityCfg ? `<label><input id="craft-city-enabled" type="checkbox" ${cityCfg.enabled ? "checked" : ""}> Bật chế tạo ở thành này</label>` : ""}
-        <span class="hint">
+        <span class="hint" style="margin:0;">
           Tài nguyên: Lương ${Number(resources.grain || 0).toLocaleString("vi-VN")} ·
           Gỗ ${Number(resources.wood || 0).toLocaleString("vi-VN")} ·
           Đá ${Number(resources.stone || 0).toLocaleString("vi-VN")} ·
@@ -1594,29 +1677,115 @@ function renderCraftTab(root) {
     </div>
   `;
 
+  // Khôi phục vị trí cuộn danh sách thành sau khi render lại
+  if (prevCraftCityScroll !== undefined && $("craft-city-list")) {
+    $("craft-city-list").scrollTop = prevCraftCityScroll;
+  }
+
   // Gắn sự kiện điều khiển
   $("btn-tgl-craft").onclick = () => toggleTask("craft");
-  $("btn-craft-sync").onclick = () => syncCraft(activeCityId);
-  $("craft-city-select").onchange = async (e) => {
-    state.selectedCraftCityId = e.target.value;
-    await syncCraft(state.selectedCraftCityId, { silent: true });
-  };
+  $("btn-craft-sync").onclick = () => syncCraft(state.selectedCraftCityId || activeCityId);
   const getCp = () => {
     ensureCraftProfile(state.profile);
     return state.profile.craft;
   };
   const getCityCfg = () => {
     const liveCp = getCp();
-    return activeCityId ? liveCp.cities[activeCityId] : null;
+    const cid = state.selectedCraftCityId || activeCityId;
+    return cid ? liveCp.cities[cid] : null;
+  };
+  const syncCraftCityToggleUi = () => {
+    const liveCp = getCp();
+    const liveActiveId = state.selectedCraftCityId || activeCityId;
+    let cnt = 0;
+    for (const c of cities) {
+      if (liveCp.cities[c.id]?.enabled) cnt += 1;
+    }
+    const summaryEl = $("craft-enabled-summary");
+    if (summaryEl) {
+      summaryEl.textContent = `Đã bật ${cnt}/${cities.length} thành`;
+      summaryEl.className = `pill ${cnt > 0 ? "ok" : ""}`;
+    }
+    root.querySelectorAll(".craft-city-chip").forEach((chip) => {
+      const cid = chip.dataset.cid;
+      const isEn = !!liveCp.cities[cid]?.enabled;
+      chip.classList.toggle("enabled", isEn);
+      const chk = chip.querySelector(".craft-city-chk");
+      if (chk) chk.checked = isEn;
+    });
+    const activeChk = $("craft-city-enabled");
+    if (activeChk && liveActiveId) {
+      activeChk.checked = !!liveCp.cities[liveActiveId]?.enabled;
+    }
+  };
+  const setCityCraftEnabled = (cid, enabled) => {
+    if (!cid) return;
+    const liveCp = getCp();
+    const cfg = ensureCraftCityEntry(liveCp, cid);
+    if (!cfg) return;
+    cfg.enabled = !!enabled;
+    syncCraftCityToggleUi();
+    scheduleProfileSave();
   };
   if ($("craft-city-enabled")) {
     $("craft-city-enabled").onchange = (e) => {
-      const cfg = getCityCfg();
-      if (!cfg) return;
-      cfg.enabled = e.target.checked;
+      setCityCraftEnabled(state.selectedCraftCityId || activeCityId, e.target.checked);
+    };
+  }
+  root.querySelectorAll(".craft-city-toggle").forEach((lbl) => {
+    lbl.onclick = (e) => e.stopPropagation();
+  });
+  root.querySelectorAll(".craft-city-chk").forEach((chk) => {
+    chk.onchange = () => {
+      setCityCraftEnabled(chk.dataset.cid, chk.checked);
+    };
+  });
+  if ($("btn-craft-cities-all")) {
+    $("btn-craft-cities-all").onclick = () => {
+      const liveCp = getCp();
+      for (const c of cities) {
+        const cfg = ensureCraftCityEntry(liveCp, c.id);
+        if (cfg) cfg.enabled = true;
+      }
+      for (const cfg of Object.values(liveCp.cities)) {
+        cfg.enabled = true;
+      }
+      syncCraftCityToggleUi();
       scheduleProfileSave();
     };
   }
+  if ($("btn-craft-cities-none")) {
+    $("btn-craft-cities-none").onclick = () => {
+      const liveCp = getCp();
+      for (const c of cities) {
+        const cfg = ensureCraftCityEntry(liveCp, c.id);
+        if (cfg) cfg.enabled = false;
+      }
+      for (const cfg of Object.values(liveCp.cities)) {
+        cfg.enabled = false;
+      }
+      syncCraftCityToggleUi();
+      scheduleProfileSave();
+    };
+  }
+  root.querySelectorAll(".craft-city-pick").forEach((btn) => {
+    btn.onclick = () => {
+      const cid = btn.dataset.cid;
+      if (!cid) return;
+      state.selectedCraftCityId = cid;
+      ensureCraftCityEntry(getCp(), cid);
+      if (state.stateByCity[cid]?.workshops) {
+        state.craftSyncSeq += 1;
+        state.craftSyncLoadingCityId = "";
+        state.currentState = state.stateByCity[cid];
+        renderCraftTab(root);
+      } else {
+        state.craftSyncLoadingCityId = cid;
+        renderCraftTab(root);
+        syncCraft(cid, { silent: true });
+      }
+    };
+  });
   const bindNum = (id, key, minV, maxV = null) => {
     const el = $(id);
     if (!el) return;
