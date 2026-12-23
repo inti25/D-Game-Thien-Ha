@@ -13,3 +13,4 @@ Chúng tôi tổ chức cả Web Dashboard lẫn Desktop GUI theo bố cục b�
 - Mỗi khi tải công trình theo thành hoặc tải 21 khoa kỹ, hồ sơ luôn giữ nguyên `Cấp MT`, trạng thái bật/tắt và thứ tự ưu tiên đã đặt; chỉ cập nhật `Cấp HT` và nối thêm công trình mới xây (mặc định tắt) vào cuối danh sách.
 - Mọi tính năng (Xây dựng, Nghiên cứu, Thảo phạt) dùng nút toggle riêng thay vì cặp nút tổng chạy/dừng tất cả để tránh thao tác nhầm đa tác vụ.
 - Phạm vi `Cấp MT` giữ đúng giới hạn `1..35` của D-Game: Thiên Hạ và không đưa các nút đặc thù chỉ có ở Linh Vương (dỡ bỏ cấp 0, xây liên tục, di trại, bình man, gọi man).
+- Giới hạn về *bình man* và *di trại* ở trên đã được thay thế một phần bởi [ADR 0014](0014-binh-man-multi-base-and-outpost-orchestration.md); riêng *gọi man* (**Man tộc lệnh**) vẫn nằm ngoài phạm vi hiện tại.

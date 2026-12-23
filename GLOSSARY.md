@@ -155,3 +155,41 @@ _Avoid_: Stipend, lương ngày, tiền tước vị
 **Quà Online**:
 Chuỗi 7 mốc phần thưởng (1, 5, 10, 20, 30, 45, 60 phút) mở khóa dần theo thời lượng trực tuyến tích lũy trong ngày và cộng về **Thành trì** chính.
 _Avoid_: Online gift, quà trực tuyến, mốc phút
+
+## Bình Man & Sơn Hà Đồ
+
+**Bình Man**:
+Tác vụ tự động quét và xuất quân đánh **Trại Man** quanh nhiều **Căn cứ** song song, tách biệt khỏi **Chiến dịch Thảo phạt**.
+_Avoid_: Farm Man, auto quái, đánh Man thủ công
+
+**Trại Man**:
+Mục tiêu dã ngoại thuộc 7 bộ tộc trên Sơn Hà Đồ (*Uy Quốc*, *Tiên Ti*, *Ô Hoàn*, *Sơn Việt*, *Khương Để*, *Nữ Chân*, *Hung Nô*) mà người chơi xuất quân tiêu diệt hoặc **Bắt sống** **Tướng Man tộc**.
+_Avoid_: Bãi quái, mob, dungeon node, Man Thường
+
+**Doanh trại**:
+Căn cứ dã ngoại lưu động do người chơi dựng trên Sơn Hà Đồ, có thể dời vị trí để áp sát **Trại Man**, luyện sĩ khí bằng Lương kho trại và tiếp nhận **Đội quân** từ một **Thành trì** quản quân để xuất kích.
+_Avoid_: Trại tạm, tent, camp (khi không phân biệt với **Trại Man**)
+
+**Căn cứ**:
+Đơn vị xuất quân trong **Bình Man**, bao gồm cả **Thành trì** và **Doanh trại** của người chơi.
+_Avoid_: Base, node, danh sách thành (khi có cả **Doanh trại**)
+
+**Khóa mục tiêu**:
+Cơ chế giữ chỗ tạm thời cho một **Trại Man** đã được một **Căn cứ** chọn xuất kích nhằm tránh các **Căn cứ** khác trong cùng tài khoản đánh trùng mục tiêu.
+_Avoid_: Lock, reserve node, đánh dấu bãi
+
+**Ưu tiên Căn cứ gần nhất**:
+Quy tắc phân quyền trong **Bình Man** đa căn cứ: khi nhiều **Căn cứ** cùng bao phủ một **Trại Man**, quyền xuất kích thuộc về **Căn cứ** có khoảng cách gần mục tiêu nhất.
+_Avoid_: Ai quét trước đánh trước, tranh bãi
+
+**Tướng Man tộc**:
+Đạo quân tinh nhuệ có danh tướng chỉ huy xuất hiện trong trận đánh **Trại Man**, là đối tượng duy nhất có thể áp dụng lệnh **Bắt sống**.
+_Avoid_: BOSS, elite mob, tướng dã ngoại
+
+**Bắt sống**:
+Mưu kế đặc biệt trong trận đánh **Trại Man** nhằm thu phục **Tướng Man tộc** về Võ Tướng Phủ khi thỏa điều kiện an toàn về chi phí Coin, sức chứa phủ và tỷ lệ quân địch còn lại.
+_Avoid_: Cầm hoạch, capture skill, bắt tướng mù quáng
+
+**Phù hiệu Man tộc**:
+Vật phẩm bộ tộc thu được khi thắng **Trại Man**, dùng đổi Uy danh và **Quân giới** đặc biệt theo từng mốc hoặc bán lấy Vàng.
+_Avoid_: Emblem, huy hiệu quái, man token

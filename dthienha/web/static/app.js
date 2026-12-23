@@ -556,6 +556,7 @@ function updateRunningButtonsOnly() {
   setToggle("btn-tgl-res", !!tasks.research?.running, "Nghiên cứu");
   setToggle("btn-tgl-craft", !!tasks.craft?.running, "Quân giới");
   setToggle("btn-tgl-tp", !!tasks.thaophat?.running, "Thảo phạt");
+  setToggle("btn-tgl-bm", !!tasks.binhman?.running, "Bình Man");
   setToggle("btn-tgl-battle", !!tasks.battle?.running, "Giám sát");
   setToggle("btn-tgl-arena", !!tasks.arena?.running, "Lôi đài");
   renderTopbar();
@@ -639,6 +640,9 @@ async function selectAccount(key) {
   state.stateByCity = {};
   state.selectedBldCityId = "";
   state.selectedCraftCityId = "";
+  state.binhManData = null;
+  state.binhManScanSites = [];
+  state.selectedBinhManBaseId = "";
   state.expandedBldGroups.clear();
   state.selectedBldKey = "";
   renderSidebar();
@@ -2783,6 +2787,379 @@ function renderThaoPhatTab(root) {
 }
 
 // ---------------------------------------------------------------------------
+// TAB 2A+: BÌNH MAN ĐA CĂN CỨ (THÀNH TRÌ & DOANH TRẠI)
+// ---------------------------------------------------------------------------
+async function refreshBinhManData(root) {
+  if (!state.currentKey) return;
+  try {
+    const data = await api(`/api/accounts/${encKey(state.currentKey)}/binhman`);
+    state.binhManData = data;
+    const hasPendingSave = !!(state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued);
+    if (data.binh_man && !hasPendingSave) {
+      state.profile.binh_man = data.binh_man;
+    }
+    if (state.activeTab === "binhman" && root) renderBinhManTab(root);
+  } catch (err) {
+    showToast(`Không tải được dữ liệu Bình Man: ${err.message}`, "error");
+  }
+}
+
+function renderBinhManTab(root) {
+  const bm = (state.profile.binh_man = state.profile.binh_man || {
+    auto_claim_emblems: false,
+    interval_seconds: 10,
+    bases: {},
+  });
+  bm.bases = bm.bases || {};
+  const data = state.binhManData || {};
+  const cities = data.cities || [];
+  const outposts = data.outposts || [];
+  const armiesByCity = data.armies_by_city || {};
+  const manTribes = state.catalogs.man_tribes || {};
+  const manOrder = state.catalogs.man_order || Object.keys(manTribes);
+  const manCollection = data.man_collection || [];
+  const baseKeys = Object.keys(bm.bases);
+  if (!state.selectedBinhManBaseId || !bm.bases[state.selectedBinhManBaseId]) {
+    state.selectedBinhManBaseId = baseKeys[0] || "";
+  }
+  const selId = state.selectedBinhManBaseId;
+  const selCfg = selId ? bm.bases[selId] : null;
+
+  const coordMap = {};
+  cities.forEach((c) => (coordMap[c.id] = `(${c.x}, ${c.y})`));
+  outposts.forEach((o) => (coordMap[o.id] = `(${o.x}, ${o.y})`));
+
+  const baseRowsHtml = baseKeys.length
+    ? baseKeys
+        .map((bid) => {
+          const cfg = bm.bases[bid];
+          const icon = cfg.base_kind === "outpost" ? "⛺" : "🏰";
+          const activeCls = bid === selId ? " style=\"background:#1e293b;\"" : "";
+          const typesTxt = (cfg.man_types || [])
+            .map((t) => manTribes[t]?.title || t)
+            .join(", ") || "Chưa chọn";
+          return `<tr${activeCls} data-bm-select="${esc(bid)}">
+            <td class="center"><input type="checkbox" data-bm-enable="${esc(bid)}" ${cfg.enabled ? "checked" : ""}></td>
+            <td style="cursor:pointer;">${icon} <strong>${esc(cfg.name || bid)}</strong> <small class="hint">${esc(coordMap[bid] || "")}</small></td>
+            <td class="center">${cfg.radius ?? 30}</td>
+            <td><small>${esc(typesTxt)}</small></td>
+            <td class="center">${(cfg.army_ids || []).length} đội</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="hint" style="text-align:center;">Chưa có căn cứ nào. Bấm "Đồng bộ Căn cứ" để tải Thành trì &amp; Doanh trại.</td></tr>`;
+
+  let detailHtml = `<p class="hint">Chọn một Căn cứ ở bảng bên trái để cấu hình chi tiết.</p>`;
+  if (selCfg) {
+    const isOutpost = selCfg.base_kind === "outpost";
+    const ownerCityId = isOutpost ? (selCfg.from_city_id || "") : selCfg.base_id;
+    const cityOpts = [
+      ...(isOutpost ? [`<option value="" ${ownerCityId === "" ? "selected" : ""}>-- Chọn thành quản quân --</option>`] : []),
+      ...cities.map((c) => `<option value="${esc(c.id)}" ${c.id === ownerCityId ? "selected" : ""}>${esc(c.title)} (${c.x}, ${c.y})</option>`),
+    ].join("");
+    const tribeChecks = manOrder
+      .map((tid) => {
+        const spec = manTribes[tid] || { title: tid, level: 0, troops_min: 0, troops_max: 0 };
+        const checked = (selCfg.man_types || []).includes(tid) ? "checked" : "";
+        return `<label style="min-width:175px;">
+          <input type="checkbox" data-bm-tribe="${esc(tid)}" ${checked}>
+          Lv.${spec.level} ${esc(spec.title)} <small class="hint">(${fmtNum(spec.troops_min)}–${fmtNum(spec.troops_max)})</small>
+        </label>`;
+      })
+      .join("");
+
+    const availArmies = armiesByCity[ownerCityId] || [];
+    const armyChecks = availArmies.length
+      ? availArmies
+          .map((a) => {
+            const checked = (selCfg.army_ids || []).includes(a.id) ? "checked" : "";
+            const st = a.wounded ? " [Trọng thương]" : a.ready ? "" : ` [${a.status || "Bận"}]`;
+            return `<label style="min-width:210px;">
+              <input type="checkbox" data-bm-army="${esc(a.id)}" ${checked}>
+              ${esc(a.officerTitle)} · ${fmtNum(a.units)} quân · SK ${a.morale}${esc(st)}
+            </label>`;
+          })
+          .join("")
+      : `<span class="hint">Không có đội quân nào ở thành này (hoặc bấm Làm mới).</span>`;
+
+    detailHtml = `
+      <div class="form-row" style="margin-bottom:6px;">
+        <strong>${isOutpost ? "⛺ Doanh trại" : "🏰 Thành trì"}: ${esc(selCfg.name || selCfg.base_id)}</strong>
+        <label style="margin-left:auto;">Bán kính <input id="bm-radius" class="num-sm" type="number" min="1" max="512" value="${selCfg.radius ?? 30}"> ô</label>
+        <label>Số lượt tối đa <input id="bm-max-runs" class="num-sm" type="number" min="0" value="${selCfg.max_runs ?? 0}" title="0 = không giới hạn"></label>
+      </div>
+      <div class="field" style="margin-bottom:8px;">
+        <label>Bộ tộc Man mục tiêu</label>
+        <div class="form-row" style="flex-wrap:wrap;gap:6px 12px;">${tribeChecks}</div>
+      </div>
+      <div class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;">
+        <label><input id="bm-reinforce" type="checkbox" ${selCfg.allow_reinforce ? "checked" : ""}> Cho phép tiếp viện trại đang giao chiến</label>
+        <label><input id="bm-skip-wounded" type="checkbox" ${selCfg.skip_wounded ? "checked" : ""}> Bỏ qua đội trọng thương</label>
+        <label>Sĩ khí tối thiểu <input id="bm-min-morale" class="num-sm" type="number" min="20" max="100" value="${selCfg.min_morale ?? 20}"></label>
+        <label><input id="bm-auto-train" type="checkbox" ${selCfg.auto_train_morale ? "checked" : ""}> Tự luyện sĩ khí</label>
+        <label>Gói luyện <select id="bm-train-goal">${optsHtml(state.catalogs.train_morale_goals, String(selCfg.train_morale_goal ?? 60))}</select></label>
+      </div>
+      ${
+        isOutpost
+          ? `<div class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;padding:8px;background:#0f172a;border-radius:6px;">
+              <label>Thành quản quân <select id="bm-from-city">${cityOpts || `<option value="">--</option>`}</select></label>
+              <label><input id="bm-auto-move" type="checkbox" ${selCfg.auto_move_camp !== false ? "checked" : ""}> Tự dời trại áp sát</label>
+              <label>Cự ly tiếp cận <input id="bm-approach" class="num-sm" type="number" min="0" max="20" value="${selCfg.approach_distance ?? 2}"> ô</label>
+              <label>Ngưỡng hồi Thành <input id="bm-army-thr" class="num-sm" type="number" min="0" max="95" value="${selCfg.army_threshold ?? 30}">%</label>
+            </div>`
+          : ""
+      }
+      <div class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;">
+        <label><input id="bm-auto-refill" type="checkbox" ${selCfg.auto_refill ? "checked" : ""}> Tự bù quân</label>
+        <label>Chế độ <select id="bm-refill-mode">${optsHtml(state.catalogs.refill_modes || { per_squad: "Theo từng đội", shared: "Biên chế chung" }, selCfg.refill_mode || "per_squad")}</select></label>
+        <label><input id="bm-partial-refill" type="checkbox" ${selCfg.allow_partial_refill ? "checked" : ""}> Cho xuất thiếu</label>
+        <label><input id="bm-auto-balance" type="checkbox" ${selCfg.auto_balance ? "checked" : ""}> San đều quân</label>
+        <label><input id="bm-auto-recruit" type="checkbox" ${selCfg.auto_recruit ? "checked" : ""}> Tự chiêu binh</label>
+        <label>Dự trữ dân <input id="bm-res-pop" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_pop ?? 0}"></label>
+        <label>Dự trữ vàng <input id="bm-res-gold" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_gold ?? 0}"></label>
+      </div>
+      <div id="bm-shared-row" class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;${selCfg.refill_mode === "shared" ? "" : "display:none;"}">
+        <span class="hint">Biên chế chung:</span>
+        <label>Bộ binh <input id="bm-sh-inf" class="num-sm" type="number" min="0" value="${selCfg.shared_targets?.infantry ?? 0}"></label>
+        <label>Kỵ binh <input id="bm-sh-cav" class="num-sm" type="number" min="0" value="${selCfg.shared_targets?.cavalry ?? 0}"></label>
+        <label>Cung thủ <input id="bm-sh-arc" class="num-sm" type="number" min="0" value="${selCfg.shared_targets?.archery ?? 0}"></label>
+      </div>
+      <div class="field" style="margin-bottom:6px;">
+        <label>Đội quân xuất kích ${isOutpost ? "(cùng 1 Thành quản quân)" : ""}</label>
+        <div class="form-row" style="flex-wrap:wrap;gap:6px 12px;">${armyChecks}</div>
+      </div>`;
+  }
+
+  const scanSites = state.binhManScanSites || [];
+  const scanRowsHtml = scanSites.length
+    ? scanSites
+        .map(
+          (s) => `<tr>
+            <td>Lv.${s.level} ${esc(s.title)}</td>
+            <td class="center">(${s.x}, ${s.y})</td>
+            <td class="num">${s.distance} ô</td>
+            <td class="center">${s.fighting ? "⚔️ Đang đánh" : "🟢 Trống"}</td>
+          </tr>`,
+        )
+        .join("")
+    : `<tr><td colspan="4" class="hint" style="text-align:center;">Bấm "Quét Trại Man" để xem các mục tiêu quanh căn cứ đang chọn.</td></tr>`;
+
+  const emblemHtml = manCollection.length
+    ? manCollection
+        .map(
+          (m) =>
+            `<span class="pill ${m.count >= m.goal ? "ok" : ""}" style="margin-right:4px;">${esc(m.title)}: ${m.count}/${m.goal}</span>`,
+        )
+        .join("")
+    : `<span class="hint">Chưa có dữ liệu phù hiệu.</span>`;
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-title">
+        <span>🏹 Bình Man Đa Căn Cứ (Thành trì &amp; Doanh trại)</span>
+        <div class="form-row" style="margin:0;">
+          <button id="btn-bm-sync" type="button" class="btn-primary btn-sm">🔄 Đồng bộ Căn cứ</button>
+          <button id="btn-bm-scan" type="button" class="btn-sm">🔍 Quét Trại Man</button>
+          <button id="btn-bm-claim" type="button" class="btn-sm">🏅 Đổi Phù hiệu</button>
+          <button id="btn-tgl-bm" type="button" class="btn-success btn-sm">▶️ Bắt đầu Bình Man</button>
+        </div>
+      </div>
+      <div class="form-row" style="margin-bottom:4px;">
+        <label><input id="bm-auto-claim" type="checkbox" ${bm.auto_claim_emblems ? "checked" : ""}> Tự động đổi Phù hiệu Man tộc khi đủ mốc</label>
+        <label>Chu kỳ lặp <input id="bm-interval" class="num-sm" type="number" min="2" max="600" value="${bm.interval_seconds ?? 10}">s</label>
+        <span style="margin-left:auto;">${emblemHtml}</span>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>🗺️ Danh sách Căn cứ</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th class="center">Bật</th><th>Căn cứ</th><th class="center">R</th><th>Bộ tộc</th><th class="center">Đội</th></tr></thead>
+            <tbody>${baseRowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>⚙️ Cấu hình Căn cứ đang chọn</span></div>
+        ${detailHtml}
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>📍 Xem trước Trại Man</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Bộ tộc</th><th class="center">Tọa độ</th><th class="num">Khoảng cách</th><th class="center">Trạng thái</th></tr></thead>
+            <tbody>${scanRowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">
+          <span>📜 Nhật ký Bình Man</span>
+          <button id="btn-clr-bm" type="button" class="btn-sm">🗑️ Xóa</button>
+        </div>
+        <pre id="log-binhman" class="log-box">Đang tải nhật ký...</pre>
+      </div>
+    </div>`;
+
+  if (!state.binhManData && !state._bmLoading) {
+    state._bmLoading = true;
+    refreshBinhManData(root).finally(() => {
+      state._bmLoading = false;
+    });
+  }
+
+  $("btn-tgl-bm").onclick = () => toggleTask("binhman");
+  $("btn-bm-sync").onclick = async () => {
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/binhman`, { method: "POST" });
+      state.binhManData = res;
+      if (res.binh_man) state.profile.binh_man = res.binh_man;
+      showToast("Đã đồng bộ danh sách Căn cứ Bình Man.", "success");
+      renderBinhManTab(root);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  $("btn-bm-scan").onclick = async () => {
+    if (!selId) return showToast("Chưa chọn Căn cứ để quét.", "error");
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/binhman/scan`, {
+        method: "POST",
+        body: JSON.stringify({ base_id: selId }),
+      });
+      state.binhManScanSites = res.sites || [];
+      showToast(`Tìm thấy ${state.binhManScanSites.length} Trại Man quanh căn cứ.`, "success");
+      renderBinhManTab(root);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  $("btn-bm-claim").onclick = async () => {
+    try {
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/binhman/claim-emblems`, { method: "POST" });
+      showToast(`Đã đổi ${(res.claimed || []).length} mốc Phù hiệu Man tộc.`, "success");
+      refreshBinhManData(root);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  $("bm-auto-claim").onchange = () => {
+    state.profile.binh_man.auto_claim_emblems = $("bm-auto-claim").checked;
+    scheduleProfileSave();
+  };
+  $("bm-interval").onchange = () => {
+    state.profile.binh_man.interval_seconds = Math.max(2, Math.min(600, Number($("bm-interval").value || 10)));
+    scheduleProfileSave();
+  };
+  $("btn-clr-bm").onclick = async () => {
+    await api(`/api/accounts/${encKey(state.currentKey)}/logs/clear`, {
+      method: "POST",
+      body: JSON.stringify({ channel: "binhman" }),
+    });
+    loadLogsInto("log-binhman", "binhman");
+  };
+
+  root.querySelectorAll("[data-bm-enable]").forEach((cb) => {
+    cb.onchange = (e) => {
+      e.stopPropagation();
+      const bid = cb.dataset.bmEnable;
+      if (bm.bases[bid]) {
+        bm.bases[bid].enabled = cb.checked;
+        scheduleProfileSave();
+      }
+    };
+  });
+  root.querySelectorAll("[data-bm-select]").forEach((tr) => {
+    tr.onclick = (e) => {
+      if (e.target.tagName === "INPUT") return;
+      state.selectedBinhManBaseId = tr.dataset.bmSelect;
+      renderBinhManTab(root);
+    };
+  });
+
+  if (selCfg) {
+    const parseNonNeg = (id, fallback) => {
+      const raw = $(id)?.value?.trim();
+      if (raw === "" || raw === undefined) return fallback;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const bindSel = () => {
+      selCfg.radius = Math.max(1, Math.min(512, parseNonNeg("bm-radius", 30)));
+      selCfg.max_runs = Math.max(0, parseNonNeg("bm-max-runs", 0));
+      selCfg.allow_reinforce = $("bm-reinforce").checked;
+      selCfg.skip_wounded = $("bm-skip-wounded").checked;
+      selCfg.min_morale = Math.max(20, Math.min(100, parseNonNeg("bm-min-morale", 20)));
+      selCfg.auto_train_morale = $("bm-auto-train").checked;
+      selCfg.train_morale_goal = Number($("bm-train-goal").value || 60);
+      selCfg.auto_refill = $("bm-auto-refill").checked;
+      selCfg.refill_mode = $("bm-refill-mode").value;
+      if ($("bm-shared-row")) $("bm-shared-row").style.display = selCfg.refill_mode === "shared" ? "" : "none";
+      selCfg.shared_targets = {
+        infantry: Math.max(0, parseNonNeg("bm-sh-inf", 0)),
+        cavalry: Math.max(0, parseNonNeg("bm-sh-cav", 0)),
+        archery: Math.max(0, parseNonNeg("bm-sh-arc", 0)),
+      };
+      selCfg.allow_partial_refill = $("bm-partial-refill").checked;
+      selCfg.auto_balance = $("bm-auto-balance").checked;
+      selCfg.auto_recruit = $("bm-auto-recruit").checked;
+      selCfg.recruit_reserve_pop = Math.max(0, parseNonNeg("bm-res-pop", 0));
+      selCfg.recruit_reserve_gold = Math.max(0, parseNonNeg("bm-res-gold", 0));
+      if ($("bm-from-city")) selCfg.from_city_id = $("bm-from-city").value;
+      if ($("bm-auto-move")) selCfg.auto_move_camp = $("bm-auto-move").checked;
+      if ($("bm-approach")) selCfg.approach_distance = Math.max(0, Math.min(20, parseNonNeg("bm-approach", 2)));
+      if ($("bm-army-thr")) selCfg.army_threshold = Math.max(0, Math.min(95, parseNonNeg("bm-army-thr", 30)));
+      selCfg.man_types = Array.from(root.querySelectorAll("[data-bm-tribe]:checked")).map((el) => el.dataset.bmTribe);
+      selCfg.army_ids = Array.from(root.querySelectorAll("[data-bm-army]:checked")).map((el) => el.dataset.bmArmy);
+      scheduleProfileSave();
+    };
+    [
+      "bm-radius",
+      "bm-max-runs",
+      "bm-reinforce",
+      "bm-skip-wounded",
+      "bm-min-morale",
+      "bm-auto-train",
+      "bm-train-goal",
+      "bm-auto-refill",
+      "bm-refill-mode",
+      "bm-sh-inf",
+      "bm-sh-cav",
+      "bm-sh-arc",
+      "bm-partial-refill",
+      "bm-auto-balance",
+      "bm-auto-recruit",
+      "bm-res-pop",
+      "bm-res-gold",
+      "bm-auto-move",
+      "bm-approach",
+      "bm-army-thr",
+    ].forEach((id) => {
+      if ($(id)) $(id).onchange = bindSel;
+    });
+    if ($("bm-from-city")) {
+      $("bm-from-city").onchange = () => {
+        selCfg.from_city_id = $("bm-from-city").value;
+        selCfg.army_ids = [];
+        scheduleProfileSave();
+        renderBinhManTab(root);
+      };
+    }
+    root.querySelectorAll("[data-bm-tribe], [data-bm-army]").forEach((cb) => {
+      cb.onchange = bindSel;
+    });
+  }
+
+  updateRunningButtonsOnly();
+  loadLogsInto("log-binhman", "binhman");
+}
+
+// ---------------------------------------------------------------------------
 // TAB 2B: GIÁM SÁT CHIẾN TRƯỜNG (LÕI CHIẾN THUẬT CHUNG)
 // ---------------------------------------------------------------------------
 function renderBattleTab(root) {
@@ -2793,6 +3170,10 @@ function renderBattleTab(root) {
     tactic: "auto",
     use_advisor_plan: "",
     retreat_below: null,
+    auto_capture_elite: false,
+    capture_min_coin: 100,
+    capture_max_hp_pct: 35,
+    capture_max_attempts: 5,
     interval_seconds: 3,
   });
   const manualFormations = Object.fromEntries(
@@ -2816,6 +3197,12 @@ function renderBattleTab(root) {
         <label>Mưu kế Mưu sĩ <select id="bt-plan">${optsHtml(state.catalogs.advisor_plans, bt.use_advisor_plan || "")}</select></label>
         <label>Rút khi &lt;= % <input id="bt-retreat" class="num-sm" type="number" min="0" max="90" value="${bt.retreat_below ?? ""}" placeholder="Tắt"></label>
         <label>Chu kỳ <input id="bt-interval" class="num-sm" type="number" min="2" max="120" value="${bt.interval_seconds ?? 3}">s</label>
+      </div>
+      <div class="form-row" style="padding:6px 8px;background:#0f172a;border-radius:6px;">
+        <label><input id="bt-cap-auto" type="checkbox" ${bt.auto_capture_elite ? "checked" : ""}> Tự động Bắt sống Tướng Man (5 Coin/lượt)</label>
+        <label>Sàn Coin <input id="bt-cap-coin" class="num-sm" type="number" min="0" value="${bt.capture_min_coin ?? 100}"></label>
+        <label>Bắt khi địch &lt;= % <input id="bt-cap-hp" class="num-sm" type="number" min="1" max="100" value="${bt.capture_max_hp_pct ?? 35}"></label>
+        <label>Tối đa lượt/trận <input id="bt-cap-max" class="num-sm" type="number" min="1" max="50" value="${bt.capture_max_attempts ?? 5}"></label>
       </div>
       <div class="form-row" style="margin-bottom:0;">
         <label>Trận đang xem <select id="bt-run-select" style="min-width:220px;"><option value="">Đang tải...</option></select></label>
@@ -2858,11 +3245,15 @@ function renderBattleTab(root) {
     liveBt.tactic = $("bt-tactic").value;
     liveBt.use_advisor_plan = $("bt-plan").value;
     liveBt.retreat_below = rawRet === "" ? null : Math.max(0, Math.min(90, Number(rawRet)));
+    liveBt.auto_capture_elite = $("bt-cap-auto").checked;
+    liveBt.capture_min_coin = Math.max(0, Number($("bt-cap-coin").value || 0));
+    liveBt.capture_max_hp_pct = Math.max(1, Math.min(100, Number($("bt-cap-hp").value || 35)));
+    liveBt.capture_max_attempts = Math.max(1, Math.min(50, Number($("bt-cap-max").value || 5)));
     liveBt.interval_seconds = Math.max(2, Math.min(120, Number($("bt-interval").value || 3)));
     scheduleProfileSave();
     refreshBattleLive();
   };
-  ["bt-target-mode", "bt-counter", "bt-formation", "bt-tactic", "bt-plan", "bt-retreat", "bt-interval"].forEach(
+  ["bt-target-mode", "bt-counter", "bt-formation", "bt-tactic", "bt-plan", "bt-retreat", "bt-cap-auto", "bt-cap-coin", "bt-cap-hp", "bt-cap-max", "bt-interval"].forEach(
     (id) => ($(id).onchange = syncBt),
   );
   $("bt-run-select").onchange = () => {
@@ -3503,6 +3894,7 @@ function applyLogEvent(entry) {
     appendLogEntryToBox("log-box-main", entry);
   }
   if (ch === "thaophat" && $("log-thaophat")) appendLogEntryToBox("log-thaophat", entry);
+  if (ch === "binhman" && $("log-binhman")) appendLogEntryToBox("log-binhman", entry);
   if (ch === "battle" && $("log-battle")) appendLogEntryToBox("log-battle", entry);
   if (ch === "arena" && $("log-arena")) appendLogEntryToBox("log-arena", entry);
 }
@@ -3522,6 +3914,7 @@ function applyLogsClearedEvent(channel = "") {
     }
   }
   if (!channel || channel === "thaophat") clearBox("log-thaophat");
+  if (!channel || channel === "binhman") clearBox("log-binhman");
   if (!channel || channel === "battle") clearBox("log-battle");
   if (!channel || channel === "arena") clearBox("log-arena");
 }
@@ -3530,6 +3923,7 @@ function reloadVisibleLogs() {
   if (state.addingNew || !state.currentKey) return;
   if ($("log-box-main")) loadLogsInto("log-box-main", state.logChannel);
   if ($("log-thaophat")) loadLogsInto("log-thaophat", "thaophat");
+  if ($("log-binhman")) loadLogsInto("log-binhman", "binhman");
   if ($("log-battle")) loadLogsInto("log-battle", "battle");
   if ($("log-arena")) loadLogsInto("log-arena", "arena");
 }
@@ -3558,6 +3952,7 @@ function renderActiveTab() {
   if (state.activeTab === "internal") renderInternalTab(root);
   else if (state.activeTab === "craft") renderCraftTab(root);
   else if (state.activeTab === "thaophat") renderThaoPhatTab(root);
+  else if (state.activeTab === "binhman") renderBinhManTab(root);
   else if (state.activeTab === "battle") renderBattleTab(root);
   else if (state.activeTab === "arena") renderArenaTab(root);
   else renderLogsTab(root);
@@ -4140,6 +4535,7 @@ async function bootstrapDashboard() {
         updateRunningButtonsOnly();
         if (state.activeTab === "logs") await loadLogsInto("log-box-main", state.logChannel);
         if (state.activeTab === "thaophat") await loadLogsInto("log-thaophat", "thaophat");
+        if (state.activeTab === "binhman") await loadLogsInto("log-binhman", "binhman");
         if (state.activeTab === "battle") {
           if (!cur?.session_expired) await refreshBattleLive();
           await loadLogsInto("log-battle", "battle");

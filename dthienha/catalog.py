@@ -387,6 +387,7 @@ TASK_LABELS: dict[str, str] = {
     "research": "Nghiên cứu",
     "craft": "Quân giới",
     "thaophat": "Thảo phạt",
+    "binhman": "Bình Man",
     "battle": "Chiến trường",
     "arena": "Lôi đài",
     "welfare": "Phúc lợi",
@@ -408,6 +409,7 @@ LOG_CHANNEL_LABELS: dict[str, str] = {
     "research": "Nghiên cứu",
     "craft": "Quân giới",
     "thaophat": "Thảo phạt",
+    "binhman": "Bình Man",
     "battle": "Chiến trường",
     "arena": "Lôi đài",
     "welfare": "Phúc lợi",
@@ -833,3 +835,114 @@ def calc_recruit_max(
     eff_gold = max(0.0, float(gold or 0) - max(0, int(reserve_gold or 0)))
     by_gold = int(eff_gold // gold_cost)
     return max(0, min(by_pop, by_gold))
+
+
+# ---------------------------------------------------------------------------
+# Bình Man, Sơn Hà Đồ & Doanh trại (khớp bundle play-AKNVZD3N.js)
+# ---------------------------------------------------------------------------
+
+WORLD_MAP_SIZE = 512
+MAP_SECTOR_SIZE = 32
+
+CAPTURE_RULES_MAN_ELITE = "man-elite-v1"
+CAPTURE_COIN_COST = 5
+MIN_COMBAT_MORALE = 20
+DEFAULT_CAPTURE_MIN_COIN = 100
+DEFAULT_CAPTURE_MAX_HP_PCT = 35
+DEFAULT_CAPTURE_MAX_ATTEMPTS = 5
+
+MAN_CATALOG: dict[str, dict[str, Any]] = {
+    "uy-quoc": {
+        "id": "uy-quoc",
+        "title": "Uy Quốc",
+        "level": 1,
+        "code": 91,
+        "troops_min": 3600,
+        "troops_max": 4950,
+        "emblem_goal": 10,
+        "token_tier": "basic",
+    },
+    "tien-ti": {
+        "id": "tien-ti",
+        "title": "Tiên Ti",
+        "level": 2,
+        "code": 92,
+        "troops_min": 9000,
+        "troops_max": 12600,
+        "emblem_goal": 10,
+        "token_tier": "basic",
+    },
+    "o-hoan": {
+        "id": "o-hoan",
+        "title": "Ô Hoàn",
+        "level": 3,
+        "code": 93,
+        "troops_min": 24300,
+        "troops_max": 34200,
+        "emblem_goal": 10,
+        "token_tier": "basic",
+    },
+    "son-viet": {
+        "id": "son-viet",
+        "title": "Sơn Việt",
+        "level": 4,
+        "code": 94,
+        "troops_min": 49500,
+        "troops_max": 72000,
+        "emblem_goal": 10,
+        "token_tier": "medium",
+    },
+    "khuong-de": {
+        "id": "khuong-de",
+        "title": "Khương Để",
+        "level": 5,
+        "code": 95,
+        "troops_min": 108000,
+        "troops_max": 153000,
+        "emblem_goal": 10,
+        "token_tier": "medium",
+    },
+    "nam-man": {
+        "id": "nam-man",
+        "title": "Nữ Chân",
+        "level": 6,
+        "code": 96,
+        "troops_min": 198000,
+        "troops_max": 288000,
+        "emblem_goal": 15,
+        "token_tier": "advanced",
+    },
+    "hung-no": {
+        "id": "hung-no",
+        "title": "Hung Nô",
+        "level": 7,
+        "code": 97,
+        "troops_min": 405000,
+        "troops_max": 585000,
+        "emblem_goal": 15,
+        "token_tier": "advanced",
+    },
+}
+
+MAN_ORDER: tuple[str, ...] = tuple(MAN_CATALOG.keys())
+MAN_LABELS: dict[str, str] = {k: v["title"] for k, v in MAN_CATALOG.items()}
+MAN_LEVEL_TO_ID: dict[int, str] = {int(v["level"]): k for k, v in MAN_CATALOG.items()}
+MAN_ID_TO_LEVEL: dict[str, int] = {k: int(v["level"]) for k, v in MAN_CATALOG.items()}
+
+
+def calc_outpost_move_range(encampment_tech: int) -> int:
+    """Tầm di chuyển tối đa mỗi lượt của Doanh trại (hàm im trong play-AKNVZD3N.js)."""
+    tech = max(0, min(MAX_TECH_LEVEL, int(encampment_tech or 0)))
+    return min(10, 5 + tech // 5)
+
+
+def outpost_hall_slots(hall_level: int) -> int:
+    """Số suất huấn luyện tại Tướng phủ Doanh trại (hàm _f: 1 suất cấp 1, mỗi 8 cấp thêm 1)."""
+    lv = int(hall_level or 0)
+    return (1 + lv // 8) if lv > 0 else 0
+
+
+def calc_works_capacity(works_level: int) -> int:
+    """Sức chứa Võ tướng tại Võ Tướng Phủ (cấp 1 có 5 vị trí, mỗi cấp thêm 1)."""
+    lv = int(works_level or 0)
+    return (4 + lv) if lv > 0 else 0

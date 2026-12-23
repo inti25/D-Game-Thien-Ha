@@ -551,3 +551,90 @@ class DThienHaGateway:
                 "day": int(day),
             },
         )
+
+    def get_map_overview(self, *, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đọc tổng quan Sơn Hà Đồ (`GET /api/map/settlements/overview`: `settlements` & `patrols`)."""
+        return self._request("map/settlements/overview", city_id=city_id)
+
+    def get_map_sector(self, cx: int, cy: int, *, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đọc chi tiết 1 ô sector 32×32 trên Sơn Hà Đồ (`GET /api/map/settlements/{cx}/{cy}`)."""
+        return self._request(f"map/settlements/{int(cx)}/{int(cy)}", city_id=city_id)
+
+    def quote_outpost_move(
+        self,
+        camp_id: str,
+        x: int,
+        y: int,
+        *,
+        city_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Kiểm tra tính hợp lệ ô đích khi dời Doanh trại (`GET /api/outposts/quote`)."""
+        encoded = quote(str(camp_id), safe="")
+        return self._request(f"outposts/quote?id={encoded}&x={int(x)}&y={int(y)}", city_id=city_id)
+
+    def outpost_order(
+        self,
+        action: str,
+        camp_id: str,
+        *,
+        payload: Optional[dict[str, Any]] = None,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Gửi lệnh thao tác Doanh trại (`POST /api/outposts/order`: move, train-hall, cancel-hall-training...)."""
+        body: dict[str, Any] = {
+            **(payload or {}),
+            "command": command or str(uuid.uuid4()),
+            "action": str(action),
+            "id": str(camp_id),
+        }
+        return self._request("outposts/order", payload=body, city_id=city_id)
+
+    def dispatch_outpost_army(
+        self,
+        city_id: str,
+        army_id: str,
+        destination: Optional[str] = None,
+        *,
+        owner_city_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Điều động Đội quân giữa Thành trì và Doanh trại (`POST /api/outposts/dispatch`)."""
+        dest = str(destination).strip() if destination else None
+        body: dict[str, Any] = {
+            "city": str(city_id),
+            "army": str(army_id),
+            "destination": dest if dest else None,
+        }
+        return self._request("outposts/dispatch", payload=body, city_id=owner_city_id or city_id)
+
+    def claim_mission(
+        self,
+        mission_id: str,
+        *,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Nhận thưởng nhiệm vụ hoặc đổi Phù hiệu Man tộc (`POST /api/missions/claim`)."""
+        return self._request(
+            "missions/claim",
+            payload={
+                "command": command or str(uuid.uuid4()),
+                "id": str(mission_id),
+            },
+            city_id=city_id,
+        )
+
+    def heal_officer(
+        self,
+        officer_id: str,
+        *,
+        mode: str = "normal",
+        city_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Chữa trị Võ tướng trọng thương (`officer-heal`: mặc định `normal` 24h miễn phí)."""
+        return self.district_action(
+            "officer-heal",
+            target=str(officer_id),
+            option=str(mode),
+            city_id=city_id,
+        )

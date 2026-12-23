@@ -38,6 +38,7 @@ from .battle import (
     OrderGuard,
     apply_manual_formation,
     determine_campaign_phase,
+    extract_capture_context,
     get_active_campaign_runs,
     retreat_battle,
     summarize_battle_snapshot,
@@ -77,6 +78,9 @@ from .catalog import (
     GEAR_CATALOG,
     GEAR_ORDER,
     LOG_CHANNEL_LABELS,
+    MAN_CATALOG,
+    MAN_LABELS,
+    MAN_ORDER,
     MAX_CAMPAIGN_ARMIES,
     REFILL_MODES,
     SHARED_TROOP_ORDER,
@@ -116,12 +120,19 @@ from .profile import (
     CraftCityConfig,
     Profile,
     ProfileStore,
+    merge_binh_man_bases,
     merge_city_building_plans,
     merge_city_craft_plans,
     merge_research_plans,
     normalize_shared_targets,
 )
 from .session_store import SessionCookieStore
+from .tasks.binh_man import (
+    BinhManTask,
+    TargetLockRegistry,
+    claim_ready_man_emblems,
+    scan_man_sites_for_base,
+)
 from .tasks.building import BuildingTask
 from .tasks.craft import (
     CraftTask,
@@ -135,7 +146,7 @@ from .tasks.thao_phat import ThaoPhatTask
 from .tasks.welfare import WelfareTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
-TASK_IDS = ("building", "research", "craft", "thaophat", "battle", "arena", "welfare")
+TASK_IDS = ("building", "research", "craft", "thaophat", "binhman", "battle", "arena", "welfare")
 _VN_TZ = timezone(timedelta(hours=7))
 _PROACTIVE_RENEW_COOLDOWN_S = 600.0
 
@@ -220,6 +231,7 @@ class AccountSession:
         self._keepalive_stop = threading.Event()
         self._keepalive_thread: Optional[threading.Thread] = None
         self.order_guard = OrderGuard()
+        self.man_locks = TargetLockRegistry()
         self.engine = AutomationEngine(log_cb=self._on_task_log, status_cb=self._on_task_status)
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -1272,6 +1284,22 @@ class AccountSession:
             self._emit("status_changed", self.to_summary())
             return ok
 
+        if task_id == "binhman":
+            bm = self.profile.binh_man
+            if not any(cfg.enabled for cfg in bm.bases.values()):
+                raise ValueError("Chưa có căn cứ Bình Man nào được bật.")
+            task_bm = BinhManTask(
+                self.gateway,
+                lambda: self.profile.binh_man,
+                lambda: BattleTacticsConfig.from_profile(self.profile.battle),
+                order_guard=self.order_guard,
+                locks=self.man_locks,
+                notify=lambda m: self._append_log("binhman", m),
+            )
+            ok = self.engine.start("binhman", task_bm, interval=bm.interval_seconds)
+            self._emit("status_changed", self.to_summary())
+            return ok
+
         if task_id == "battle":
             task_bt = BattleMonitorTask(
                 self.gateway,
@@ -1360,9 +1388,151 @@ class AccountSession:
         if aid in tp.squad_targets:
             tp.squad_targets.pop(aid, None)
             changed = True
+        for bcfg in self.profile.binh_man.bases.values():
+            if aid in bcfg.army_ids:
+                bcfg.army_ids = [x for x in bcfg.army_ids if x != aid]
+                changed = True
+            if aid in bcfg.squad_targets:
+                bcfg.squad_targets.pop(aid, None)
+                changed = True
         if changed:
             self.save_profile()
             self._emit("profile_updated", {"profile": self.profile.to_dict()})
+
+    def sync_binh_man_bases(self) -> dict[str, Any]:
+        """Đồng bộ bảo toàn danh sách Căn cứ Bình Man (Thành trì + Doanh trại) từ máy chủ."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi đồng bộ căn cứ Bình Man.")
+        state = self.fetch_state(full_sync=True)
+        live_cities = DThienHaGateway.list_cities(state)
+        live_outposts = list(((state.get("outposts") or {}).get("items")) or [])
+        self.profile.binh_man.bases = merge_binh_man_bases(
+            self.profile.binh_man.bases, live_cities, live_outposts
+        )
+        self.save_profile()
+        self._emit("profile_updated", {"profile": self.profile.to_dict()})
+        return self.inspect_binh_man()
+
+    def inspect_binh_man(self) -> dict[str, Any]:
+        """Đọc cấu hình & dữ liệu sống của Bình Man (Thành, Doanh trại, đội quân, Phù hiệu)."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi xem Bình Man.")
+        state = self.fetch_state(full_sync=False)
+        live_cities = DThienHaGateway.list_cities(state)
+        live_outposts = [
+            o for o in (((state.get("outposts") or {}).get("items")) or []) if isinstance(o, dict) and o.get("id")
+        ]
+        garrisons = [
+            g for g in (state.get("garrisons") or []) if isinstance(g, dict) and not g.get("solo")
+        ]
+
+        cities_out: list[dict[str, Any]] = []
+        armies_by_city: dict[str, list[dict[str, Any]]] = {}
+        for c in live_cities:
+            cid = str(c.get("id") or "")
+            if not cid:
+                continue
+            cities_out.append(
+                {
+                    "id": cid,
+                    "title": str(c.get("title") or cid),
+                    "x": int(c.get("x") or 0),
+                    "y": int(c.get("y") or 0),
+                    "main": bool(c.get("main", False)),
+                }
+            )
+            try:
+                c_state = state if cid == str((state.get("city") or {}).get("id") or "") else self.fetch_state(city_id=cid)
+                raw_armies = ((c_state.get("services") or {}).get("military") or {}).get("armies") or []
+            except GatewayError:
+                raw_armies = []
+            armies_by_city[cid] = [
+                {
+                    "id": str(a.get("id") or ""),
+                    "officerTitle": str(a.get("officerTitle") or a.get("id") or "?"),
+                    "units": int(a.get("units") or 0),
+                    "morale": round(float(a.get("morale") or 0)),
+                    "status": str(a.get("status") or ""),
+                    "wounded": bool(a.get("wounded")),
+                    "stationed": bool(a.get("stationed", True)),
+                    "ready": is_army_combat_ready(a),
+                }
+                for a in raw_armies
+                if isinstance(a, dict) and a.get("id")
+            ]
+
+        outposts_out: list[dict[str, Any]] = []
+        for op in live_outposts:
+            oid = str(op.get("id") or "")
+            camp_garrisons = [
+                {
+                    "army": str(g.get("army") or ""),
+                    "city": str(g.get("city") or ""),
+                    "cityTitle": str(g.get("cityTitle") or g.get("city") or ""),
+                    "commander": str(g.get("commander") or g.get("army") or "?"),
+                    "units": int(g.get("units") or 0),
+                    "morale": round(float(g.get("morale") or 0)),
+                    "wounded": bool(g.get("wounded")),
+                    "fighting": bool(g.get("fighting")),
+                    "due": g.get("due"),
+                }
+                for g in garrisons
+                if str(g.get("camp") or "") == oid
+            ]
+            outposts_out.append(
+                {
+                    "id": oid,
+                    "title": str(op.get("title") or oid),
+                    "x": int(op.get("x") or 0),
+                    "y": int(op.get("y") or 0),
+                    "tier": int(op.get("tier") or 1),
+                    "ready": bool(op.get("ready", True)),
+                    "job": op.get("job"),
+                    "grain": int((op.get("stock") or {}).get("grain") or 0),
+                    "hall_level": int((op.get("buildings") or {}).get("hall") or 0),
+                    "garrisons": camp_garrisons,
+                }
+            )
+
+        man_collection = list(((state.get("services") or {}).get("missions") or {}).get("manCollection") or [])
+        return {
+            "binh_man": self.profile.binh_man.to_dict(),
+            "cities": cities_out,
+            "outposts": outposts_out,
+            "armies_by_city": armies_by_city,
+            "man_collection": man_collection,
+            "task_status": self.engine.get_status("binhman"),
+            "task_running": self.engine.is_running("binhman"),
+        }
+
+    def scan_man_targets(self, base_id: str) -> dict[str, Any]:
+        """Quét xem trước các Trại Man quanh một Căn cứ Bình Man."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi quét Trại Man.")
+        bid = str(base_id or "").strip()
+        cfg = self.profile.binh_man.bases.get(bid)
+        if cfg is None:
+            raise ValueError(f"Không tìm thấy căn cứ Bình Man: {bid}")
+        state = self.fetch_state(full_sync=False)
+        origin_x, origin_y, sites = scan_man_sites_for_base(self.gateway, state, cfg, limit=30)
+        return {
+            "base_id": bid,
+            "origin": {"x": origin_x, "y": origin_y},
+            "radius": cfg.radius,
+            "sites": [s.to_dict() for s in sites],
+        }
+
+    def manual_claim_man_emblems(self) -> dict[str, Any]:
+        """Đổi ngay toàn bộ Phù hiệu Man tộc đang đủ mốc."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi đổi Phù hiệu Man tộc.")
+        state = self.fetch_state(full_sync=True)
+        claimed = claim_ready_man_emblems(
+            self.gateway,
+            state,
+            notify=lambda m: self._append_log("binhman", m),
+        )
+        return {"claimed": claimed}
 
     def inspect_military(self, *, city_id: Optional[str] = None) -> dict[str, Any]:
         """Đọc trạng thái Binh Trường đầy đủ tại thành chỉ định (hoặc thành Thảo phạt)."""
@@ -1826,11 +1996,17 @@ class AccountSession:
             rid = str(r.get("command") or "")
             camp_id = str(r.get("camp") or "")
             phase = determine_campaign_phase(r, now_ms)
+            camp_title = (
+                CAMPAIGN_CATALOG.get(camp_id, {}).get("title")
+                or MAN_CATALOG.get(camp_id, {}).get("title")
+                or camp_id
+                or "Chiến trường"
+            )
             summaries.append(
                 {
                     "run_id": rid,
                     "camp": camp_id,
-                    "camp_title": CAMPAIGN_CATALOG.get(camp_id, {}).get("title", camp_id or "Chiến trường"),
+                    "camp_title": camp_title,
                     "level": int(r.get("level") or 0),
                     "phase": phase,
                     "phase_label": BATTLE_PHASE_LABELS.get(phase, phase),
@@ -1852,7 +2028,10 @@ class AccountSession:
                     detail = self.gateway.get_campaign_battle(tr_id, owner_city_id=owner or None)
                 except GatewayError:
                     detail = None
-            selected = summarize_battle_snapshot(target_run, detail, now_ms, cfg)
+            capture_ctx = extract_capture_context(state)
+            selected = summarize_battle_snapshot(
+                target_run, detail, now_ms, cfg, capture_ctx=capture_ctx
+            )
 
         return {"runs": summaries, "selected": selected}
 
@@ -2260,6 +2439,9 @@ class WorkspaceManager:
             "gears": GEAR_CATALOG,
             "gear_order": list(GEAR_ORDER),
             "campaigns": CAMPAIGN_LABELS,
+            "man_tribes": MAN_CATALOG,
+            "man_labels": MAN_LABELS,
+            "man_order": list(MAN_ORDER),
             "stage_modes": STAGE_MODES,
             "formations": FORMATIONS,
             "tactics": TACTICS,

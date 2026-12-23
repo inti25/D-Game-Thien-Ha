@@ -170,6 +170,10 @@ class ClearLogsRequest(BaseModel):
     channel: str = ""
 
 
+class BinhManScanRequest(BaseModel):
+    base_id: str
+
+
 class ManualCraftRequest(BaseModel):
     gear_id: str
     quantity: int
@@ -764,6 +768,40 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.get("/api/accounts/{key}/binhman", dependencies=[Depends(require_admin)])
+    def get_binhman(key: str) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.inspect_binh_man()
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/sync/binhman", dependencies=[Depends(require_admin)])
+    def sync_binhman(key: str) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.sync_binh_man_bases()
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/binhman/scan", dependencies=[Depends(require_admin)])
+    def scan_binhman(key: str, req: BinhManScanRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.scan_man_targets(req.base_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/binhman/claim-emblems", dependencies=[Depends(require_admin)])
+    def claim_binhman_emblems(key: str) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.manual_claim_man_emblems()
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 

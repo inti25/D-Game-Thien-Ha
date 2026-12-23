@@ -27,10 +27,16 @@ from .catalog import (
     BUILDING_LABELS,
     CAMPAIGN_LABELS,
     CIVIC_AID_LABELS,
+    DEFAULT_CAPTURE_MAX_ATTEMPTS,
+    DEFAULT_CAPTURE_MAX_HP_PCT,
+    DEFAULT_CAPTURE_MIN_COIN,
     FORMATIONS,
     GEAR_CATALOG,
     GEAR_TIER_ROMAN,
     LOG_CHANNEL_LABELS,
+    MAN_CATALOG,
+    MAN_ORDER,
+    MIN_COMBAT_MORALE,
     REFILL_MODES,
     RESOURCE_LABELS,
     SPEED_BUILD_MODES,
@@ -46,11 +52,13 @@ from .catalog import (
     TROOP_ORDER,
     WORKSHOP_CATALOG,
     WORKSHOP_LABELS,
+    WORLD_MAP_SIZE,
 )
 from .gateway import GatewayError
 from .military import calc_gear_limited_troop_cap, evaluate_transfer, resolve_shared_squad_plan
 from .paths import browser_profile_dir, ephemeral_browser_profile_dir
 from .profile import (
+    BinhManBaseConfig,
     BuildingCityConfig,
     BuildingPlan,
     CraftCityConfig,
@@ -397,6 +405,7 @@ class DThienHaApp(tk.Tk):
         self._build_tab_internal(self.notebook)
         self._build_tab_craft(self.notebook)
         self._build_tab_thaophat(self.notebook)
+        self._build_tab_binhman(self.notebook)
         self._build_tab_battle(self.notebook)
         self._build_tab_arena(self.notebook)
         self._build_tab_overview(self.notebook)
@@ -898,6 +907,367 @@ class DThienHaApp(tk.Tk):
         self.txt_tp_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
     # -----------------------------------------------------------------------
+    # TAB: BÌNH MAN ĐA CĂN CỨ
+    # -----------------------------------------------------------------------
+    def _build_tab_binhman(self, nb: ttk.Notebook) -> None:
+        tab = tk.Frame(nb, bg=BG)
+        nb.add(tab, text="🏹 Bình Man")
+
+        self._bm_data: dict[str, Any] = {}
+        self._bm_selected_base_id: str = ""
+        self._bm_loading_base: bool = False
+        self.var_bm_auto_claim = tk.BooleanVar(value=False)
+        self.var_bm_interval = tk.IntVar(value=10)
+        self.var_bm_radius = tk.IntVar(value=30)
+        self.var_bm_max_runs = tk.IntVar(value=0)
+        self.var_bm_reinforce = tk.BooleanVar(value=False)
+        self.var_bm_skip_wounded = tk.BooleanVar(value=False)
+        self.var_bm_min_morale = tk.IntVar(value=20)
+        self.var_bm_auto_train = tk.BooleanVar(value=False)
+        self.var_bm_auto_move = tk.BooleanVar(value=True)
+        self.var_bm_approach = tk.IntVar(value=2)
+        self.var_bm_army_thr = tk.IntVar(value=30)
+        self.var_bm_auto_refill = tk.BooleanVar(value=False)
+        self.var_bm_partial_refill = tk.BooleanVar(value=False)
+        self.var_bm_auto_balance = tk.BooleanVar(value=False)
+        self.var_bm_auto_recruit = tk.BooleanVar(value=False)
+        self.var_bm_res_pop = tk.IntVar(value=0)
+        self.var_bm_res_gold = tk.IntVar(value=0)
+        self.var_bm_sh_inf = tk.IntVar(value=0)
+        self.var_bm_sh_cav = tk.IntVar(value=0)
+        self.var_bm_sh_arc = tk.IntVar(value=0)
+        self._bm_tribe_vars: dict[str, tk.BooleanVar] = {tid: tk.BooleanVar(value=False) for tid in MAN_ORDER}
+        self._bm_army_vars: dict[str, tk.BooleanVar] = {}
+
+        top = ttk.LabelFrame(tab, text="🏹 Điều khiển Bình Man Đa Căn Cứ", style="Card.TLabelframe")
+        top.pack(fill="x", padx=8, pady=(8, 4))
+        tr = tk.Frame(top, bg=CARD)
+        tr.pack(fill="x", padx=8, pady=6)
+        ttk.Checkbutton(tr, text="Tự đổi Phù hiệu khi đủ mốc", variable=self.var_bm_auto_claim, command=self._schedule_auto_save).pack(side="left", padx=4)
+        tk.Label(tr, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(tr, from_=2, to=600, textvariable=self.var_bm_interval, width=5, command=self._schedule_auto_save).pack(side="left")
+        self.btn_tgl_bm = ttk.Button(tr, text="▶️ Bắt đầu Bình Man", style="Success.TButton", command=lambda: self._toggle_task("binhman"))
+        self.btn_tgl_bm.pack(side="right", padx=2)
+        ttk.Button(tr, text="🏅 Đổi Phù hiệu", style="Action.TButton", command=self._on_bm_claim_emblems).pack(side="right", padx=4)
+        ttk.Button(tr, text="🔍 Quét Trại Man", style="Action.TButton", command=self._on_bm_scan).pack(side="right", padx=4)
+        ttk.Button(tr, text="🔄 Đồng bộ Căn cứ", style="Primary.TButton", command=self._on_bm_sync).pack(side="right", padx=4)
+
+        mid = tk.Frame(tab, bg=BG)
+        mid.pack(fill="both", expand=True, padx=8, pady=4)
+        mid.columnconfigure(0, weight=2)
+        mid.columnconfigure(1, weight=3)
+        mid.rowconfigure(0, weight=1)
+
+        f_list = ttk.LabelFrame(mid, text="🗺️ Danh sách Căn cứ (nhấp đúp dòng để bật/tắt)", style="Card.TLabelframe")
+        f_list.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.bm_bases_tree = ttk.Treeview(f_list, columns=("kind", "radius", "tribes"), show="tree headings", height=8)
+        self.bm_bases_tree.heading("#0", text="Bật / Căn cứ")
+        self.bm_bases_tree.heading("kind", text="Loại")
+        self.bm_bases_tree.heading("radius", text="R")
+        self.bm_bases_tree.heading("tribes", text="Bộ tộc")
+        self.bm_bases_tree.column("#0", width=155)
+        self.bm_bases_tree.column("kind", width=65, anchor="center")
+        self.bm_bases_tree.column("radius", width=40, anchor="center")
+        self.bm_bases_tree.column("tribes", width=130)
+        self.bm_bases_tree.pack(fill="both", expand=True, padx=4, pady=4)
+        self.bm_bases_tree.bind("<<TreeviewSelect>>", self._on_bm_base_selected)
+        self.bm_bases_tree.bind("<Double-1>", self._on_bm_base_toggle)
+
+        f_cfg = ttk.LabelFrame(mid, text="⚙️ Cấu hình Căn cứ đang chọn", style="Card.TLabelframe")
+        f_cfg.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        r1 = tk.Frame(f_cfg, bg=CARD)
+        r1.pack(fill="x", padx=6, pady=3)
+        self.lbl_bm_cur = tk.Label(r1, text="Chưa chọn căn cứ", bg=CARD, fg=INFO, font=("Segoe UI", 9, "bold"))
+        self.lbl_bm_cur.pack(side="left")
+        ttk.Button(r1, text="💾 Lưu căn cứ", style="Primary.TButton", command=self._save_bm_current_base).pack(side="right")
+        tk.Label(r1, text="Lượt max:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
+        ttk.Spinbox(r1, from_=0, to=9999, textvariable=self.var_bm_max_runs, width=5).pack(side="right")
+        tk.Label(r1, text="R:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
+        ttk.Spinbox(r1, from_=1, to=512, textvariable=self.var_bm_radius, width=5).pack(side="right")
+
+        r_tr = tk.Frame(f_cfg, bg=CARD)
+        r_tr.pack(fill="x", padx=6, pady=2)
+        for idx, tid in enumerate(MAN_ORDER):
+            spec = MAN_CATALOG[tid]
+            ttk.Checkbutton(
+                r_tr,
+                text=f"Lv.{spec['level']} {spec['title']}",
+                variable=self._bm_tribe_vars[tid],
+            ).grid(row=idx // 4, column=idx % 4, sticky="w", padx=4, pady=1)
+
+        r2 = tk.Frame(f_cfg, bg=CARD)
+        r2.pack(fill="x", padx=6, pady=2)
+        ttk.Checkbutton(r2, text="Cho tiếp viện", variable=self.var_bm_reinforce).pack(side="left", padx=3)
+        ttk.Checkbutton(r2, text="Bỏ qua trọng thương", variable=self.var_bm_skip_wounded).pack(side="left", padx=3)
+        tk.Label(r2, text="SK tối thiểu:", bg=CARD, fg=MUTED).pack(side="left", padx=(6, 2))
+        ttk.Spinbox(r2, from_=20, to=100, textvariable=self.var_bm_min_morale, width=4).pack(side="left")
+        ttk.Checkbutton(r2, text="Tự luyện SK", variable=self.var_bm_auto_train).pack(side="left", padx=4)
+        self.cb_bm_train_goal = _LabeledCombobox(r2, TRAIN_MORALE_GOALS, initial_key="60", width=11)
+        self.cb_bm_train_goal.widget.pack(side="left", padx=2)
+
+        r_op = tk.Frame(f_cfg, bg=CARD)
+        r_op.pack(fill="x", padx=6, pady=2)
+        tk.Label(r_op, text="Thành quản quân:", bg=CARD, fg=MUTED).pack(side="left")
+        self.cb_bm_from_city = _LabeledCombobox(r_op, {"": "--"}, initial_key="", width=16, on_change=self._on_bm_from_city_changed)
+        self.cb_bm_from_city.widget.pack(side="left", padx=4)
+        ttk.Checkbutton(r_op, text="Tự dời trại", variable=self.var_bm_auto_move).pack(side="left", padx=4)
+        tk.Label(r_op, text="Cự ly:", bg=CARD, fg=MUTED).pack(side="left")
+        ttk.Spinbox(r_op, from_=0, to=20, textvariable=self.var_bm_approach, width=3).pack(side="left", padx=2)
+        tk.Label(r_op, text="Hồi Thành %:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 0))
+        ttk.Spinbox(r_op, from_=0, to=95, textvariable=self.var_bm_army_thr, width=3).pack(side="left", padx=2)
+
+        r_rf = tk.Frame(f_cfg, bg=CARD)
+        r_rf.pack(fill="x", padx=6, pady=2)
+        ttk.Checkbutton(r_rf, text="Tự bù quân", variable=self.var_bm_auto_refill).pack(side="left", padx=2)
+        self.cb_bm_refill_mode = _LabeledCombobox(r_rf, REFILL_MODES, initial_key="per_squad", width=13)
+        self.cb_bm_refill_mode.widget.pack(side="left", padx=2)
+        ttk.Checkbutton(r_rf, text="Xuất thiếu", variable=self.var_bm_partial_refill).pack(side="left", padx=2)
+        ttk.Checkbutton(r_rf, text="San đều", variable=self.var_bm_auto_balance).pack(side="left", padx=2)
+        ttk.Checkbutton(r_rf, text="Chiêu binh", variable=self.var_bm_auto_recruit).pack(side="left", padx=2)
+        tk.Label(r_rf, text="DT Dân:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
+        ttk.Entry(r_rf, textvariable=self.var_bm_res_pop, width=6).pack(side="left")
+        tk.Label(r_rf, text="DT Vàng:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
+        ttk.Entry(r_rf, textvariable=self.var_bm_res_gold, width=6).pack(side="left")
+
+        r_sh = tk.Frame(f_cfg, bg=CARD)
+        r_sh.pack(fill="x", padx=6, pady=1)
+        tk.Label(r_sh, text="Biên chế chung (Bộ/Kỵ/Cung):", bg=CARD, fg=MUTED).pack(side="left")
+        ttk.Entry(r_sh, textvariable=self.var_bm_sh_inf, width=7).pack(side="left", padx=2)
+        ttk.Entry(r_sh, textvariable=self.var_bm_sh_cav, width=7).pack(side="left", padx=2)
+        ttk.Entry(r_sh, textvariable=self.var_bm_sh_arc, width=7).pack(side="left", padx=2)
+
+        self.bm_armies_frame = ttk.LabelFrame(f_cfg, text="Đội quân xuất kích", style="Card.TLabelframe")
+        self.bm_armies_frame.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+
+        bot = tk.Frame(tab, bg=BG)
+        bot.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        bot.columnconfigure(0, weight=1)
+        bot.columnconfigure(1, weight=1)
+        bot.rowconfigure(0, weight=1)
+
+        f_scan = ttk.LabelFrame(bot, text="📍 Xem trước Trại Man", style="Card.TLabelframe")
+        f_scan.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.bm_scan_tree = ttk.Treeview(f_scan, columns=("coords", "dist", "state"), show="tree headings", height=6)
+        self.bm_scan_tree.heading("#0", text="Bộ tộc")
+        self.bm_scan_tree.heading("coords", text="Tọa độ")
+        self.bm_scan_tree.heading("dist", text="Cách")
+        self.bm_scan_tree.heading("state", text="Trạng thái")
+        self.bm_scan_tree.column("#0", width=130)
+        self.bm_scan_tree.column("coords", width=85, anchor="center")
+        self.bm_scan_tree.column("dist", width=60, anchor="e")
+        self.bm_scan_tree.column("state", width=90, anchor="center")
+        self.bm_scan_tree.pack(fill="both", expand=True, padx=4, pady=4)
+
+        f_log = ttk.LabelFrame(bot, text="📜 Nhật ký Bình Man", style="Card.TLabelframe")
+        f_log.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        bl = tk.Frame(f_log, bg=CARD)
+        bl.pack(fill="x", padx=6, pady=2)
+        ttk.Button(bl, text="🗑️ Xóa", style="Action.TButton", command=lambda: self._clear_logs("binhman")).pack(side="right")
+        self.txt_bm_logs = scrolledtext.ScrolledText(f_log, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled", height=6)
+        self.txt_bm_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    def _render_bm_bases_tree(self) -> None:
+        if not self.current_session:
+            return
+        self.bm_bases_tree.delete(*self.bm_bases_tree.get_children())
+        bm = self.current_session.profile.binh_man
+        for bid, cfg in bm.bases.items():
+            mark = "☑" if cfg.enabled else "☐"
+            kind_lbl = "Trại" if cfg.base_kind == "outpost" else "Thành"
+            tribes = ", ".join(MAN_CATALOG[t]["title"] for t in cfg.man_types if t in MAN_CATALOG) or "—"
+            self.bm_bases_tree.insert("", "end", iid=bid, text=f"{mark} {cfg.name or bid}", values=(kind_lbl, cfg.radius, tribes))
+        if self._bm_selected_base_id and self.bm_bases_tree.exists(self._bm_selected_base_id):
+            self.bm_bases_tree.selection_set(self._bm_selected_base_id)
+
+    def _render_bm_army_checkboxes(self, owner_city_id: str, selected_ids: list[str]) -> None:
+        for w in self.bm_armies_frame.winfo_children():
+            w.destroy()
+        self._bm_army_vars = {}
+        armies = (self._bm_data.get("armies_by_city") or {}).get(owner_city_id) or []
+        if not armies:
+            tk.Label(self.bm_armies_frame, text="Chưa có dữ liệu đội quân (bấm Đồng bộ Căn cứ).", bg=CARD, fg=MUTED).pack(anchor="w", padx=6, pady=4)
+            return
+        sel_set = set(selected_ids)
+        for idx, a in enumerate(armies):
+            aid = str(a.get("id") or "")
+            var = tk.BooleanVar(value=(aid in sel_set))
+            self._bm_army_vars[aid] = var
+            lbl = f"{a.get('officerTitle')} · {a.get('units', 0):,} quân · SK {a.get('morale', 0)}"
+            if a.get("wounded"):
+                lbl += " [Trọng thương]"
+            ttk.Checkbutton(self.bm_armies_frame, text=lbl, variable=var).grid(row=idx // 2, column=idx % 2, sticky="w", padx=6, pady=1)
+
+    def _load_bm_base_editor(self, bid: str) -> None:
+        if not self.current_session or bid not in self.current_session.profile.binh_man.bases:
+            return
+        cfg = self.current_session.profile.binh_man.bases[bid]
+        self._bm_selected_base_id = bid
+        self._bm_loading_base = True
+        try:
+            kind_txt = "Doanh trại" if cfg.base_kind == "outpost" else "Thành trì"
+            self.lbl_bm_cur.config(text=f"{kind_txt}: {cfg.name or bid}")
+            self.var_bm_radius.set(int(cfg.radius))
+            self.var_bm_max_runs.set(int(cfg.max_runs))
+            self.var_bm_reinforce.set(bool(cfg.allow_reinforce))
+            self.var_bm_skip_wounded.set(bool(cfg.skip_wounded))
+            self.var_bm_min_morale.set(int(cfg.min_morale))
+            self.var_bm_auto_train.set(bool(cfg.auto_train_morale))
+            self.cb_bm_train_goal.set_key(str(cfg.train_morale_goal))
+            self.var_bm_auto_move.set(bool(cfg.auto_move_camp))
+            self.var_bm_approach.set(int(cfg.approach_distance))
+            self.var_bm_army_thr.set(int(cfg.army_threshold))
+            self.var_bm_auto_refill.set(bool(cfg.auto_refill))
+            self.cb_bm_refill_mode.set_key(cfg.refill_mode or "per_squad")
+            self.var_bm_partial_refill.set(bool(cfg.allow_partial_refill))
+            self.var_bm_auto_balance.set(bool(cfg.auto_balance))
+            self.var_bm_auto_recruit.set(bool(cfg.auto_recruit))
+            self.var_bm_res_pop.set(int(cfg.recruit_reserve_pop))
+            self.var_bm_res_gold.set(int(cfg.recruit_reserve_gold))
+            sh = cfg.shared_targets or {}
+            self.var_bm_sh_inf.set(int(sh.get("infantry") or 0))
+            self.var_bm_sh_cav.set(int(sh.get("cavalry") or 0))
+            self.var_bm_sh_arc.set(int(sh.get("archery") or 0))
+            for tid, var in self._bm_tribe_vars.items():
+                var.set(tid in cfg.man_types)
+            city_opts = {str(c["id"]): str(c["title"]) for c in (self._bm_data.get("cities") or []) if c.get("id")}
+            owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
+            if not owner_cid and city_opts:
+                owner_cid = next(iter(city_opts))
+            self.cb_bm_from_city.set_options(city_opts or {"": "--"}, selected_key=owner_cid)
+            self._render_bm_army_checkboxes(owner_cid, cfg.army_ids)
+        finally:
+            self._bm_loading_base = False
+
+    @staticmethod
+    def _safe_int(var: tk.Variable, default: int) -> int:
+        try:
+            raw = var.get()
+        except (tk.TclError, ValueError):
+            return default
+        if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+            return default
+        try:
+            return int(float(str(raw).strip()))
+        except (TypeError, ValueError):
+            return default
+
+    def _save_bm_current_base(self) -> None:
+        if not self.current_session or not self._bm_selected_base_id:
+            return
+        bid = self._bm_selected_base_id
+        cfg = self.current_session.profile.binh_man.bases.get(bid)
+        if not cfg:
+            return
+        cfg.radius = max(1, min(WORLD_MAP_SIZE, self._safe_int(self.var_bm_radius, 30)))
+        cfg.max_runs = max(0, self._safe_int(self.var_bm_max_runs, 0))
+        cfg.allow_reinforce = bool(self.var_bm_reinforce.get())
+        cfg.skip_wounded = bool(self.var_bm_skip_wounded.get())
+        cfg.min_morale = max(MIN_COMBAT_MORALE, min(100, self._safe_int(self.var_bm_min_morale, MIN_COMBAT_MORALE)))
+        cfg.auto_train_morale = bool(self.var_bm_auto_train.get())
+        cfg.train_morale_goal = int(self.cb_bm_train_goal.get_key() or 60)
+        cfg.auto_move_camp = bool(self.var_bm_auto_move.get())
+        cfg.approach_distance = max(0, min(20, self._safe_int(self.var_bm_approach, 2)))
+        cfg.army_threshold = max(0, min(95, self._safe_int(self.var_bm_army_thr, 30)))
+        cfg.auto_refill = bool(self.var_bm_auto_refill.get())
+        cfg.refill_mode = self.cb_bm_refill_mode.get_key() or "per_squad"
+        cfg.shared_targets = {
+            "infantry": max(0, self._safe_int(self.var_bm_sh_inf, 0)),
+            "cavalry": max(0, self._safe_int(self.var_bm_sh_cav, 0)),
+            "archery": max(0, self._safe_int(self.var_bm_sh_arc, 0)),
+        }
+        cfg.allow_partial_refill = bool(self.var_bm_partial_refill.get())
+        cfg.auto_balance = bool(self.var_bm_auto_balance.get())
+        cfg.auto_recruit = bool(self.var_bm_auto_recruit.get())
+        cfg.recruit_reserve_pop = max(0, self._safe_int(self.var_bm_res_pop, 0))
+        cfg.recruit_reserve_gold = max(0, self._safe_int(self.var_bm_res_gold, 0))
+        if cfg.base_kind == "outpost":
+            cfg.from_city_id = self.cb_bm_from_city.get_key().strip()
+        cfg.man_types = [tid for tid, v in self._bm_tribe_vars.items() if v.get()]
+        cfg.army_ids = [aid for aid, v in self._bm_army_vars.items() if v.get()]
+        self.current_session.save_profile()
+        self._render_bm_bases_tree()
+
+    def _on_bm_base_selected(self, _evt: Any = None) -> None:
+        sel = self.bm_bases_tree.selection()
+        if not sel:
+            return
+        next_bid = str(sel[0])
+        if (
+            not self._bm_loading_base
+            and self._bm_selected_base_id
+            and self._bm_selected_base_id != next_bid
+        ):
+            self._save_bm_current_base()
+        self._load_bm_base_editor(next_bid)
+
+    def _on_bm_base_toggle(self, _evt: Any = None) -> None:
+        if not self.current_session:
+            return
+        sel = self.bm_bases_tree.selection()
+        if not sel:
+            return
+        bid = str(sel[0])
+        cfg = self.current_session.profile.binh_man.bases.get(bid)
+        if cfg:
+            cfg.enabled = not cfg.enabled
+            self.current_session.save_profile()
+            self._render_bm_bases_tree()
+
+    def _on_bm_from_city_changed(self) -> None:
+        if self._bm_loading_base:
+            return
+        self._render_bm_army_checkboxes(self.cb_bm_from_city.get_key().strip(), [])
+
+    def _on_bm_sync(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        def _work():
+            return sess.sync_binh_man_bases()
+        def _done(data, err):
+            if err:
+                messagebox.showerror("Đồng bộ Bình Man", str(err))
+                return
+            self._bm_data = data or {}
+            self._render_bm_bases_tree()
+            if self._bm_selected_base_id:
+                self._load_bm_base_editor(self._bm_selected_base_id)
+            elif sess.profile.binh_man.bases:
+                self._load_bm_base_editor(next(iter(sess.profile.binh_man.bases)))
+        self._run_bg(_work, _done)
+
+    def _on_bm_scan(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in or not self._bm_selected_base_id:
+            return
+        bid = self._bm_selected_base_id
+        def _work():
+            return sess.scan_man_targets(bid)
+        def _done(data, err):
+            if err:
+                messagebox.showerror("Quét Trại Man", str(err))
+                return
+            self.bm_scan_tree.delete(*self.bm_scan_tree.get_children())
+            for s in (data or {}).get("sites") or []:
+                st_lbl = "Đang đánh" if s.get("fighting") else "Trống"
+                self.bm_scan_tree.insert("", "end", text=f"Lv.{s.get('level')} {s.get('title')}", values=(f"({s.get('x')}, {s.get('y')})", f"{s.get('distance')} ô", st_lbl))
+        self._run_bg(_work, _done)
+
+    def _on_bm_claim_emblems(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in:
+            return
+        def _work():
+            return sess.manual_claim_man_emblems()
+        def _done(data, err):
+            if err:
+                messagebox.showerror("Đổi Phù hiệu", str(err))
+                return
+            cnt = len((data or {}).get("claimed") or [])
+            messagebox.showinfo("Đổi Phù hiệu", f"Đã đổi {cnt} mốc Phù hiệu Man tộc.")
+        self._run_bg(_work, _done)
+
+    # -----------------------------------------------------------------------
     # TAB 2B: GIÁM SÁT CHIẾN TRƯỜNG (LÕI CHIẾN THUẬT CHUNG)
     # -----------------------------------------------------------------------
     def _build_tab_battle(self, nb: ttk.Notebook) -> None:
@@ -909,6 +1279,10 @@ class DThienHaApp(tk.Tk):
 
         self.var_bt_counter = tk.BooleanVar(value=True)
         self.var_bt_retreat = tk.StringVar()
+        self.var_bt_cap_auto = tk.BooleanVar(value=False)
+        self.var_bt_cap_coin = tk.IntVar(value=DEFAULT_CAPTURE_MIN_COIN)
+        self.var_bt_cap_hp = tk.IntVar(value=DEFAULT_CAPTURE_MAX_HP_PCT)
+        self.var_bt_cap_max = tk.IntVar(value=DEFAULT_CAPTURE_MAX_ATTEMPTS)
         self.var_bt_interval = tk.IntVar(value=3)
 
         r1 = tk.Frame(f_cfg, bg=CARD)
@@ -936,6 +1310,16 @@ class DThienHaApp(tk.Tk):
         ttk.Entry(r2, textvariable=self.var_bt_retreat, width=6).pack(side="left", padx=2)
         tk.Label(r2, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
         ttk.Spinbox(r2, from_=2, to=120, textvariable=self.var_bt_interval, width=5, command=self._schedule_auto_save).pack(side="left")
+
+        r2b = tk.Frame(f_cfg, bg=CARD)
+        r2b.pack(fill="x", padx=8, pady=2)
+        ttk.Checkbutton(r2b, text="Tự động Bắt sống Tướng Man (5 Coin/lượt)", variable=self.var_bt_cap_auto, command=self._schedule_auto_save).pack(side="left", padx=2)
+        tk.Label(r2b, text="Sàn Coin:", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(r2b, from_=0, to=999999, textvariable=self.var_bt_cap_coin, width=7, command=self._schedule_auto_save).pack(side="left")
+        tk.Label(r2b, text="Địch <= %:", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(r2b, from_=1, to=100, textvariable=self.var_bt_cap_hp, width=4, command=self._schedule_auto_save).pack(side="left")
+        tk.Label(r2b, text="Max lượt/trận:", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(r2b, from_=1, to=50, textvariable=self.var_bt_cap_max, width=4, command=self._schedule_auto_save).pack(side="left")
 
         r3 = tk.Frame(f_cfg, bg=CARD)
         r3.pack(fill="x", padx=8, pady=(2, 6))
@@ -1488,7 +1872,25 @@ class DThienHaApp(tk.Tk):
             self.cb_bt_tac.set_key(bt.tactic)
             self.cb_bt_plan.set_key(bt.use_advisor_plan)
             self.var_bt_retreat.set("" if bt.retreat_below is None else str(bt.retreat_below))
+            self.var_bt_cap_auto.set(bool(bt.auto_capture_elite))
+            self.var_bt_cap_coin.set(int(bt.capture_min_coin))
+            self.var_bt_cap_hp.set(int(bt.capture_max_hp_pct))
+            self.var_bt_cap_max.set(int(bt.capture_max_attempts))
             self.var_bt_interval.set(int(bt.interval_seconds))
+
+            bm = prof.binh_man
+            self._bm_data = {}
+            self._bm_selected_base_id = ""
+            self.bm_scan_tree.delete(*self.bm_scan_tree.get_children())
+            self.var_bm_auto_claim.set(bool(bm.auto_claim_emblems))
+            self.var_bm_interval.set(int(bm.interval_seconds))
+            self._render_bm_bases_tree()
+            if bm.bases:
+                first_bid = next(iter(bm.bases))
+                self._load_bm_base_editor(first_bid)
+            else:
+                self.lbl_bm_cur.config(text="Chưa chọn căn cứ")
+                self._render_bm_army_checkboxes("", [])
 
             ap = prof.arena
             self.cb_ar_city.set_options(city_opts, selected_key=ap.city_id)
@@ -1624,7 +2026,15 @@ class DThienHaApp(tk.Tk):
         bt.use_advisor_plan = self.cb_bt_plan.get_key()
         raw_bt_ret = self.var_bt_retreat.get().strip()
         bt.retreat_below = None if not raw_bt_ret else _clamp_level(raw_bt_ret, 0, lo=0, hi=90)
+        bt.auto_capture_elite = bool(self.var_bt_cap_auto.get())
+        bt.capture_min_coin = max(0, self._safe_int(self.var_bt_cap_coin, DEFAULT_CAPTURE_MIN_COIN))
+        bt.capture_max_hp_pct = max(1, min(100, self._safe_int(self.var_bt_cap_hp, DEFAULT_CAPTURE_MAX_HP_PCT)))
+        bt.capture_max_attempts = max(1, min(50, self._safe_int(self.var_bt_cap_max, DEFAULT_CAPTURE_MAX_ATTEMPTS)))
         bt.interval_seconds = max(2.0, min(120.0, float(self.var_bt_interval.get() or 3)))
+
+        bm = prof.binh_man
+        bm.auto_claim_emblems = bool(self.var_bm_auto_claim.get())
+        bm.interval_seconds = max(2.0, min(600.0, float(self.var_bm_interval.get() or 10)))
 
         ap = prof.arena
         ap.city_id = self.cb_ar_city.get_key().strip()
@@ -3193,13 +3603,14 @@ class DThienHaApp(tk.Tk):
         if not self.current_session:
             return
         tasks = self.current_session.engine.snapshot_statuses(
-            ["building", "research", "craft", "thaophat", "battle", "arena"]
+            ["building", "research", "craft", "thaophat", "binhman", "battle", "arena"]
         )
         mapping = (
             ("building", self.btn_tgl_bld, "Xây dựng"),
             ("research", self.btn_tgl_res, "Nghiên cứu"),
             ("craft", self.btn_tgl_craft, "Quân giới"),
             ("thaophat", self.btn_tgl_tp, "Thảo phạt"),
+            ("binhman", self.btn_tgl_bm, "Bình Man"),
             ("battle", self.btn_tgl_battle, "Giám sát"),
             ("arena", self.btn_tgl_arena, "Lôi đài"),
         )
@@ -3427,6 +3838,10 @@ class DThienHaApp(tk.Tk):
         tp_logs = self.current_session.get_logs(channel="thaophat", limit=150)
         tp_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in tp_logs)
         self._write_log_widget(self.txt_tp_logs, tp_text)
+
+        bm_logs = self.current_session.get_logs(channel="binhman", limit=150)
+        bm_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in bm_logs)
+        self._write_log_widget(self.txt_bm_logs, bm_text)
 
         bt_logs = self.current_session.get_logs(channel="battle", limit=150)
         bt_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in bt_logs)

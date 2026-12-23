@@ -31,6 +31,8 @@ from .catalog import (
     CAMPAIGN_CATALOG,
     DEFAULT_BASE_URL,
     GEAR_CATALOG,
+    MAN_CATALOG,
+    MAN_ORDER,
     MAX_CAMPAIGN_ARMIES,
     TARGET_MODES,
     TECH_LABELS,
@@ -53,8 +55,18 @@ from .military import (
     transfer_troops,
 )
 from .paths import browser_profile_dir
-from .profile import BuildingCityConfig, BuildingPlan, CraftPlan, ProfileStore, TechPlan, normalize_shared_targets
+from .profile import (
+    BinhManBaseConfig,
+    BuildingCityConfig,
+    BuildingPlan,
+    CraftPlan,
+    ProfileStore,
+    TechPlan,
+    merge_binh_man_bases,
+    normalize_shared_targets,
+)
 from .session_store import SessionCookieStore
+from .tasks.binh_man import BinhManTask, scan_man_sites_for_base
 from .tasks.building import BuildingTask
 from .tasks.craft import (
     CraftTask,
@@ -852,6 +864,95 @@ def _cmd_thao_phat(args: argparse.Namespace) -> int:
     return _run_loop(engine, "Thảo phạt")
 
 
+def _cmd_binh_man(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    bm = profile.binh_man
+    bp = profile.battle
+
+    if args.auto_capture:
+        bp.auto_capture_elite = True
+    if args.capture_min_coin is not None:
+        bp.capture_min_coin = max(0, int(args.capture_min_coin))
+    if args.capture_max_hp_pct is not None:
+        bp.capture_max_hp_pct = max(1, min(100, int(args.capture_max_hp_pct)))
+    if args.capture_max_attempts is not None:
+        bp.capture_max_attempts = max(1, min(50, int(args.capture_max_attempts)))
+    if args.auto_claim_emblems:
+        bm.auto_claim_emblems = True
+
+    state = gw.get_state(full_sync=True)
+    live_cities = DThienHaGateway.list_cities(state)
+    live_outposts = list(((state.get("outposts") or {}).get("items")) or [])
+
+    if args.base_id:
+        bm.bases = merge_binh_man_bases(bm.bases, live_cities, live_outposts)
+        bid = str(args.base_id).strip()
+        base_cfg = bm.bases.get(bid) or BinhManBaseConfig(base_id=bid, base_kind="city", name=bid, from_city_id=bid)
+        base_cfg.enabled = True
+        if args.from_city:
+            base_cfg.from_city_id = str(args.from_city).strip()
+        if args.radius is not None:
+            base_cfg.radius = max(1, int(args.radius))
+        if args.man_types:
+            base_cfg.man_types = [t.strip() for t in str(args.man_types).split(",") if t.strip() in MAN_CATALOG]
+        if args.armies:
+            base_cfg.army_ids = [a.strip() for a in str(args.armies).split(",") if a.strip()]
+        if args.min_morale is not None:
+            base_cfg.min_morale = max(20, min(100, int(args.min_morale)))
+        if args.auto_train:
+            base_cfg.auto_train_morale = True
+        if args.auto_refill:
+            base_cfg.auto_refill = True
+        if args.auto_balance:
+            base_cfg.auto_balance = True
+        if args.auto_move:
+            base_cfg.auto_move_camp = True
+        if args.no_auto_move:
+            base_cfg.auto_move_camp = False
+        if args.approach_distance is not None:
+            base_cfg.approach_distance = max(0, min(20, int(args.approach_distance)))
+        if args.army_threshold is not None:
+            base_cfg.army_threshold = max(0, min(95, int(args.army_threshold)))
+        if args.allow_reinforce:
+            base_cfg.allow_reinforce = True
+        if args.skip_wounded:
+            base_cfg.skip_wounded = True
+        if args.max_runs is not None:
+            base_cfg.max_runs = max(0, int(args.max_runs))
+        bm.bases[bid] = base_cfg
+
+    if args.scan_only:
+        if not bm.bases:
+            bm.bases = merge_binh_man_bases(bm.bases, live_cities, live_outposts)
+        target_id = str(args.base_id or "").strip()
+        if not target_id:
+            target_id = next((k for k, v in bm.bases.items() if v.enabled), next(iter(bm.bases), ""))
+        if not target_id:
+            raise ValueError("Không tìm thấy căn cứ nào để quét Trại Man.")
+        bcfg = bm.bases[target_id]
+        ox, oy, sites = scan_man_sites_for_base(gw, state, bcfg, limit=30)
+        print(f"Quét quanh {bcfg.name or target_id} ({ox}, {oy}) · R={bcfg.radius}: {len(sites)} Trại Man")
+        for s in sites:
+            flag = " [Đang đánh]" if s.fighting else ""
+            print(f"  - {s.title} Lv.{s.level} @ ({s.x}, {s.y}) cách {s.distance:.1f} ô | id={s.site_id}{flag}")
+        return 0
+
+    task = BinhManTask(
+        gw,
+        bm,
+        BattleTacticsConfig.from_profile(bp),
+        notify=lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True),
+    )
+    if args.once:
+        print("Kết quả:", task.run_step(), flush=True)
+        return 0
+    engine = AutomationEngine(log_cb=lambda _t, m: print(m, flush=True))
+    engine.start("binhman", task, interval=args.interval or bm.interval_seconds)
+    return _run_loop(engine, "Bình Man")
+
+
 def _cmd_arena(args: argparse.Namespace) -> int:
     cfg = _load_json_config(args.config)
     gw, username, server_id = _authenticate(args, cfg)
@@ -1103,6 +1204,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--max-runs", type=int, default=None)
     p_tp.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_tp.set_defaults(func=_cmd_thao_phat)
+
+    p_bm = sub.add_parser("binh-man", help="Chạy tự động Bình Man đa căn cứ (Thành trì & Doanh trại)")
+    _add_auth_args(p_bm)
+    p_bm.add_argument("--base-id", default=None, help="ID căn cứ (Thành hoặc Doanh trại)")
+    p_bm.add_argument("--from-city", default=None, help="Thành quản quân cho Doanh trại")
+    p_bm.add_argument("--man-types", default=None, help="Danh sách bộ tộc cách nhau dấu phẩy (VD: uy-quoc,tien-ti)")
+    p_bm.add_argument("--radius", type=int, default=None, help="Bán kính quét (ô)")
+    p_bm.add_argument("--armies", default=None, help="Danh sách army_id cách nhau dấu phẩy")
+    p_bm.add_argument("--min-morale", type=int, default=None, help="Sĩ khí tối thiểu (20..100)")
+    p_bm.add_argument("--auto-train", action="store_true", help="Tự luyện sĩ khí trước khi xuất quân")
+    p_bm.add_argument("--auto-refill", action="store_true", help="Tự bù quân theo định mức")
+    p_bm.add_argument("--auto-balance", action="store_true", help="Tự san đều quân")
+    p_bm.add_argument("--auto-move", action="store_true", help="Bật tự dời Doanh trại áp sát")
+    p_bm.add_argument("--no-auto-move", action="store_true", help="Tắt tự dời Doanh trại áp sát")
+    p_bm.add_argument("--approach-distance", type=int, default=None, help="Cự ly tiếp cận Doanh trại (0..20 ô)")
+    p_bm.add_argument("--army-threshold", type=int, default=None, help="Ngưỡng quân hồi Thành của Doanh trại (0..95%%, 0=tắt)")
+    p_bm.add_argument("--allow-reinforce", action="store_true", help="Cho phép tiếp viện Trại Man đang giao chiến")
+    p_bm.add_argument("--skip-wounded", action="store_true", help="Bỏ qua đội trọng thương thay vì tạm dừng")
+    p_bm.add_argument("--max-runs", type=int, default=None, help="Số lượt tối đa mỗi căn cứ (0 = không giới hạn)")
+    p_bm.add_argument("--auto-capture", action="store_true", help="Bật Tự động Bắt sống Tướng Man")
+    p_bm.add_argument("--capture-min-coin", type=int, default=None, help="Sàn Coin tối thiểu khi Bắt sống")
+    p_bm.add_argument("--capture-max-hp-pct", type=int, default=None, help="Ngưỡng %% quân địch tối đa để Bắt sống")
+    p_bm.add_argument("--capture-max-attempts", type=int, default=None, help="Giới hạn số lần thử Bắt sống mỗi trận")
+    p_bm.add_argument("--auto-claim-emblems", action="store_true", help="Tự đổi Phù hiệu Man tộc đủ mốc")
+    p_bm.add_argument("--scan-only", action="store_true", help="Chỉ quét xem trước Trại Man rồi thoát")
+    p_bm.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_bm.set_defaults(func=_cmd_binh_man)
 
     p_bt = sub.add_parser("battle", help="Chạy Giám sát Chiến trường tự động cho mọi trận đang diễn ra")
     _add_auth_args(p_bt)

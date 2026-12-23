@@ -17,8 +17,13 @@ from .catalog import (
     ARENA_TACTICS,
     ARENA_TROOP_KINDS,
     BUILDING_LABELS,
+    DEFAULT_CAPTURE_MAX_ATTEMPTS,
+    DEFAULT_CAPTURE_MAX_HP_PCT,
+    DEFAULT_CAPTURE_MIN_COIN,
     GEAR_CATALOG,
     GEAR_ORDER,
+    MAN_CATALOG,
+    MAN_ORDER,
     MAX_CAMPAIGN_STAGE,
     MAX_TECH_LEVEL,
     REFILL_MODES,
@@ -26,6 +31,7 @@ from .catalog import (
     TECH_LABELS,
     TROOP_ORDER,
     WORKSHOP_CATALOG,
+    WORLD_MAP_SIZE,
 )
 from .paths import atomic_write_text, profile_path
 
@@ -452,6 +458,10 @@ class BattleProfile:
     tactic: str = "auto"
     use_advisor_plan: str = ""
     retreat_below: Optional[int] = None
+    auto_capture_elite: bool = False
+    capture_min_coin: int = DEFAULT_CAPTURE_MIN_COIN
+    capture_max_hp_pct: int = DEFAULT_CAPTURE_MAX_HP_PCT
+    capture_max_attempts: int = DEFAULT_CAPTURE_MAX_ATTEMPTS
     interval_seconds: float = 3.0
 
     def __post_init__(self) -> None:
@@ -463,6 +473,10 @@ class BattleProfile:
         self.use_advisor_plan = str(self.use_advisor_plan or "").strip()
         if self.retreat_below is not None:
             self.retreat_below = _to_int(self.retreat_below, 0, min_val=0, max_val=90)
+        self.auto_capture_elite = bool(self.auto_capture_elite)
+        self.capture_min_coin = _to_int(self.capture_min_coin, DEFAULT_CAPTURE_MIN_COIN, min_val=0)
+        self.capture_max_hp_pct = _to_int(self.capture_max_hp_pct, DEFAULT_CAPTURE_MAX_HP_PCT, min_val=1, max_val=100)
+        self.capture_max_attempts = _to_int(self.capture_max_attempts, DEFAULT_CAPTURE_MAX_ATTEMPTS, min_val=1, max_val=50)
         self.interval_seconds = _to_float(self.interval_seconds, 3.0, min_val=2.0, max_val=120.0)
 
     def to_dict(self) -> dict[str, Any]:
@@ -493,6 +507,10 @@ class BattleProfile:
             tactic=str(src.get("tactic") or "auto"),
             use_advisor_plan=str(src.get("use_advisor_plan") or ""),
             retreat_below=retreat_val,
+            auto_capture_elite=bool(src.get("auto_capture_elite", False)),
+            capture_min_coin=_to_int(src.get("capture_min_coin"), DEFAULT_CAPTURE_MIN_COIN, min_val=0),
+            capture_max_hp_pct=_to_int(src.get("capture_max_hp_pct"), DEFAULT_CAPTURE_MAX_HP_PCT, min_val=1, max_val=100),
+            capture_max_attempts=_to_int(src.get("capture_max_attempts"), DEFAULT_CAPTURE_MAX_ATTEMPTS, min_val=1, max_val=50),
             interval_seconds=_to_float(src.get("interval_seconds"), 3.0, min_val=2.0, max_val=120.0),
         )
 
@@ -905,6 +923,222 @@ class WelfareProfile:
 
 
 @dataclass
+class BinhManBaseConfig:
+    base_id: str
+    base_kind: str = "city"  # "city" | "outpost"
+    name: str = ""
+    enabled: bool = False
+    from_city_id: str = ""
+    radius: int = 30
+    man_types: list[str] = field(default_factory=lambda: ["uy-quoc"])
+    army_ids: list[str] = field(default_factory=list)
+    allow_reinforce: bool = False
+    auto_move_camp: bool = True
+    approach_distance: int = 2
+    army_threshold: int = 30
+    min_morale: int = 20
+    auto_train_morale: bool = False
+    train_morale_goal: int = 60  # 0 | 60 | 80 | 100
+    auto_refill: bool = False
+    allow_partial_refill: bool = False
+    auto_balance: bool = False
+    auto_recruit: bool = False
+    recruit_reserve_pop: int = 0
+    recruit_reserve_gold: int = 0
+    refill_mode: str = "per_squad"  # per_squad | shared
+    shared_targets: dict[str, int] = field(
+        default_factory=lambda: {"infantry": 0, "cavalry": 0, "archery": 0}
+    )
+    squad_targets: dict[str, dict[str, int]] = field(default_factory=dict)
+    skip_wounded: bool = False
+    max_runs: int = 0
+
+    def __post_init__(self) -> None:
+        self.base_id = str(self.base_id or "").strip()
+        self.base_kind = self.base_kind if self.base_kind in ("city", "outpost") else "city"
+        self.name = str(self.name or "").strip()
+        self.enabled = bool(self.enabled)
+        self.from_city_id = str(self.from_city_id or "").strip()
+        self.radius = _to_int(self.radius, 30, min_val=1, max_val=WORLD_MAP_SIZE)
+        clean_types: list[str] = []
+        seen_t: set[str] = set()
+        for t in self.man_types or []:
+            ts = str(t or "").strip()
+            if ts in MAN_CATALOG and ts not in seen_t:
+                seen_t.add(ts)
+                clean_types.append(ts)
+        self.man_types = clean_types
+        seen_a: set[str] = set()
+        clean_a: list[str] = []
+        for a in self.army_ids or []:
+            as_ = str(a or "").strip()
+            if as_ and as_ not in seen_a:
+                seen_a.add(as_)
+                clean_a.append(as_)
+        self.army_ids = clean_a
+        self.allow_reinforce = bool(self.allow_reinforce)
+        self.auto_move_camp = bool(self.auto_move_camp)
+        self.approach_distance = _to_int(self.approach_distance, 2, min_val=0, max_val=20)
+        self.army_threshold = _to_int(self.army_threshold, 30, min_val=0, max_val=95)
+        self.min_morale = _to_int(self.min_morale, 20, min_val=20, max_val=100)
+        self.auto_train_morale = bool(self.auto_train_morale)
+        if self.train_morale_goal not in (0, 60, 80, 100):
+            self.train_morale_goal = 60
+        self.auto_refill = bool(self.auto_refill)
+        self.allow_partial_refill = bool(self.allow_partial_refill)
+        self.auto_balance = bool(self.auto_balance)
+        self.auto_recruit = bool(self.auto_recruit)
+        self.recruit_reserve_pop = _to_int(self.recruit_reserve_pop, 0, min_val=0)
+        self.recruit_reserve_gold = _to_int(self.recruit_reserve_gold, 0, min_val=0)
+        if self.refill_mode not in REFILL_MODES:
+            self.refill_mode = "per_squad"
+        self.shared_targets = normalize_shared_targets(self.shared_targets)
+        self.squad_targets = normalize_squad_targets(self.squad_targets)
+        self.skip_wounded = bool(self.skip_wounded)
+        self.max_runs = _to_int(self.max_runs, 0, min_val=0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any, *, fallback_base_id: str = "") -> "BinhManBaseConfig":
+        if not isinstance(data, dict):
+            return cls(base_id=fallback_base_id)
+        bid = str(data.get("base_id") or fallback_base_id).strip()
+        raw_types = data.get("man_types")
+        if isinstance(raw_types, list):
+            man_types = [str(t) for t in raw_types if str(t).strip() in MAN_CATALOG]
+        else:
+            man_types = [MAN_ORDER[0]]
+        return cls(
+            base_id=bid,
+            base_kind=str(data.get("base_kind") or "city"),
+            name=str(data.get("name") or ""),
+            enabled=bool(data.get("enabled", False)),
+            from_city_id=str(data.get("from_city_id") or ""),
+            radius=_to_int(data.get("radius"), 30, min_val=1, max_val=WORLD_MAP_SIZE),
+            man_types=man_types,
+            army_ids=[str(a) for a in (data.get("army_ids") or []) if str(a).strip()],
+            allow_reinforce=bool(data.get("allow_reinforce", False)),
+            auto_move_camp=bool(data.get("auto_move_camp", True)),
+            approach_distance=_to_int(data.get("approach_distance"), 2, min_val=0, max_val=20),
+            army_threshold=_to_int(data.get("army_threshold"), 30, min_val=0, max_val=95),
+            min_morale=_to_int(data.get("min_morale"), 20, min_val=20, max_val=100),
+            auto_train_morale=bool(data.get("auto_train_morale", False)),
+            train_morale_goal=_to_int(data.get("train_morale_goal"), 60),
+            auto_refill=bool(data.get("auto_refill", False)),
+            allow_partial_refill=bool(data.get("allow_partial_refill", False)),
+            auto_balance=bool(data.get("auto_balance", False)),
+            auto_recruit=bool(data.get("auto_recruit", False)),
+            recruit_reserve_pop=_to_int(data.get("recruit_reserve_pop"), 0, min_val=0),
+            recruit_reserve_gold=_to_int(data.get("recruit_reserve_gold"), 0, min_val=0),
+            refill_mode=str(data.get("refill_mode") or "per_squad"),
+            shared_targets=normalize_shared_targets(data.get("shared_targets")),
+            squad_targets=normalize_squad_targets(data.get("squad_targets")),
+            skip_wounded=bool(data.get("skip_wounded", False)),
+            max_runs=_to_int(data.get("max_runs"), 0, min_val=0),
+        )
+
+
+def merge_binh_man_bases(
+    existing_bases: dict[str, BinhManBaseConfig],
+    live_cities: list[dict[str, Any]],
+    live_outposts: list[dict[str, Any]],
+) -> dict[str, BinhManBaseConfig]:
+    """Hợp nhất bảo toàn danh sách Căn cứ Bình Man (Thành trì + Doanh trại) theo dữ liệu thực tế."""
+    merged: dict[str, BinhManBaseConfig] = {}
+    for bid, cfg in (existing_bases or {}).items():
+        key = str(bid or "").strip()
+        if key:
+            merged[key] = BinhManBaseConfig.from_dict(cfg.to_dict(), fallback_base_id=key)
+
+    for city in live_cities or []:
+        if not isinstance(city, dict) or not city.get("id"):
+            continue
+        cid = str(city["id"]).strip()
+        title = str(city.get("title") or cid).strip()
+        if cid in merged:
+            merged[cid].base_kind = "city"
+            merged[cid].name = title
+            if not merged[cid].from_city_id:
+                merged[cid].from_city_id = cid
+        else:
+            merged[cid] = BinhManBaseConfig(
+                base_id=cid,
+                base_kind="city",
+                name=title,
+                enabled=False,
+                from_city_id=cid,
+            )
+
+    for camp in live_outposts or []:
+        if not isinstance(camp, dict) or not camp.get("id"):
+            continue
+        oid = str(camp["id"]).strip()
+        title = str(camp.get("title") or oid).strip()
+        if oid in merged:
+            merged[oid].base_kind = "outpost"
+            merged[oid].name = title
+        else:
+            merged[oid] = BinhManBaseConfig(
+                base_id=oid,
+                base_kind="outpost",
+                name=title,
+                enabled=False,
+                from_city_id="",
+            )
+    return merged
+
+
+@dataclass
+class BinhManProfile:
+    auto_claim_emblems: bool = False
+    interval_seconds: float = 10.0
+    bases: dict[str, BinhManBaseConfig] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.auto_claim_emblems = bool(self.auto_claim_emblems)
+        self.interval_seconds = _to_float(self.interval_seconds, 10.0, min_val=2.0, max_val=600.0)
+        normalized: dict[str, BinhManBaseConfig] = {}
+        for bid, cfg in (self.bases or {}).items():
+            key = str(bid or "").strip()
+            if not key:
+                continue
+            if isinstance(cfg, BinhManBaseConfig):
+                cfg.base_id = key
+                normalized[key] = cfg
+            elif isinstance(cfg, dict):
+                normalized[key] = BinhManBaseConfig.from_dict(cfg, fallback_base_id=key)
+        self.bases = normalized
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "auto_claim_emblems": self.auto_claim_emblems,
+            "interval_seconds": self.interval_seconds,
+            "bases": {bid: cfg.to_dict() for bid, cfg in self.bases.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "BinhManProfile":
+        if not isinstance(data, dict):
+            return cls()
+        raw_bases = data.get("bases")
+        bases: dict[str, BinhManBaseConfig] = {}
+        if isinstance(raw_bases, dict):
+            for bid, bdata in raw_bases.items():
+                if not isinstance(bdata, dict):
+                    continue
+                key = str(bid or "").strip()
+                if key:
+                    bases[key] = BinhManBaseConfig.from_dict(bdata, fallback_base_id=key)
+        return cls(
+            auto_claim_emblems=bool(data.get("auto_claim_emblems", False)),
+            interval_seconds=_to_float(data.get("interval_seconds"), 10.0, min_val=2.0, max_val=600.0),
+            bases=bases,
+        )
+
+
+@dataclass
 class Profile:
     version: int = PROFILE_SCHEMA_VERSION
     username: str = ""
@@ -913,6 +1147,7 @@ class Profile:
     research: ResearchProfile = field(default_factory=ResearchProfile)
     craft: CraftProfile = field(default_factory=CraftProfile)
     thao_phat: ThaoPhatProfile = field(default_factory=ThaoPhatProfile)
+    binh_man: BinhManProfile = field(default_factory=BinhManProfile)
     battle: BattleProfile = field(default_factory=BattleProfile)
     arena: ArenaProfile = field(default_factory=ArenaProfile)
     welfare: WelfareProfile = field(default_factory=WelfareProfile)
@@ -927,6 +1162,7 @@ class Profile:
             "research": self.research.to_dict(),
             "craft": self.craft.to_dict(),
             "thao_phat": self.thao_phat.to_dict(),
+            "binh_man": self.binh_man.to_dict(),
             "battle": self.battle.to_dict(),
             "arena": self.arena.to_dict(),
             "welfare": self.welfare.to_dict(),
@@ -946,6 +1182,7 @@ class Profile:
             research=ResearchProfile.from_dict(data.get("research")),
             craft=CraftProfile.from_dict(data.get("craft")),
             thao_phat=ThaoPhatProfile.from_dict(tp_raw),
+            binh_man=BinhManProfile.from_dict(data.get("binh_man")),
             battle=BattleProfile.from_dict(data.get("battle"), fallback_thao_phat=tp_raw if isinstance(tp_raw, dict) else None),
             arena=ArenaProfile.from_dict(data.get("arena")),
             welfare=WelfareProfile.from_dict(data.get("welfare")),
