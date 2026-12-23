@@ -127,6 +127,7 @@ from .profile import (
     normalize_shared_targets,
 )
 from .session_store import SessionCookieStore
+from .task_state_store import TaskStateStore
 from .tasks.binh_man import (
     BinhManTask,
     TargetLockRegistry,
@@ -147,6 +148,7 @@ from .tasks.welfare import WelfareTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
 TASK_IDS = ("building", "research", "craft", "thaophat", "binhman", "battle", "arena", "welfare")
+RESUMABLE_TASK_IDS = tuple(tid for tid in TASK_IDS if tid != "welfare")
 _VN_TZ = timezone(timedelta(hours=7))
 _PROACTIVE_RENEW_COOLDOWN_S = 600.0
 
@@ -193,11 +195,13 @@ class AccountSession:
         *,
         base_dir: Optional[Path] = None,
         cookie_store: Optional[SessionCookieStore] = None,
+        task_state_store: Optional[TaskStateStore] = None,
         event_cb: Optional[Callable[[str, str, dict[str, Any]], None]] = None,
     ):
         self.entry = entry
         self.base_dir = base_dir
         self.cookie_store = cookie_store
+        self.task_state_store = task_state_store
         self._event_cb = event_cb
         self.key = entry.canonical_key
         self.logger = setup_logger(
@@ -226,7 +230,12 @@ class AccountSession:
         self._last_saved_cookie: str = ""
         self._last_proactive_renew_mono: Optional[float] = None
         self._last_renew_ok_mono: Optional[float] = None
-        self._resume_tasks: list[str] = []
+        self._shutting_down: bool = False
+        self._resume_tasks: list[str] = (
+            self.task_state_store.load_tasks(self.key, allowed=RESUMABLE_TASK_IDS)
+            if self.task_state_store is not None
+            else []
+        )
         self._expire_stop_thread: Optional[threading.Thread] = None
         self._keepalive_stop = threading.Event()
         self._keepalive_thread: Optional[threading.Thread] = None
@@ -264,10 +273,44 @@ class AccountSession:
             self._append_log("system", f"Trạng thái {task_id}: {status}")
             self._mark_session_expired("Phiên đăng nhập đã hết hạn.", replaced=False)
             return
+        if status == TaskStatus.COMPLETED and task_id in RESUMABLE_TASK_IDS:
+            self._remove_persisted_task(task_id)
         if task_id == "welfare":
             return
         self._append_log("system", f"Trạng thái {task_id}: {status}")
         self._emit("status_changed", self.to_summary())
+
+    def _record_persisted_task(self, task_id: str) -> None:
+        if self.task_state_store is None or self._shutting_down or task_id not in RESUMABLE_TASK_IDS:
+            return
+        try:
+            self.task_state_store.add_task(self.key, task_id)
+        except OSError:
+            pass
+
+    def _remove_persisted_task(self, task_id: str) -> None:
+        if self.task_state_store is None or self._shutting_down or task_id not in RESUMABLE_TASK_IDS:
+            return
+        try:
+            self.task_state_store.remove_task(self.key, task_id)
+        except OSError:
+            pass
+
+    def _save_persisted_tasks(self, task_ids: list[str]) -> None:
+        if self.task_state_store is None or self._shutting_down:
+            return
+        try:
+            self.task_state_store.save_tasks(self.key, task_ids, allowed=RESUMABLE_TASK_IDS)
+        except OSError:
+            pass
+
+    def _clear_persisted_tasks(self) -> None:
+        if self.task_state_store is None:
+            return
+        try:
+            self.task_state_store.delete_account(self.key)
+        except OSError:
+            pass
 
     def get_logs(self, *, channel: Optional[str] = None, limit: int = 200) -> list[dict[str, Any]]:
         with self._log_lock:
@@ -344,15 +387,23 @@ class AccountSession:
             self._expire_stop_thread = None
         if stop_t is not None and stop_t.is_alive() and stop_t is not threading.current_thread():
             stop_t.join(timeout=3.0)
-        if not to_resume or not self.profile.session.auto_resume_tasks:
+        if not to_resume:
             return
+        if not self.profile.session.auto_resume_tasks:
+            running_now = [tid for tid in RESUMABLE_TASK_IDS if self.engine.is_running(tid)]
+            self._save_persisted_tasks(running_now)
+            return
+        resumed_ids: list[str] = []
         resumed: list[str] = []
         for tid in to_resume:
             try:
                 if self.start_task(tid):
+                    resumed_ids.append(tid)
                     resumed.append(TASK_LABELS.get(tid, tid))
             except (ValueError, GatewayError) as exc:
                 self._append_log("system", f"Không tự chạy lại tác vụ '{tid}': {exc}")
+        final_ids = [tid for tid in RESUMABLE_TASK_IDS if tid in resumed_ids or self.engine.is_running(tid)]
+        self._save_persisted_tasks(final_ids)
         if resumed:
             self._append_log("system", f"▶️ Đã tự chạy lại các tác vụ: {', '.join(resumed)}.")
 
@@ -403,6 +454,7 @@ class AccountSession:
                 )
             self.logged_in = True
             self.session_expired = False
+            self._shutting_down = False
             self.last_error = ""
             self.last_renew_at = int(time.time() * 1000)
             self._last_renew_ok_mono = time.monotonic()
@@ -429,6 +481,8 @@ class AccountSession:
             for tid in resumable:
                 if tid not in self._resume_tasks:
                     self._resume_tasks.append(tid)
+            persisted_snapshot = list(self._resume_tasks)
+            self._save_persisted_tasks(persisted_snapshot)
             already = self.session_expired
             self.session_expired = True
             self.last_error = message
@@ -599,6 +653,7 @@ class AccountSession:
             )
             self.logged_in = True
             self.session_expired = False
+            self._shutting_down = False
             self.last_error = ""
             self._last_saved_cookie = ""
             self._last_proactive_renew_mono = None
@@ -741,6 +796,7 @@ class AccountSession:
             self._session_gen += 1
             self._stop_keepalive()
             self._resume_tasks.clear()
+            self._clear_persisted_tasks()
             self._expire_stop_thread = None
             self.logged_in = False
             self.session_expired = False
@@ -1214,6 +1270,12 @@ class AccountSession:
         self._emit("state_updated", {"city_id": str(summary["city"].get("id") or ""), "state": summary})
         return {"ok": True, "state": summary}
 
+    def _finish_start_task(self, task_id: str, ok: bool) -> bool:
+        if ok and task_id in RESUMABLE_TASK_IDS:
+            self._record_persisted_task(task_id)
+        self._emit("status_changed", self.to_summary())
+        return ok
+
     def start_task(self, task_id: str) -> bool:
         if not self.logged_in or self.gateway is None:
             raise GatewayError("Cần đăng nhập trước khi khởi chạy tác vụ.")
@@ -1221,6 +1283,7 @@ class AccountSession:
             raise GatewayError("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.")
         if task_id not in TASK_IDS:
             raise ValueError(f"Tác vụ không hợp lệ: {task_id}")
+        self._shutting_down = False
 
         if task_id == "building":
             bp = self.profile.building
@@ -1248,8 +1311,7 @@ class AccountSession:
             if not tasks:
                 raise ValueError("Chưa có quy hoạch công trình nào được bật.")
             ok = self.engine.start("building", tasks if len(tasks) > 1 else tasks[0], interval=bp.interval_seconds)
-            self._emit("status_changed", self.to_summary())
-            return ok
+            return self._finish_start_task("building", ok)
 
         if task_id == "research":
             rp = self.profile.research
@@ -1264,8 +1326,7 @@ class AccountSession:
                 notify=lambda m: self._append_log("research", m),
             )
             ok = self.engine.start("research", task, interval=rp.interval_seconds)
-            self._emit("status_changed", self.to_summary())
-            return ok
+            return self._finish_start_task("research", ok)
 
         if task_id == "craft":
             cp = self.profile.craft
@@ -1281,8 +1342,7 @@ class AccountSession:
                 craft_tasks if len(craft_tasks) > 1 else craft_tasks[0],
                 interval=cp.interval_seconds,
             )
-            self._emit("status_changed", self.to_summary())
-            return ok
+            return self._finish_start_task("craft", ok)
 
         if task_id == "binhman":
             bm = self.profile.binh_man
@@ -1297,8 +1357,7 @@ class AccountSession:
                 notify=lambda m: self._append_log("binhman", m),
             )
             ok = self.engine.start("binhman", task_bm, interval=bm.interval_seconds)
-            self._emit("status_changed", self.to_summary())
-            return ok
+            return self._finish_start_task("binhman", ok)
 
         if task_id == "battle":
             task_bt = BattleMonitorTask(
@@ -1309,8 +1368,7 @@ class AccountSession:
                 notify=lambda m: self._append_log("battle", m),
             )
             ok = self.engine.start("battle", task_bt, interval=self.profile.battle.interval_seconds)
-            self._emit("status_changed", self.to_summary())
-            return ok
+            return self._finish_start_task("battle", ok)
 
         if task_id == "arena":
             task_ar = ArenaTask(
@@ -1320,8 +1378,7 @@ class AccountSession:
                 notify=lambda m: self._append_log("arena", m),
             )
             ok = self.engine.start("arena", task_ar, interval=self.profile.arena.interval_seconds)
-            self._emit("status_changed", self.to_summary())
-            return ok
+            return self._finish_start_task("arena", ok)
 
         if task_id == "welfare":
             if not self.profile.welfare.enabled:
@@ -1367,8 +1424,7 @@ class AccountSession:
             notify=lambda m: self._append_log("thaophat", m),
         )
         ok = self.engine.start("thaophat", task_tp, interval=tp.interval_seconds)
-        self._emit("status_changed", self.to_summary())
-        return ok
+        return self._finish_start_task("thaophat", ok)
 
     def _refresh_military_summary(self, city_id: Optional[str]) -> dict[str, Any]:
         cid = (city_id or "").strip() or None
@@ -2082,11 +2138,16 @@ class AccountSession:
         return {"ok": True, "action": action}
 
     def stop_task(self, task_id: str) -> bool:
+        with self._renew_lock:
+            if task_id in self._resume_tasks:
+                self._resume_tasks.remove(task_id)
+        self._remove_persisted_task(task_id)
         ok = self.engine.stop(task_id)
         self._emit("status_changed", self.to_summary())
         return ok
 
     def stop_all(self) -> None:
+        self._shutting_down = True
         self._stop_keepalive()
         self.engine.stop_all()
 
@@ -2118,6 +2179,7 @@ class WorkspaceManager:
         self._lock = threading.RLock()
         self._listeners: list[Callable[[str, str, dict[str, Any]], None]] = []
         self.cookie_store = SessionCookieStore(base_dir=base_dir)
+        self.task_state_store = TaskStateStore(base_dir=base_dir)
         self.registry_store = AccountRegistryStore(base_dir=base_dir)
         self.registry: AccountRegistry = self.registry_store.load()
         self.sessions: dict[str, AccountSession] = {}
@@ -2127,6 +2189,7 @@ class WorkspaceManager:
                 entry,
                 base_dir=base_dir,
                 cookie_store=self.cookie_store,
+                task_state_store=self.task_state_store,
                 event_cb=self._broadcast,
             )
 
@@ -2203,6 +2266,7 @@ class WorkspaceManager:
                     entry,
                     base_dir=self.base_dir,
                     cookie_store=self.cookie_store,
+                    task_state_store=self.task_state_store,
                     event_cb=self._broadcast,
                 )
                 self.sessions[key] = sess
@@ -2224,6 +2288,10 @@ class WorkspaceManager:
         sess.logout()
         try:
             self.cookie_store.delete_cookie(key)
+        except OSError:
+            pass
+        try:
+            self.task_state_store.delete_account(key)
         except OSError:
             pass
         self._broadcast(key, "accounts_changed", {"accounts": self.list_accounts()})

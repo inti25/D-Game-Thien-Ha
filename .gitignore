@@ -12,6 +12,7 @@ data/
 gui_settings.json
 session_store.json
 web_auth.json
+running_tasks.json
 browser_profiles/
 auto_profile_*.json
 config.json

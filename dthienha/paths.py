@@ -39,6 +39,10 @@ def web_auth_path(base: Path | None = None) -> Path:
     return ensure_data_dir(base) / "web_auth.json"
 
 
+def running_tasks_path(base: Path | None = None) -> Path:
+    return ensure_data_dir(base) / "running_tasks.json"
+
+
 def safe_filename_part(raw: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(raw or "").strip())
     return cleaned.strip("._") or "account"
