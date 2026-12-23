@@ -5,7 +5,7 @@ import shutil
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from .auth import LoginError, TurnstileRequiredError
 from .browser_login import BrowserLoginCancelledError, login_via_browser
@@ -2726,14 +2726,16 @@ class DThienHaApp(tk.Tk):
                     army_ids=list(tp.army_ids),
                     shared_targets=dict(tp.shared_targets),
                 )
+                moved = len(res.get("transfers") or [])
                 cnt = len(res.get("refilled") or [])
                 unmet = len(res.get("unmet_reasons") or [])
+                prefix = f"Đã san đều {moved} lượt · " if moved else ""
                 if cnt:
-                    msg = f"Đã áp dụng biên chế chung cho {cnt} đội" + (f" ({unmet} mục lưu ý — xem nhật ký)." if unmet else ".")
+                    msg = f"{prefix}Đã áp dụng biên chế chung cho {cnt} đội" + (f" ({unmet} mục lưu ý — xem nhật ký)." if unmet else ".")
                 elif unmet:
-                    msg = f"Chưa thể bù thêm ({unmet} mục lưu ý — xem nhật ký)."
+                    msg = f"{prefix}Chưa thể bù thêm ({unmet} mục lưu ý — xem nhật ký)."
                 else:
-                    msg = "Toàn bộ đội đã chọn đã đạt Biên chế chung."
+                    msg = f"{prefix}Toàn bộ đội đã chọn đã đạt Biên chế chung."
                 self.after(0, lambda: (self._apply_mil_action_result(sess, res), messagebox.showinfo("Biên chế chung", msg)))
             except (ValueError, GatewayError) as exc:
                 self.after(0, lambda m=str(exc): messagebox.showerror("Lỗi biên chế chung", m))

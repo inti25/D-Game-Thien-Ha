@@ -1770,6 +1770,18 @@ class AccountSession:
 
         cid = (city_id if city_id is not None else tp.city_id).strip()
         state = self.fetch_state(city_id=cid or None, full_sync=True)
+        bal_transfers: list[dict[str, Any]] = []
+        if tp.auto_balance and len(selected) >= 2:
+            bal_res = balance_selected_squads(
+                self.gateway,
+                cid,
+                state,
+                selected,
+                notify=lambda m: self._append_log("thaophat", m),
+            )
+            bal_transfers = bal_res["transfers"]
+            if bal_transfers:
+                state = self.fetch_state(city_id=cid or None, full_sync=True)
         res = refill_selected_squads(
             self.gateway,
             cid,
@@ -1791,7 +1803,7 @@ class AccountSession:
         elif not res["refilled"] and not res["recruited"]:
             self._append_log("thaophat", "📋 Toàn bộ đội đã chọn đã đạt Biên chế chung (không cần bù thêm).")
         summary = self._refresh_military_summary(cid or None)
-        return {**res, "state": summary}
+        return {**res, "transfers": bal_transfers, "state": summary}
 
     def manual_train_morale(
         self,

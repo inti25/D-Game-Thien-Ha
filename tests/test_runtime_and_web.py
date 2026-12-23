@@ -1,5 +1,6 @@
 """Tests for ProfileStore, SessionCookieStore, CLI parser, GUI labels, and FastAPI Web Dashboard."""
 
+import json
 import time
 from urllib.parse import quote
 
@@ -1109,3 +1110,130 @@ def test_web_military_endpoints_and_runtime_prune(tmp_path):
     tp_logs = " ".join(item["message"] for item in sess.get_logs(channel="thaophat"))
     assert "Triệu Vân" in tp_logs
     assert "đang luyện sĩ khí" in tp_logs
+
+
+def test_manual_apply_shared_balances_first_when_auto_balance_enabled(tmp_path):
+    class _StatefulMilGateway:
+        def __init__(self):
+            self.calls = []
+            self.state = {}
+            self.reset_armies(100, 40)
+
+        def reset_armies(self, a1_cnt: int, a2_cnt: int):
+            self.calls.clear()
+            self.state = {
+                "city": {"id": "c1", "title": "Càn", "level": 2, "available": 500, "buildings": [{"type": "barracks", "copy": 1, "level": 5}]},
+                "resources": {"grain": 5000, "wood": 0, "stone": 0, "iron": 0, "gold": 50000},
+                "lord": {"funds": {"coin": 100}},
+                "services": {
+                    "technology": {"leadership": 1},
+                    "military": {
+                        "armyLimit": 4,
+                        "jobs": [],
+                        "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 500}],
+                        "availableUnits": [{"copy": 1, "units": [{"id": "infantry_1", "name": "Bộ binh", "type": "infantry", "population": 1, "price": {"gold": 50}}]}],
+                        "workshops": {},
+                        "officers": [
+                            {"id": "vo1", "title": "Quan Vũ", "kind": "Võ", "level": 10, "quality": 5},
+                            {"id": "vo2", "title": "Trương Phi", "kind": "Võ", "level": 10, "quality": 5},
+                        ],
+                        "armies": [
+                            {
+                                "id": "a1",
+                                "officer": "vo1",
+                                "officerTitle": "Quan Vũ",
+                                "status": "idle",
+                                "stationed": True,
+                                "units": a1_cnt,
+                                "load": a1_cnt,
+                                "capacity": 2000,
+                                "morale": 80,
+                                "groups": [{"unit": "infantry_1", "kind": "infantry", "count": a1_cnt, "gear": [None, None, None]}],
+                            },
+                            {
+                                "id": "a2",
+                                "officer": "vo2",
+                                "officerTitle": "Trương Phi",
+                                "status": "idle",
+                                "stationed": True,
+                                "units": a2_cnt,
+                                "load": a2_cnt,
+                                "capacity": 2000,
+                                "morale": 80,
+                                "groups": [{"unit": "infantry_1", "kind": "infantry", "count": a2_cnt, "gear": [None, None, None]}],
+                            },
+                        ],
+                    },
+                    "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+                },
+            }
+
+        def get_state(self, city_id=None, **kwargs):
+            return self.state
+
+        def district_action(self, action, target="", option="", **kwargs):
+            self.calls.append((action, target, option))
+            if action == "transfer-troops":
+                to_id, fam, qty, _rel = json.loads(option)
+                armies = {a["id"]: a for a in self.state["services"]["military"]["armies"]}
+                src = armies[target]
+                dst = armies[to_id]
+                src["units"] -= qty
+                src["load"] -= qty
+                src["groups"][0]["count"] -= qty
+                dst["units"] += qty
+                dst["load"] += qty
+                dst["groups"][0]["count"] += qty
+            return {"ok": True}
+
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+    sess.logged_in = True
+    gw = _StatefulMilGateway()
+    sess.gateway = gw
+    sess.profile.thao_phat.army_ids = ["a1", "a2"]
+    sess.profile.thao_phat.auto_balance = True
+
+    app = create_app(base_dir=tmp_path, manager=mgr, allow_no_auth=True)
+    client = TestClient(app)
+    enc = quote(sess.key, safe="")
+
+    # Case 1: auto_balance=True, target=100 -> balances 100/40 to 70/70 first, then refills +30 each
+    r = client.post(
+        f"/api/accounts/{enc}/thaophat/apply-shared",
+        json={"army_ids": ["a1", "a2"], "shared_targets": {"infantry": 100}},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body["transfers"]) == 1
+    assert gw.calls[0][0] == "transfer-troops"
+    save_calls = [c for c in gw.calls if c[0] == "save-army"]
+    assert [c[1] for c in save_calls] == ["a1", "a2"]
+    assert body["refilled"][0]["added"] == {"infantry": 30}
+    assert body["refilled"][1]["added"] == {"infantry": 30}
+
+    # Case 2: auto_balance=True, target=70 -> balances 100/40 to 70/70, zero save-army calls
+    gw.reset_armies(100, 40)
+    r2 = client.post(
+        f"/api/accounts/{enc}/thaophat/apply-shared",
+        json={"army_ids": ["a1", "a2"], "shared_targets": {"infantry": 70}},
+    )
+    assert r2.status_code == 200
+    body2 = r2.json()
+    assert len(body2["transfers"]) == 1
+    assert [c[0] for c in gw.calls] == ["transfer-troops"]
+    assert body2["refilled"] == []
+
+    # Case 3: auto_balance=False -> no transfer-troops, save-army runs directly on a2 (+60)
+    sess.profile.thao_phat.auto_balance = False
+    gw.reset_armies(100, 40)
+    r3 = client.post(
+        f"/api/accounts/{enc}/thaophat/apply-shared",
+        json={"army_ids": ["a1", "a2"], "shared_targets": {"infantry": 100}},
+    )
+    assert r3.status_code == 200
+    body3 = r3.json()
+    assert body3["transfers"] == []
+    assert [c[0] for c in gw.calls] == ["save-army"]
+    assert gw.calls[0][1] == "a2"
+    assert body3["refilled"][0]["added"] == {"infantry": 60}

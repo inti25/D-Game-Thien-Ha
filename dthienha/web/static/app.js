@@ -2635,13 +2635,15 @@ function renderThaoPhatTab(root) {
         }),
       });
       applyMilitaryResponseState(res);
+      const moved = (res.transfers || []).length;
       const cnt = (res.refilled || []).length;
       const unmet = (res.unmet_reasons || []).length;
+      const prefix = moved ? `Đã san đều ${moved} lượt · ` : "";
       const msg = cnt
-        ? `Đã áp dụng biên chế chung cho ${cnt} đội${unmet ? ` (${unmet} mục lưu ý — xem nhật ký)` : ""}.`
+        ? `${prefix}Đã áp dụng biên chế chung cho ${cnt} đội${unmet ? ` (${unmet} mục lưu ý — xem nhật ký)` : ""}.`
         : unmet
-          ? `Chưa thể bù thêm (${unmet} mục lưu ý — xem nhật ký).`
-          : "Toàn bộ đội đã chọn đã đạt Biên chế chung.";
+          ? `${prefix}Chưa thể bù thêm (${unmet} mục lưu ý — xem nhật ký).`
+          : `${prefix}Toàn bộ đội đã chọn đã đạt Biên chế chung.`;
       showToast(msg, "success");
       renderActiveTab();
     } catch (err) {

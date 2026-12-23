@@ -489,7 +489,7 @@ def test_thao_phat_dynamic_counter_formation_and_advisor_plan():
 
 
 
-def test_thao_phat_order_refill_then_balance_then_train_then_launch():
+def test_thao_phat_order_balance_then_refill_then_train_then_launch():
     state = {
         "world": {"clock": {"now": 1000}},
         "resources": {"grain": 10000, "gold": 10000},
@@ -506,13 +506,13 @@ def test_thao_phat_order_refill_then_balance_then_train_then_launch():
                         "officerTitle": "A",
                         "status": "idle",
                         "stationed": True,
-                        "units": 100,
-                        "people": 100,
-                        "load": 100,
+                        "units": 200,
+                        "people": 200,
+                        "load": 200,
                         "capacity": 500,
                         "morale": 40,
                         "combatReady": True,
-                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 200, "gear": [None, None, None]}],
                     },
                     {
                         "id": "a2",
@@ -543,32 +543,34 @@ def test_thao_phat_order_refill_then_balance_then_train_then_launch():
         auto_balance=True,
         auto_train_morale=True,
         train_morale_goal=60,
-        squad_targets={"a1": {"infantry": 200}, "a2": {"infantry": 100}},
+        refill_mode="shared",
+        shared_targets={"infantry": 200},
         notify=lambda _: None,
     )
-    # Bước 1: bù a1 trước (không luyện sĩ khí, không xuất quân)
-    assert task.run_step() == "refilled"
-    assert gw.district_calls[0][0] == "save-army"
+    # Bước 1: san đều quân trước (a1 -> a2: 50), không save-army / train-army / launch
+    assert task.run_step() == "balanced"
+    assert [c[0] for c in gw.district_calls] == ["transfer-troops"]
     assert gw.district_calls[0][1] == "a1"
+    assert json.loads(gw.district_calls[0][2]) == ["a2", "infantry", 50, False]
 
-    # Mô phỏng sau bù: a1=200, a2=100, kho dự bị đã hết (đạt định mức nhưng lệch quân >= 2)
+    # Mô phỏng sau san đều: a1=150, a2=150
     a1 = state["services"]["military"]["armies"][0]
-    a1["units"] = 200
-    a1["people"] = 200
-    a1["load"] = 200
-    a1["groups"][0]["count"] = 200
-    state["services"]["military"]["recruits"][0]["count"] = 0
+    a2 = state["services"]["military"]["armies"][1]
+    a1["units"] = a1["people"] = a1["load"] = a1["groups"][0]["count"] = 150
+    a2["units"] = a2["people"] = a2["load"] = a2["groups"][0]["count"] = 150
     gw.district_calls.clear()
 
-    # Bước 2: san đều quân (a1 -> a2: 50)
-    assert task.run_step() == "balanced"
-    assert gw.district_calls[0][0] == "transfer-troops"
+    # Bước 2: bù quân lên 200 cho cả a1 và a2
+    assert task.run_step() == "refilled"
+    save_calls = [c for c in gw.district_calls if c[0] == "save-army"]
+    assert [c[1] for c in save_calls] == ["a1", "a2"]
+    assert dict(json.loads(save_calls[0][2])[2]) == {"infantry": 200}
+    assert dict(json.loads(save_calls[1][2])[2]) == {"infantry": 200}
 
-    # Mô phỏng sau san đều: a1=150, a2=150 (đã cân bằng, không bù nữa do bật allow_partial_refill)
-    a1["units"] = a1["people"] = a1["load"] = a1["groups"][0]["count"] = 150
-    a2 = state["services"]["military"]["armies"][1]
-    a2["units"] = a2["people"] = a2["load"] = a2["groups"][0]["count"] = 150
-    task.allow_partial_refill = True
+    # Mô phỏng sau bù: a1=200, a2=200, kho dự bị đã hết
+    a1["units"] = a1["people"] = a1["load"] = a1["groups"][0]["count"] = 200
+    a2["units"] = a2["people"] = a2["load"] = a2["groups"][0]["count"] = 200
+    state["services"]["military"]["recruits"][0]["count"] = 0
     gw.district_calls.clear()
 
     # Bước 3: luyện sĩ khí
@@ -581,6 +583,197 @@ def test_thao_phat_order_refill_then_balance_then_train_then_launch():
     gw.district_calls.clear()
     assert task.run_step() == "launched"
     assert gw.district_calls[0][0] == "launch-campaign"
+
+
+def test_thao_phat_balance_before_refill_avoids_unnecessary_refill_and_recruit():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 10000, "gold": 10000},
+        "city": {"id": "c1", "available": 500, "buildings": [{"type": "barracks", "copy": 1, "level": 10}]},
+        "services": {
+            "technology": {"leadership": 0},
+            "military": {
+                "jobs": [],
+                "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 100}],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 200,
+                        "people": 200,
+                        "load": 200,
+                        "capacity": 500,
+                        "morale": 80,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 200, "gear": [None, None, None]}],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "B",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "people": 100,
+                        "load": 100,
+                        "capacity": 500,
+                        "morale": 80,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        army_ids=["a1", "a2"],
+        auto_refill=True,
+        auto_balance=True,
+        auto_recruit=True,
+        refill_mode="shared",
+        shared_targets={"infantry": 150},
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "balanced"
+    assert [c[0] for c in gw.district_calls] == ["transfer-troops"]
+    assert gw.district_calls[0][1] == "a1"
+    assert json.loads(gw.district_calls[0][2]) == ["a2", "infantry", 50, False]
+
+    a1 = state["services"]["military"]["armies"][0]
+    a2 = state["services"]["military"]["armies"][1]
+    a1["units"] = a1["people"] = a1["load"] = a1["groups"][0]["count"] = 150
+    a2["units"] = a2["people"] = a2["load"] = a2["groups"][0]["count"] = 150
+    gw.district_calls.clear()
+
+    assert task.run_step() == "launched"
+    assert [c[0] for c in gw.district_calls] == ["launch-campaign"]
+
+
+def test_thao_phat_refills_directly_when_auto_balance_disabled():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 10000, "gold": 10000},
+        "city": {"id": "c1", "available": 500, "buildings": [{"type": "barracks", "copy": 1, "level": 10}]},
+        "services": {
+            "technology": {"leadership": 0},
+            "military": {
+                "jobs": [],
+                "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 100}],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 200,
+                        "people": 200,
+                        "load": 200,
+                        "capacity": 500,
+                        "morale": 80,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 200, "gear": [None, None, None]}],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "B",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "people": 100,
+                        "load": 100,
+                        "capacity": 500,
+                        "morale": 80,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        army_ids=["a1", "a2"],
+        auto_refill=True,
+        auto_balance=False,
+        refill_mode="shared",
+        shared_targets={"infantry": 200},
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "refilled"
+    assert [c[0] for c in gw.district_calls] == ["save-army"]
+    assert gw.district_calls[0][1] == "a2"
+
+
+def test_thao_phat_waits_balance_before_refill_when_training():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 10000, "gold": 10000},
+        "city": {"id": "c1", "available": 500, "buildings": [{"type": "barracks", "copy": 1, "level": 10}]},
+        "services": {
+            "technology": {"leadership": 0},
+            "military": {
+                "jobs": [{"workshop": "barracks", "copy": 1, "army": "a1", "due": 60000}],
+                "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 100}],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "A",
+                        "status": "training",
+                        "stationed": True,
+                        "trainingUntil": 60000,
+                        "units": 200,
+                        "people": 200,
+                        "load": 200,
+                        "capacity": 500,
+                        "morale": 80,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 200, "gear": [None, None, None]}],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "B",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 100,
+                        "people": 100,
+                        "load": 100,
+                        "capacity": 500,
+                        "morale": 80,
+                        "combatReady": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 100, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    task = ThaoPhatTask(
+        gw,
+        "c1",
+        army_ids=["a1", "a2"],
+        auto_refill=True,
+        auto_balance=True,
+        refill_mode="shared",
+        shared_targets={"infantry": 200},
+        notify=lambda _: None,
+    )
+    assert task.run_step() == "waiting_balance"
+    assert gw.district_calls == []
 
 
 def test_thao_phat_waits_when_refill_incomplete_and_partial_disabled():

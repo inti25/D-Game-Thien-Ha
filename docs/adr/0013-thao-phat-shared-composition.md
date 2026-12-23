@@ -13,5 +13,5 @@ Chế độ mới giữ nguyên nguyên tắc không phá hủy: tuyệt đối 
 ## Consequences
 
 - Dùng tên trường `refill_mode` (`"per_squad"` | `"shared"`) để tránh xung đột với `target_mode` của chiến thuật phân bổ mục tiêu trong `BattleProfile` / `ThaoPhatTask`.
-- Giữ nguyên thứ tự khóa cứng của `ThaoPhatTask`: **Tự bù / Biên chế → Tự san đều quân → Tự luyện sĩ khí → Xuất quân**.
+- Giữ nguyên thứ tự khóa cứng của `ThaoPhatTask`: **Tự san đều quân → Tự bù / Biên chế → Tự luyện sĩ khí → Xuất quân**.
 - Trong chế độ `shared`, các đội bị co theo sức chứa hoặc theo `spare_load` vẫn được tính là `complete=True` (không bị chặn vì `capacity_blocked`); chỉ còn bị chờ khi thiếu kho dự bị, thiếu tồn kho **Quân giới** đang mặc, hoặc đội đang `training`/`fighting` (riêng nút thủ công vẫn áp dụng ngay cho các đội nhàn rỗi và báo rõ các đội đang bận bị bỏ qua).

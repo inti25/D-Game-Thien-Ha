@@ -521,7 +521,35 @@ class ThaoPhatTask:
             self._next_wait_s = 25.0
             return "no_army_selected"
 
-        # Bước 1: Tự bù quân theo Định mức Biên chế (chạy trước San đều & Luyện sĩ khí)
+        # Bước 1: Tự san đều quân (chạy trước Tự bù quân & Luyện sĩ khí để tận dụng quân thừa và tránh bị khóa khi training)
+        if self.auto_balance:
+            try:
+                bal_res = balance_selected_squads(
+                    self.gateway,
+                    self.city_id or str(city.get("id") or ""),
+                    state,
+                    self.army_ids,
+                    notify=self.notify,
+                )
+            except SessionExpiredError:
+                raise
+            except GatewayError as exc:
+                self.notify(f"Lỗi khi tự san đều quân: {exc}")
+                self._next_wait_s = 15.0
+                return "balance_failed"
+            if bal_res["transfers"]:
+                self._next_wait_s = 3.0
+                return "balanced"
+            if bal_res["waiting_training_dues"]:
+                soonest = min(bal_res["waiting_training_dues"])
+                rem_s = max(2.0, (soonest - now_ms) / 1000.0)
+                self._next_wait_s = min(rem_s + 1.0, 60.0)
+                self.notify(
+                    f"Đang chờ luyện sĩ khí xong để san đều quân (sớm nhất còn {format_duration_s(rem_s)})."
+                )
+                return "waiting_balance"
+
+        # Bước 2: Tự bù quân theo Định mức Biên chế (chạy sau San đều quân, trước Luyện sĩ khí)
         if self.auto_refill:
             targets = self._current_squad_targets()
             refill_mode = self._current_refill_mode()
@@ -561,34 +589,6 @@ class ThaoPhatTask:
                     self.notify(f"Tạm chờ bù đủ Định mức Biên chế: {reasons_txt}.")
                     return "waiting_refill"
                 self.notify(f"Cảnh báo: bù quân chưa đủ ({reasons_txt}), vẫn tiếp tục theo tùy chọn cho phép xuất quân thiếu.")
-
-        # Bước 2: Tự san đều quân (chạy trước Luyện sĩ khí vì máy chủ khóa khi training)
-        if self.auto_balance:
-            try:
-                bal_res = balance_selected_squads(
-                    self.gateway,
-                    self.city_id or str(city.get("id") or ""),
-                    state,
-                    self.army_ids,
-                    notify=self.notify,
-                )
-            except SessionExpiredError:
-                raise
-            except GatewayError as exc:
-                self.notify(f"Lỗi khi tự san đều quân: {exc}")
-                self._next_wait_s = 15.0
-                return "balance_failed"
-            if bal_res["transfers"]:
-                self._next_wait_s = 3.0
-                return "balanced"
-            if bal_res["waiting_training_dues"]:
-                soonest = min(bal_res["waiting_training_dues"])
-                rem_s = max(2.0, (soonest - now_ms) / 1000.0)
-                self._next_wait_s = min(rem_s + 1.0, 60.0)
-                self.notify(
-                    f"Đang chờ luyện sĩ khí xong để san đều quân (sớm nhất còn {format_duration_s(rem_s)})."
-                )
-                return "waiting_balance"
 
         train_status = self._check_and_train_morale(state, now_ms)
         if train_status is not None:

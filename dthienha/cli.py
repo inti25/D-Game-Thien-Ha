@@ -771,6 +771,10 @@ def _cmd_army(args: argparse.Namespace) -> int:
             shared = normalize_shared_targets(tp.shared_targets)
         if sum(shared.values()) <= 0:
             raise ValueError("Cần cấu hình ít nhất 1 binh chủng > 0 (--infantry/--cavalry/--archery hoặc trong hồ sơ).")
+        if tp.auto_balance and len(army_ids) >= 2:
+            bal_res = balance_selected_squads(gw, resolved_city, state, army_ids, notify=print)
+            if bal_res["transfers"]:
+                state = gw.get_state(city_id=resolved_city, full_sync=True)
         res = refill_selected_squads(
             gw,
             resolved_city,
