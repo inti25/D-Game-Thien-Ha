@@ -1087,3 +1087,122 @@ def test_festival_before_phase_returns_inactive():
     task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
     assert task.run_step() == "festival_inactive"
     assert task.suggested_wait_seconds() == 60.0
+
+
+def test_outpost_colony_wounded_officer_reads_from_city_state_not_main_state():
+    healing_ts = 1766642400000
+    garrisons = [
+        {
+            "camp": "op1",
+            "city": "c_sub",
+            "cityTitle": "Thành phụ",
+            "army": "a_sub",
+            "commanderId": "off_sub",
+            "commander": "Triệu Vân",
+            "units": 3000,
+            "morale": 80,
+            "wounded": True,
+            "fighting": False,
+        }
+    ]
+    main_state = {
+        "world": {"clock": {"now": 1000000}},
+        "city": {"id": "c_main", "title": "Thành chính", "x": 100, "y": 100},
+        "colonies": {
+            "main": {"id": "c_main", "title": "Thành chính", "x": 100, "y": 100},
+            "cities": [{"id": "c_sub", "title": "Thành phụ", "x": 120, "y": 120}],
+        },
+        "officers": [],
+        "services": {
+            "technology": {"encampment": 10, "leadership": 5},
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {"armies": [], "jobs": []},
+        },
+        "outposts": {
+            "items": [
+                {"id": "op1", "title": "Trại 1", "x": 200, "y": 200, "ready": True, "stock": {"grain": 50000}, "buildings": {"hall": 5}}
+            ]
+        },
+        "garrisons": garrisons,
+    }
+    sub_state = {
+        "world": {"clock": {"now": 1000000}},
+        "city": {"id": "c_sub", "title": "Thành phụ", "x": 120, "y": 120},
+        "colonies": main_state["colonies"],
+        "officers": [{"id": "off_sub", "title": "Triệu Vân", "kind": "Võ", "injured": healing_ts}],
+        "services": {
+            "technology": {"encampment": 10, "leadership": 5},
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {"armies": [], "jobs": []},
+        },
+        "outposts": main_state["outposts"],
+        "garrisons": garrisons,
+    }
+    gw = _FakeBinhManGateway(
+        states_by_city={"c_main": main_state, "c_sub": sub_state},
+        overview={"patrols": [[202, 200, 1]]},
+        sectors={(6, 6): {"settlements": [{"id": "s1", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 202, "y": 200, "fighting": False}]}},
+    )
+    prof = BinhManProfile(
+        bases={
+            "op1": BinhManBaseConfig(
+                base_id="op1",
+                base_kind="outpost",
+                name="Trại 1",
+                enabled=True,
+                from_city_id="c_sub",
+                radius=20,
+                man_types=["uy-quoc"],
+                army_ids=["a_sub"],
+                skip_wounded=False,
+            )
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    assert task.run_step() == "waiting_wounded"
+    assert [c for c in gw.calls if c[0] == "heal_officer"] == []
+
+
+def test_city_base_detects_wounded_officer_from_state_officers_when_army_flag_missing():
+    city_state = {
+        "world": {"clock": {"now": 1000000}},
+        "city": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100, "buildings": [{"type": "works", "level": 5}]},
+        "colonies": {"main": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100}, "cities": []},
+        "officers": [
+            {"id": "off1", "title": "Quan Vũ", "kind": "Võ", "injured": 9007199254740991},
+        ],
+        "services": {
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {"id": "a1", "officer": "off1", "officerTitle": "Quan Vũ", "units": 5000, "morale": 90, "status": "idle", "wounded": False},
+                ],
+            },
+        },
+        "outposts": {"items": []},
+        "garrisons": [],
+    }
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": city_state},
+        overview={"patrols": [[103, 100, 1]]},
+        sectors={(3, 3): {"settlements": [{"id": "s1", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 103, "y": 100, "fighting": False}]}},
+    )
+    prof = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["uy-quoc"],
+                army_ids=["a1"],
+                skip_wounded=False,
+            )
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    assert task.run_step() == "waiting_wounded"
+    heals = [c for c in gw.calls if c[0] == "heal_officer"]
+    assert heals == [("heal_officer", "off1", "normal", "c1")]

@@ -106,6 +106,7 @@ from .logger import setup_logger
 from .military import (
     balance_selected_squads,
     equip_army_gear,
+    parse_officer_injury,
     recruit_troops,
     refill_selected_squads,
     release_army,
@@ -1491,6 +1492,50 @@ class AccountSession:
 
         cities_out: list[dict[str, Any]] = []
         armies_by_city: dict[str, list[dict[str, Any]]] = {}
+        states_by_city: dict[str, dict[str, Any]] = {}
+        main_cid = str((state.get("city") or {}).get("id") or "")
+        if main_cid:
+            states_by_city[main_cid] = state
+
+        def _index_officers(src_state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+            by_id: dict[str, dict[str, Any]] = {}
+            by_title: dict[str, dict[str, Any]] = {}
+            for o in src_state.get("officers") or []:
+                if not isinstance(o, dict):
+                    continue
+                oid_o = str(o.get("id") or "")
+                if oid_o:
+                    by_id[oid_o] = o
+                otitle_o = str(o.get("title") or "").strip()
+                if otitle_o:
+                    by_title[otitle_o] = o
+            return by_id, by_title
+
+        def _resolve_unit_injury(
+            item: dict[str, Any],
+            src_state: dict[str, Any],
+            *,
+            is_garrison: bool = False,
+        ) -> tuple[bool, bool, Optional[int]]:
+            by_id, by_title = _index_officers(src_state)
+            marshal = item.get("marshal") if isinstance(item.get("marshal"), dict) else {}
+            if is_garrison:
+                cmd_id = str(item.get("commanderId") or marshal.get("id") or "")
+                cmd_title = str(item.get("commander") or "").strip()
+            else:
+                cmd_id = str(item.get("officer") or marshal.get("id") or "")
+                cmd_title = str(item.get("officerTitle") or "").strip()
+            adv_id = str(item.get("advisor") or "")
+            adv_title = str(item.get("advisorTitle") or "").strip()
+            cmd_w, cmd_h, cmd_u = parse_officer_injury(by_id.get(cmd_id) or by_title.get(cmd_title))
+            adv_w, adv_h, adv_u = parse_officer_injury(by_id.get(adv_id) or by_title.get(adv_title))
+            is_w = bool(item.get("wounded") or cmd_w or adv_w)
+            if cmd_w:
+                return is_w, cmd_h, cmd_u
+            if adv_w:
+                return is_w, adv_h, adv_u
+            return is_w, False, None
+
         for c in live_cities:
             cid = str(c.get("id") or "")
             if not cid:
@@ -1505,43 +1550,58 @@ class AccountSession:
                 }
             )
             try:
-                c_state = state if cid == str((state.get("city") or {}).get("id") or "") else self.fetch_state(city_id=cid)
+                c_state = state if cid == main_cid else self.fetch_state(city_id=cid)
+                states_by_city[cid] = c_state
                 raw_armies = ((c_state.get("services") or {}).get("military") or {}).get("armies") or []
             except GatewayError:
+                c_state = state
                 raw_armies = []
-            armies_by_city[cid] = [
-                {
-                    "id": str(a.get("id") or ""),
-                    "officerTitle": str(a.get("officerTitle") or a.get("id") or "?"),
-                    "units": int(a.get("units") or 0),
-                    "morale": round(float(a.get("morale") or 0)),
-                    "status": str(a.get("status") or ""),
-                    "wounded": bool(a.get("wounded")),
-                    "stationed": bool(a.get("stationed", True)),
-                    "ready": is_army_combat_ready(a),
-                }
-                for a in raw_armies
-                if isinstance(a, dict) and a.get("id")
-            ]
+            city_armies_out: list[dict[str, Any]] = []
+            for a in raw_armies:
+                if not isinstance(a, dict) or not a.get("id"):
+                    continue
+                is_w, is_h, heal_until = _resolve_unit_injury(a, c_state, is_garrison=False)
+                city_armies_out.append(
+                    {
+                        "id": str(a.get("id") or ""),
+                        "officerTitle": str(a.get("officerTitle") or a.get("id") or "?"),
+                        "units": int(a.get("units") or 0),
+                        "morale": round(float(a.get("morale") or 0)),
+                        "status": str(a.get("status") or ""),
+                        "wounded": is_w,
+                        "healing": is_h,
+                        "healing_until": heal_until,
+                        "stationed": bool(a.get("stationed", True)),
+                        "ready": False if is_w else is_army_combat_ready(a),
+                    }
+                )
+            armies_by_city[cid] = city_armies_out
 
         outposts_out: list[dict[str, Any]] = []
         for op in live_outposts:
             oid = str(op.get("id") or "")
-            camp_garrisons = [
-                {
-                    "army": str(g.get("army") or ""),
-                    "city": str(g.get("city") or ""),
-                    "cityTitle": str(g.get("cityTitle") or g.get("city") or ""),
-                    "commander": str(g.get("commander") or g.get("army") or "?"),
-                    "units": int(g.get("units") or 0),
-                    "morale": round(float(g.get("morale") or 0)),
-                    "wounded": bool(g.get("wounded")),
-                    "fighting": bool(g.get("fighting")),
-                    "due": g.get("due"),
-                }
-                for g in garrisons
-                if str(g.get("camp") or "") == oid
-            ]
+            camp_garrisons: list[dict[str, Any]] = []
+            for g in garrisons:
+                if str(g.get("camp") or "") != oid:
+                    continue
+                g_city = str(g.get("city") or "")
+                g_state = states_by_city.get(g_city) or state
+                is_w, is_h, heal_until = _resolve_unit_injury(g, g_state, is_garrison=True)
+                camp_garrisons.append(
+                    {
+                        "army": str(g.get("army") or ""),
+                        "city": g_city,
+                        "cityTitle": str(g.get("cityTitle") or g_city),
+                        "commander": str(g.get("commander") or g.get("army") or "?"),
+                        "units": int(g.get("units") or 0),
+                        "morale": round(float(g.get("morale") or 0)),
+                        "wounded": is_w,
+                        "healing": is_h,
+                        "healing_until": heal_until,
+                        "fighting": bool(g.get("fighting")),
+                        "due": g.get("due"),
+                    }
+                )
             outposts_out.append(
                 {
                     "id": oid,

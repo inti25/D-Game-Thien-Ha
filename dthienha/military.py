@@ -36,6 +36,63 @@ from .catalog import (
 from .gateway import DThienHaGateway, GatewayError
 
 
+MAX_SAFE_INJURED_TS = 10**15
+
+
+def parse_officer_injury(officer: Optional[dict[str, Any]]) -> tuple[bool, bool, Optional[int]]:
+    """Phân tích trường `injured` trên bản ghi `state.officers[]` từ server.
+
+    Trả về `(is_wounded, is_healing, healing_until_ms)`.
+    - `injured` falsy (`None`/`0`/`False`/`""`) -> khỏe mạnh.
+    - `0 < injured < 10**15` -> trọng thương & đang chữa trị đến epoch ms `injured`.
+    - `injured >= 10**15` (vd `Number.MAX_SAFE_INTEGER`) hoặc `True` -> trọng thương, chưa chữa trị.
+    """
+    if not isinstance(officer, dict):
+        return False, False, None
+    raw = officer.get("injured")
+    if raw is None or raw is False or raw == "" or raw == 0:
+        return False, False, None
+    if raw is True:
+        return True, False, None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return True, False, None
+    if val <= 0:
+        return False, False, None
+    if val < MAX_SAFE_INJURED_TS:
+        return True, True, val
+    return True, False, None
+
+
+def resolve_officer_status(
+    officer: dict[str, Any],
+    services: dict[str, Any],
+    assigned_role: str = "",
+) -> tuple[str, str]:
+    """Ánh xạ trạng thái tướng theo thứ tự ưu tiên của hàm `o2()` trong `play-UDOGVGUW.js`."""
+    wounded, healing, _ = parse_officer_injury(officer)
+    if wounded:
+        return ("healing", "Đang chữa trị") if healing else ("wounded", "Trọng thương")
+    oid = str(officer.get("id") or "")
+    if officer.get("arena"):
+        return ("arena", "Lôi đài")
+    if officer.get("trading"):
+        return ("trading", "Đang giao dịch")
+    if oid and str(services.get("governor") or "") == oid:
+        return ("governor", "Thái thú")
+    candidate = services.get("candidate")
+    if isinstance(candidate, dict) and candidate.get("state") == "inviting" and oid and str(candidate.get("candidate") or "") == oid:
+        return ("inviting", "Đang chiêu hiền")
+    if assigned_role == "officer":
+        return ("commander", "Chỉ huy đội quân")
+    if officer.get("assignedAdvisor") or assigned_role == "advisor":
+        return ("advisor", "Mưu sĩ của đội quân")
+    if officer.get("idle") is True or ("idle" not in officer and not officer.get("unavailable")):
+        return ("idle", "Nhàn rỗi")
+    return ("busy", "Đang làm nhiệm vụ")
+
+
 def _best_barracks_copy(city: dict[str, Any]) -> int:
     bars = sorted(
         [b for b in (city.get("buildings") or []) if b.get("type") == "barracks" and int(b.get("level") or 0) > 0],
@@ -494,35 +551,86 @@ def summarize_military_state(state: dict[str, Any]) -> dict[str, Any]:
         if gid and p.get("label"):
             gear_labels[gid] = str(p["label"])
 
+    state_officers_by_id: dict[str, dict[str, Any]] = {}
+    state_officers_by_title: dict[str, dict[str, Any]] = {}
+    raw_state_officers = [o for o in (state.get("officers") or []) if isinstance(o, dict)]
+    for so in raw_state_officers:
+        so_id = str(so.get("id") or "")
+        if so_id:
+            state_officers_by_id[so_id] = so
+        so_title = str(so.get("title") or "").strip()
+        if so_title:
+            state_officers_by_title[so_title] = so
+
     assigned_officer_to_army: dict[str, str] = {}
+    assigned_role_by_officer: dict[str, str] = {}
     for a in raw_armies:
         aid = str(a.get("id") or "")
         if a.get("officer"):
-            assigned_officer_to_army[str(a["officer"])] = aid
+            oid_a = str(a["officer"])
+            assigned_officer_to_army[oid_a] = aid
+            assigned_role_by_officer[oid_a] = "officer"
         if a.get("advisor"):
-            assigned_officer_to_army[str(a["advisor"])] = aid
+            adv_a = str(a["advisor"])
+            assigned_officer_to_army[adv_a] = aid
+            assigned_role_by_officer.setdefault(adv_a, "advisor")
+
+    def _build_officer_entry(o: dict[str, Any], matched: Optional[dict[str, Any]]) -> dict[str, Any]:
+        merged = {**(matched or {}), **o}
+        if matched is not None and "injured" in matched:
+            merged["injured"] = matched.get("injured")
+        if matched is not None and "idle" in matched and "idle" not in o:
+            merged["idle"] = matched.get("idle")
+        if matched is not None and "arena" in matched and "arena" not in o:
+            merged["arena"] = matched.get("arena")
+        if matched is not None and "trading" in matched and "trading" not in o:
+            merged["trading"] = matched.get("trading")
+        if matched is not None and "assignedAdvisor" in matched and "assignedAdvisor" not in o:
+            merged["assignedAdvisor"] = matched.get("assignedAdvisor")
+        oid = str(merged.get("id") or "")
+        lv = max(1, int(merged.get("level") or 1))
+        kind = str(merged.get("kind") or "")
+        cap = calc_officer_capacity(lv, leadership_tech) if kind == "Võ" else 0
+        is_wounded, is_healing, healing_until = parse_officer_injury(merged)
+        st_code, st_label = resolve_officer_status(
+            merged,
+            services,
+            assigned_role=assigned_role_by_officer.get(oid, ""),
+        )
+        return {
+            "id": oid,
+            "title": str(merged.get("title") or oid),
+            "kind": kind,
+            "quality": int(merged.get("quality") or 0),
+            "level": lv,
+            "leadership": int(merged.get("leadership") or merged.get("c") or 0),
+            "might": int(merged.get("might") or merged.get("a") or 0),
+            "agility": int(merged.get("agility") or merged.get("b") or 0),
+            "capacity": cap,
+            "injured": merged.get("injured"),
+            "wounded": is_wounded,
+            "healing": is_healing,
+            "healing_until": healing_until,
+            "status": st_code,
+            "status_label": st_label,
+            "unavailable": bool(o.get("unavailable") or is_wounded),
+            "assigned_army_id": assigned_officer_to_army.get(oid, ""),
+        }
 
     officers_out: list[dict[str, Any]] = []
+    seen_officer_ids: set[str] = set()
     for o in raw_officers:
         oid = str(o.get("id") or "")
-        lv = max(1, int(o.get("level") or 1))
-        kind = str(o.get("kind") or "")
-        cap = calc_officer_capacity(lv, leadership_tech) if kind == "Võ" else 0
-        officers_out.append(
-            {
-                "id": oid,
-                "title": str(o.get("title") or oid),
-                "kind": kind,
-                "quality": int(o.get("quality") or 0),
-                "level": lv,
-                "leadership": int(o.get("leadership") or o.get("c") or 0),
-                "might": int(o.get("might") or o.get("a") or 0),
-                "agility": int(o.get("agility") or o.get("b") or 0),
-                "capacity": cap,
-                "unavailable": bool(o.get("unavailable")),
-                "assigned_army_id": assigned_officer_to_army.get(oid, ""),
-            }
-        )
+        title = str(o.get("title") or "").strip()
+        matched = state_officers_by_id.get(oid) or state_officers_by_title.get(title)
+        if oid:
+            seen_officer_ids.add(oid)
+        officers_out.append(_build_officer_entry(o, matched))
+    for so in raw_state_officers:
+        so_id = str(so.get("id") or "")
+        if so_id and so_id not in seen_officer_ids:
+            seen_officer_ids.add(so_id)
+            officers_out.append(_build_officer_entry(so, so))
 
     recruits_out: list[dict[str, Any]] = []
     for r in military.get("recruits") or []:
@@ -581,8 +689,28 @@ def summarize_military_state(state: dict[str, Any]) -> dict[str, Any]:
                 worn = [gear_labels.get(gid, gid) for gid in slots if gid]
                 if worn:
                     gear_summary_parts.append(f"{TROOP_KINDS.get(kind, kind)}: {', '.join(worn)}")
+        cmd_id = str(a.get("officer") or (a.get("marshal") or {}).get("id") or "")
+        cmd_title = str(a.get("officerTitle") or "").strip()
+        cmd_off = state_officers_by_id.get(cmd_id) or state_officers_by_title.get(cmd_title)
+        cmd_wounded, cmd_healing, cmd_healing_until = parse_officer_injury(cmd_off)
+
+        adv_id = str(a.get("advisor") or "")
+        adv_title = str(a.get("advisorTitle") or "").strip()
+        adv_off = state_officers_by_id.get(adv_id) or state_officers_by_title.get(adv_title)
+        adv_wounded, adv_healing, adv_healing_until = parse_officer_injury(adv_off)
+
+        is_wounded = bool(a.get("wounded") or cmd_wounded or adv_wounded)
+        if cmd_wounded:
+            is_healing, healing_until = cmd_healing, cmd_healing_until
+        elif adv_wounded:
+            is_healing, healing_until = adv_healing, adv_healing_until
+        else:
+            is_healing, healing_until = False, None
+
         edit_locked = is_army_locked_for_edit(a, jobs)
-        equip_locked = is_army_locked_for_equip(a)
+        equip_locked = True if is_wounded else is_army_locked_for_equip(a)
+        transfer_eligible = False if is_wounded else is_army_eligible_for_transfer(a)
+        ready = False if is_wounded else is_army_combat_ready(a)
         armies_out.append(
             {
                 "id": aid,
@@ -597,7 +725,9 @@ def summarize_military_state(state: dict[str, Any]) -> dict[str, Any]:
                 "morale": round(float(a.get("morale") or 0)),
                 "status": str(a.get("status") or ""),
                 "stationed": bool(a.get("stationed", True)),
-                "wounded": bool(a.get("wounded")),
+                "wounded": is_wounded,
+                "healing": is_healing,
+                "healing_until": healing_until,
                 "missingCore": bool(a.get("missingCore")),
                 "trainingUntil": a.get("trainingUntil"),
                 "defaultFormation": str(a.get("defaultFormation") or "truy"),
@@ -608,10 +738,10 @@ def summarize_military_state(state: dict[str, Any]) -> dict[str, Any]:
                 "groups": groups_out,
                 "gear_by_kind": gear_by_kind,
                 "gear_summary": " | ".join(gear_summary_parts),
-                "ready": is_army_combat_ready(a),
+                "ready": ready,
                 "edit_locked": edit_locked,
                 "equip_locked": equip_locked,
-                "transfer_eligible": is_army_eligible_for_transfer(a),
+                "transfer_eligible": transfer_eligible,
             }
         )
 

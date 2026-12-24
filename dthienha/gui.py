@@ -3,6 +3,7 @@
 import json
 import shutil
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Mapping, Optional
@@ -2365,15 +2366,20 @@ class DThienHaApp(tk.Tk):
             )
         else:
             self.lbl_tp_mil_info.config(text="")
+        def _format_army_status(a: dict) -> str:
+            if a.get("wounded"):
+                if a.get("healing") and a.get("healing_until"):
+                    eta = time.strftime("%d/%m %H:%M", time.localtime(int(a["healing_until"]) / 1000.0))
+                    return f"Đang chữa đến {eta}"
+                return "Trọng thương"
+            if a.get("missingCore"):
+                return "Thiếu Lõi xa"
+            return "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
+
         short_map = {"infantry": "Bộ", "archery": "Cung", "cavalry": "Kỵ", "siege": "Xa"}
         for a in tp_armies:
             aid = str(a.get("id") or "")
-            if a.get("wounded"):
-                status = "Trọng thương"
-            elif a.get("missingCore"):
-                status = "Thiếu Lõi xa"
-            else:
-                status = "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
+            status = _format_army_status(a)
             adv = a.get("advisorTitle")
             title_txt = f"{a.get('officerTitle') or aid}" + (f" / {adv}" if adv else "")
             cap = int(a.get("capacity") or 0)
@@ -2398,7 +2404,7 @@ class DThienHaApp(tk.Tk):
             )
         for a in st.get("armies") or []:
             aid = str(a.get("id") or "")
-            status = "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
+            status = _format_army_status(a)
             self.ov_armies_tree.insert(
                 "",
                 "end",

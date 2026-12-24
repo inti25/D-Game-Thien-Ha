@@ -54,6 +54,7 @@ from ..gateway import DThienHaGateway, GatewayError, SessionExpiredError
 from ..military import (
     army_counts_by_kind,
     balance_selected_squads,
+    parse_officer_injury,
     refill_selected_squads,
     scale_counts_proportionally,
 )
@@ -553,14 +554,58 @@ def build_man_launch_option(
 
 
 def _is_officer_healing(officer: dict[str, Any]) -> bool:
-    raw = officer.get("injured")
-    if raw is None or isinstance(raw, bool):
-        return False
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return False
-    return 0 < val < _MAX_SAFE_INJURED_TS
+    return parse_officer_injury(officer)[1]
+
+
+def _find_wounded_refs(
+    items: list[dict[str, Any]],
+    state: dict[str, Any],
+    *,
+    is_garrison: bool = False,
+) -> tuple[list[tuple[str, str]], set[str]]:
+    """Thu thập `(officer_id, title)` của Võ tướng/Mưu sĩ trọng thương và tập `army_id` bị ảnh hưởng."""
+    officers_by_id: dict[str, dict[str, Any]] = {}
+    officers_by_title: dict[str, dict[str, Any]] = {}
+    for o in state.get("officers") or []:
+        if not isinstance(o, dict):
+            continue
+        oid = str(o.get("id") or "")
+        if oid:
+            officers_by_id[oid] = o
+        otitle = str(o.get("title") or "").strip()
+        if otitle:
+            officers_by_title[otitle] = o
+
+    wounded_refs: list[tuple[str, str]] = []
+    wounded_army_ids: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("army") or "") if is_garrison else str(item.get("id") or "")
+        marshal = item.get("marshal") if isinstance(item.get("marshal"), dict) else {}
+        if is_garrison:
+            cmd_id = str(item.get("commanderId") or marshal.get("id") or "")
+            cmd_title = str(item.get("commander") or item.get("army") or "")
+        else:
+            cmd_id = str(item.get("officer") or marshal.get("id") or "")
+            cmd_title = str(item.get("officerTitle") or item.get("id") or "")
+        adv_id = str(item.get("advisor") or "")
+        adv_title = str(item.get("advisorTitle") or "").strip()
+
+        cmd_off = officers_by_id.get(cmd_id) or officers_by_title.get(cmd_title.strip())
+        adv_off = officers_by_id.get(adv_id) or officers_by_title.get(adv_title)
+        cmd_wounded = parse_officer_injury(cmd_off)[0]
+        adv_wounded = parse_officer_injury(adv_off)[0]
+
+        if item.get("wounded") or cmd_wounded:
+            wounded_refs.append((cmd_id, cmd_title))
+            if aid:
+                wounded_army_ids.add(aid)
+        if adv_wounded:
+            wounded_refs.append((adv_id, adv_title or adv_id))
+            if aid:
+                wounded_army_ids.add(aid)
+    return wounded_refs, wounded_army_ids
 
 
 def _heal_wounded_officers_free(
@@ -1240,15 +1285,11 @@ class BinhManTask:
             return "missing_armies"
 
         # Trọng thương: luôn tự chữa thường 24h miễn phí
-        wounded_refs = [
-            (str(a.get("officer") or ""), str(a.get("officerTitle") or a.get("id") or ""))
-            for a in selected
-            if a.get("wounded")
-        ]
+        wounded_refs, wounded_army_ids = _find_wounded_refs(selected, state, is_garrison=False)
         if self._handle_wounded_armies(state, bid, label, wounded_refs, cfg.skip_wounded):
             return "waiting_wounded"
-        if wounded_refs:
-            selected = [a for a in selected if not a.get("wounded")]
+        if wounded_army_ids:
+            selected = [a for a in selected if str(a.get("id") or "") not in wounded_army_ids]
             if not selected:
                 self._update_wait(60.0)
                 return "waiting_wounded"
@@ -1425,22 +1466,20 @@ class BinhManTask:
             return block_status
 
         # Xác định các đội đang ở Thành quản quân (không có mặt trong garrisons của trại nào)
+        fetched_city_state: Optional[dict[str, Any]] = None
         at_home_ids = [aid for aid in selected_ids if aid not in g_by_army]
         if at_home_ids:
             city_state = self.gateway.get_state(city_id=from_city)
+            fetched_city_state = city_state
             city_armies = ((city_state.get("services") or {}).get("military") or {}).get("armies") or []
             c_by_id = {str(a.get("id") or ""): a for a in city_armies if isinstance(a, dict)}
             home_objs = [c_by_id[aid] for aid in at_home_ids if aid in c_by_id]
-            wounded_refs = [
-                (str(a.get("officer") or ""), str(a.get("officerTitle") or a.get("id") or ""))
-                for a in home_objs
-                if a.get("wounded")
-            ]
+            wounded_refs, wounded_army_ids = _find_wounded_refs(home_objs, city_state, is_garrison=False)
             if self._handle_wounded_armies(city_state, from_city, label, wounded_refs, cfg.skip_wounded):
                 return "waiting_wounded"
-            if wounded_refs:
-                at_home_ids = [aid for aid in at_home_ids if aid in c_by_id and not c_by_id[aid].get("wounded")]
-                selected_ids = [aid for aid in selected_ids if aid not in c_by_id or not c_by_id[aid].get("wounded")]
+            if wounded_army_ids:
+                at_home_ids = [aid for aid in at_home_ids if aid not in wounded_army_ids]
+                selected_ids = [aid for aid in selected_ids if aid not in wounded_army_ids]
 
             if at_home_ids:
                 if cfg.auto_refill:
@@ -1499,16 +1538,22 @@ class BinhManTask:
             self._update_wait(20.0)
             return "no_squad_at_camp"
 
-        # Kiểm tra trọng thương tại trại -> chữa thường 24h miễn phí
-        wounded_camp_refs = [
-            (str(g.get("commanderId") or ""), str(g.get("commander") or g.get("army") or ""))
-            for g in camp_rows
-            if g.get("wounded")
-        ]
-        if self._handle_wounded_armies(main_state, from_city, label, wounded_camp_refs, cfg.skip_wounded):
+        # Kiểm tra trọng thương tại trại -> chữa thường 24h miễn phí (đọc từ đúng state của thành sở hữu)
+        main_cid = str((main_state.get("city") or {}).get("id") or "")
+        if from_city == main_cid:
+            owner_state = main_state
+        elif fetched_city_state is not None:
+            owner_state = fetched_city_state
+        elif any(g.get("wounded") for g in camp_rows):
+            owner_state = self.gateway.get_state(city_id=from_city)
+        else:
+            owner_state = main_state
+
+        wounded_camp_refs, wounded_camp_ids = _find_wounded_refs(camp_rows, owner_state, is_garrison=True)
+        if self._handle_wounded_armies(owner_state, from_city, label, wounded_camp_refs, cfg.skip_wounded):
             return "waiting_wounded"
-        if wounded_camp_refs:
-            camp_rows = [g for g in camp_rows if not g.get("wounded")]
+        if wounded_camp_ids:
+            camp_rows = [g for g in camp_rows if str(g.get("army") or "") not in wounded_camp_ids]
             selected_ids = [str(g.get("army") or "") for g in camp_rows]
             if not camp_rows:
                 self._update_wait(60.0)

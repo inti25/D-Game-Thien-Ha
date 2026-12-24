@@ -906,3 +906,106 @@ def test_cli_army_apply_shared_and_thao_phat_refill_mode(monkeypatch, tmp_path, 
     save_calls_tp = [c for c in gw.calls if c[0] == "save-army"]
     assert len(save_calls_tp) == 1
     assert dict(json.loads(save_calls_tp[0][2])[2]) == {"infantry": 800, "cavalry": 400, "archery": 400}
+
+
+def test_summarize_military_state_reads_wounded_and_healing_from_state_officers():
+    healing_ts = 1766642400000
+    state = {
+        "city": {"id": "c1", "title": "Châu", "available": 1000, "buildings": [{"type": "barracks", "copy": 1, "level": 10}]},
+        "resources": {"gold": 50000},
+        "officers": [
+            {"id": "vo1", "title": "Quan Vũ", "kind": "Võ", "level": 50, "injured": 9007199254740991, "idle": False},
+            {"id": "vo2", "title": "Trương Phi", "kind": "Võ", "level": 45, "injured": healing_ts, "idle": False},
+            {"id": "vo3", "title": "Triệu Vân", "kind": "Võ", "level": 48, "injured": None, "idle": True},
+        ],
+        "services": {
+            "technology": {"leadership": 5},
+            "military": {
+                "armyLimit": 5,
+                "jobs": [],
+                "recruits": [],
+                "officers": [
+                    {"id": "vo1", "title": "Quan Vũ", "kind": "Võ", "quality": 5, "level": 50, "unavailable": False},
+                    {"id": "vo2", "title": "Trương Phi", "kind": "Võ", "quality": 5, "level": 45, "unavailable": False},
+                    {"id": "vo3", "title": "Triệu Vân", "kind": "Võ", "quality": 5, "level": 48, "unavailable": False},
+                ],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officer": "vo1",
+                        "officerTitle": "Quan Vũ",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 500,
+                        "load": 500,
+                        "capacity": 2000,
+                        "morale": 100,
+                        "wounded": False,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 500, "gear": [None, None, None]}],
+                    },
+                    {
+                        "id": "a2",
+                        "officer": "vo2",
+                        "officerTitle": "Trương Phi",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 500,
+                        "load": 500,
+                        "capacity": 2000,
+                        "morale": 100,
+                        "wounded": True,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 500, "gear": [None, None, None]}],
+                    },
+                    {
+                        "id": "a3",
+                        "officer": "vo3",
+                        "officerTitle": "Triệu Vân",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 500,
+                        "load": 500,
+                        "capacity": 2000,
+                        "morale": 100,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 500, "gear": [None, None, None]}],
+                    },
+                ],
+            },
+        },
+    }
+    mil = summarize_military_state(state)
+    off_by_id = {o["id"]: o for o in mil["officers"]}
+    assert off_by_id["vo1"]["unavailable"] is True
+    assert off_by_id["vo1"]["wounded"] is True
+    assert off_by_id["vo1"]["healing"] is False
+    assert off_by_id["vo1"]["healing_until"] is None
+    assert off_by_id["vo1"]["status"] == "wounded"
+    assert off_by_id["vo1"]["status_label"] == "Trọng thương"
+
+    assert off_by_id["vo2"]["unavailable"] is True
+    assert off_by_id["vo2"]["wounded"] is True
+    assert off_by_id["vo2"]["healing"] is True
+    assert off_by_id["vo2"]["healing_until"] == healing_ts
+    assert off_by_id["vo2"]["status"] == "healing"
+    assert off_by_id["vo2"]["status_label"] == "Đang chữa trị"
+
+    assert off_by_id["vo3"]["unavailable"] is False
+    assert off_by_id["vo3"]["wounded"] is False
+    assert off_by_id["vo3"]["healing"] is False
+    assert off_by_id["vo3"]["healing_until"] is None
+
+    army_by_id = {a["id"]: a for a in mil["armies"]}
+    assert army_by_id["a1"]["wounded"] is True
+    assert army_by_id["a1"]["healing"] is False
+    assert army_by_id["a1"]["healing_until"] is None
+    assert army_by_id["a1"]["ready"] is False
+    assert army_by_id["a1"]["equip_locked"] is True
+    assert army_by_id["a1"]["transfer_eligible"] is False
+
+    assert army_by_id["a2"]["wounded"] is True
+    assert army_by_id["a2"]["healing"] is True
+    assert army_by_id["a2"]["healing_until"] == healing_ts
+    assert army_by_id["a2"]["ready"] is False
+
+    assert army_by_id["a3"]["wounded"] is False
+    assert army_by_id["a3"]["healing"] is False
+    assert army_by_id["a3"]["ready"] is True

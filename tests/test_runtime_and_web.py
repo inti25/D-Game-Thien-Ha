@@ -1237,3 +1237,129 @@ def test_manual_apply_shared_balances_first_when_auto_balance_enabled(tmp_path):
     assert [c[0] for c in gw.calls] == ["save-army"]
     assert gw.calls[0][1] == "a2"
     assert body3["refilled"][0]["added"] == {"infantry": 60}
+
+
+def test_wounded_and_healing_status_in_state_binhman_and_web_ui(tmp_path):
+    from pathlib import Path
+
+    healing_ts = 1766642400000
+    garrisons = [
+        {
+            "camp": "op1",
+            "city": "c_sub",
+            "cityTitle": "Thành phụ",
+            "army": "a_sub",
+            "commanderId": "off_sub",
+            "commander": "Triệu Vân",
+            "units": 3000,
+            "morale": 80,
+            "wounded": True,
+            "fighting": False,
+        }
+    ]
+    main_state = {
+        "world": {"clock": {"now": 1000000}},
+        "city": {"id": "c_main", "title": "Thành chính", "level": 2, "main": True, "x": 100, "y": 100, "buildings": []},
+        "colonies": {
+            "main": {"id": "c_main", "title": "Thành chính", "level": 2, "x": 100, "y": 100},
+            "cities": [{"id": "c_sub", "title": "Thành phụ", "level": 1, "x": 120, "y": 120}],
+        },
+        "resources": {"grain": 1000, "wood": 1000, "stone": 1000, "iron": 1000, "gold": 1000},
+        "officers": [
+            {"id": "off_main", "title": "Quan Vũ", "kind": "Võ", "level": 50, "injured": 9007199254740991},
+        ],
+        "services": {
+            "technology": {"leadership": 5},
+            "missions": {"camps": {}, "manCollection": []},
+            "military": {
+                "armyLimit": 5,
+                "jobs": [],
+                "recruits": [],
+                "officers": [{"id": "off_main", "title": "Quan Vũ", "kind": "Võ", "level": 50, "unavailable": False}],
+                "armies": [
+                    {
+                        "id": "a_main",
+                        "officer": "off_main",
+                        "officerTitle": "Quan Vũ",
+                        "status": "idle",
+                        "stationed": True,
+                        "units": 1000,
+                        "morale": 90,
+                        "wounded": False,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 1000, "gear": [None, None, None]}],
+                    }
+                ],
+            },
+        },
+        "outposts": {
+            "items": [
+                {"id": "op1", "title": "Trại 1", "x": 200, "y": 200, "ready": True, "stock": {"grain": 50000}, "buildings": {"hall": 5}}
+            ]
+        },
+        "garrisons": garrisons,
+    }
+    sub_state = {
+        **main_state,
+        "city": {"id": "c_sub", "title": "Thành phụ", "level": 1, "main": False, "x": 120, "y": 120, "buildings": []},
+        "officers": [
+            {"id": "off_sub", "title": "Triệu Vân", "kind": "Võ", "level": 48, "injured": healing_ts},
+        ],
+        "services": {
+            **main_state["services"],
+            "military": {
+                "armyLimit": 5,
+                "jobs": [],
+                "recruits": [],
+                "officers": [{"id": "off_sub", "title": "Triệu Vân", "kind": "Võ", "level": 48, "unavailable": False}],
+                "armies": [
+                    {
+                        "id": "a_sub",
+                        "officer": "off_sub",
+                        "officerTitle": "Triệu Vân",
+                        "status": "idle",
+                        "stationed": False,
+                        "units": 3000,
+                        "morale": 80,
+                        "wounded": False,
+                        "groups": [{"unit": "infantry_1", "kind": "infantry", "count": 3000, "gear": [None, None, None]}],
+                    }
+                ],
+            },
+        },
+    }
+
+    class _FakeGw:
+        def get_state(self, city_id=None, full_sync=False):
+            return sub_state if city_id == "c_sub" else main_state
+
+        def get_festival(self):
+            return {"phase": "inactive", "hunt": {"daily": 0, "cap": 0}, "counters": []}
+
+    mgr = runtime.WorkspaceManager(base_dir=tmp_path)
+    sess = mgr.upsert_account("quilia", "S1")
+    sess.gateway = _FakeGw()
+    sess.logged_in = True
+
+    st = sess.summarize_state()
+    assert st["armies"][0]["wounded"] is True
+    assert st["armies"][0]["healing"] is False
+    assert st["armies"][0]["ready"] is False
+    assert st["military"]["officers"][0]["wounded"] is True
+    assert st["military"]["officers"][0]["status"] == "wounded"
+
+    bm = sess.inspect_binh_man()
+    assert bm["armies_by_city"]["c_main"][0]["wounded"] is True
+    assert bm["armies_by_city"]["c_main"][0]["ready"] is False
+    assert bm["armies_by_city"]["c_sub"][0]["wounded"] is True
+    assert bm["armies_by_city"]["c_sub"][0]["healing"] is True
+    assert bm["armies_by_city"]["c_sub"][0]["healing_until"] == healing_ts
+    g0 = bm["outposts"][0]["garrisons"][0]
+    assert g0["wounded"] is True
+    assert g0["healing"] is True
+    assert g0["healing_until"] == healing_ts
+
+    app_js = Path("dthienha/web/static/app.js").read_text(encoding="utf-8")
+    assert "function formatArmyStatus(" in app_js
+    assert "formatArmyStatus(a)" in app_js
+    # Overview tab must use formatArmyStatus(a) instead of raw status
+    assert '<td>${esc(formatArmyStatus(a))}</td>' in app_js

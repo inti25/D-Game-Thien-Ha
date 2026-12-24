@@ -197,6 +197,23 @@ function fmtNum(n) {
   return Number(n || 0).toLocaleString("vi-VN");
 }
 
+function formatArmyStatus(a) {
+  if (!a) return "Bận";
+  if (a.wounded) {
+    if (a.healing && a.healing_until) {
+      const dt = new Date(Number(a.healing_until));
+      if (!Number.isNaN(dt.getTime())) {
+        const pad = (v) => String(v).padStart(2, "0");
+        return `Đang chữa đến ${pad(dt.getDate())}/${pad(dt.getMonth() + 1)} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+      }
+    }
+    return "Trọng thương";
+  }
+  if (a.missingCore) return "Thiếu Lõi xa";
+  if (a.ready) return "Sẵn sàng";
+  return a.status || "Bận";
+}
+
 function showToast(msg, kind = "info") {
   const stack = $("toast-stack");
   if (!stack) return;
@@ -2718,13 +2735,7 @@ function renderThaoPhatTab(root) {
                 ? armies
                     .map((a) => {
                       const advTxt = a.advisorTitle ? `<br><small class="hint" style="margin:0;">Mưu sĩ: ${esc(a.advisorTitle)}</small>` : "";
-                      const stTxt = a.wounded
-                        ? "Trọng thương"
-                        : a.missingCore
-                          ? "Thiếu Lõi xa"
-                          : a.ready
-                            ? "Sẵn sàng"
-                            : esc(a.status || "Bận");
+                      const stTxt = esc(formatArmyStatus(a));
                       const loadTxt = a.capacity ? `${fmtNum(a.load)}/${fmtNum(a.capacity)}` : fmtNum(a.units);
                       const editDis = a.edit_locked ? "disabled" : "";
                       const eqDis = a.equip_locked ? "disabled" : "";
@@ -3100,7 +3111,7 @@ function renderBinhManTab(root) {
       ? availArmies
           .map((a) => {
             const checked = (selCfg.army_ids || []).includes(a.id) ? "checked" : "";
-            const st = a.wounded ? " [Trọng thương]" : a.ready ? "" : ` [${a.status || "Bận"}]`;
+            const st = a.wounded || !a.ready ? ` [${formatArmyStatus(a)}]` : "";
             return `<label style="min-width:210px;">
               <input type="checkbox" data-bm-army="${esc(a.id)}" ${checked}>
               ${esc(a.officerTitle)} · ${fmtNum(a.units)} quân · SK ${a.morale}${esc(st)}
@@ -4151,7 +4162,7 @@ function renderOverviewTab(root) {
               (s.armies || []).length
                 ? s.armies
                     .map(
-                      (a) => `<tr><td>${esc(a.officerTitle || a.id)}</td><td class="num">${fmtNum(a.units)}</td><td class="center">${a.morale}</td><td>${a.ready ? "Sẵn sàng" : esc(a.status || "Bận")}</td></tr>`,
+                      (a) => `<tr><td>${esc(a.officerTitle || a.id)}</td><td class="num">${fmtNum(a.units)}</td><td class="center">${a.morale}</td><td>${esc(formatArmyStatus(a))}</td></tr>`,
                     )
                     .join("")
                 : `<tr><td colspan="4" class="hint" style="text-align:center;">Chưa có đội quân nào.</td></tr>`
