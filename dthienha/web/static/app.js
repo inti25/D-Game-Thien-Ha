@@ -1983,6 +1983,16 @@ function getTpCityState() {
   return state.currentState || null;
 }
 
+function getMilitaryCityState(cityIdOverride = null) {
+  if (cityIdOverride) {
+    return (
+      state.stateByCity[cityIdOverride] ||
+      (state.currentState?.city?.id === cityIdOverride ? state.currentState : null)
+    );
+  }
+  return getTpCityState();
+}
+
 function formatTroopTarget(targetObj) {
   if (!targetObj) return "—";
   const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
@@ -2084,14 +2094,14 @@ function applyMilitaryResponseState(res) {
   }
 }
 
-async function loadMilitaryCityState(cityId) {
+async function loadMilitaryCityState(cityId, { render = true } = {}) {
   if (!state.currentKey) return null;
   const qs = cityId ? `?city_id=${encodeURIComponent(cityId)}` : "";
   try {
     const s = await api(`/api/accounts/${encKey(state.currentKey)}/state${qs}`);
     state.currentState = s;
     if (s.city?.id) state.stateByCity[s.city.id] = s;
-    renderActiveTab();
+    if (render) renderActiveTab();
     return s;
   } catch (err) {
     showToast(`Không tải được quân đội: ${err.message}`, "error");
@@ -2099,15 +2109,16 @@ async function loadMilitaryCityState(cityId) {
   }
 }
 
-function openSaveArmyModal(existingArmy = null) {
-  const cs = getTpCityState();
+function openSaveArmyModal(existingArmy = null, opts = {}) {
+  const isBm = opts.source === "binhman";
+  const cs = getMilitaryCityState(opts.cityId || null);
   const mil = cs?.military;
   if (!mil) {
     showToast('Vui lòng bấm "Tải quân" trước khi biên chế đội quân.', "error");
     return;
   }
   const tp = state.profile?.thao_phat || {};
-  const cityId = tp.city_id || cs?.city?.id || "";
+  const cityId = opts.cityId || tp.city_id || cs?.city?.id || "";
   const isEdit = !!existingArmy;
   const order = state.catalogs.troop_order || ["infantry", "archery", "cavalry", "siege"];
   const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
@@ -2179,9 +2190,9 @@ function openSaveArmyModal(existingArmy = null) {
       <div class="field"><label>Rút khi còn ≤</label><select id="mil-sa-ret">${retOptsHtml}</select></div>
       <div class="field" id="mil-sa-plan-wrap"><label>Mưu kế mặc định</label><select id="mil-sa-plan">${optsHtml(plans, existingArmy?.defaultPlan || "")}</select></div>
     </div>
-    <div class="form-row" style="margin:6px 0 0;">
-      <label><input id="mil-sa-upd-target" type="checkbox" checked> Cập nhật làm Định mức Biên chế</label>
-      <label><input id="mil-sa-auto-sel" type="checkbox" ${!isEdit ? "checked" : ""}> Tick chọn xuất kích Thảo phạt</label>
+    <div class="form-row" style="margin:6px 0 0;${isBm ? "display:none;" : ""}">
+      <label><input id="mil-sa-upd-target" type="checkbox" ${isBm ? "" : "checked"}> Cập nhật làm Định mức Biên chế</label>
+      <label><input id="mil-sa-auto-sel" type="checkbox" ${!isEdit && !isBm ? "checked" : ""}> Tick chọn xuất kích Thảo phạt</label>
     </div>
     <p id="mil-sa-err" class="hint" style="color:#f87171;margin:6px 0 0;"></p>
   `;
@@ -2278,14 +2289,15 @@ function openSaveArmyModal(existingArmy = null) {
           default_tactic: $("mil-sa-tac").value,
           retreat_below: Number($("mil-sa-ret").value || 0),
           default_plan: $("mil-sa-plan").value || "",
-          update_target: $("mil-sa-upd-target").checked,
-          auto_select: $("mil-sa-auto-sel").checked,
+          update_target: isBm ? false : $("mil-sa-upd-target").checked,
+          auto_select: isBm ? false : $("mil-sa-auto-sel").checked,
         }),
       });
       applyMilitaryResponseState(res);
       closeMilitaryModal();
       showToast(isEdit ? "Đã lưu biên chế đội quân." : "Đã lập đội quân mới.", "success");
-      renderActiveTab();
+      if (opts.onAfter) await opts.onAfter(res);
+      else renderActiveTab();
     } catch (err) {
       $("mil-sa-err").textContent = err.message;
       $("btn-mil-sa-submit").disabled = false;
@@ -2294,11 +2306,11 @@ function openSaveArmyModal(existingArmy = null) {
   refreshCalc();
 }
 
-function openEquipArmyModal(army) {
-  const cs = getTpCityState();
+function openEquipArmyModal(army, opts = {}) {
+  const cs = getMilitaryCityState(opts.cityId || null);
   const mil = cs?.military;
   if (!mil) return;
-  const cityId = state.profile?.thao_phat?.city_id || cs?.city?.id || "";
+  const cityId = opts.cityId || state.profile?.thao_phat?.city_id || cs?.city?.id || "";
   const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
   const mainGearTypes = state.catalogs.troop_main_gear_type || { infantry: "armor", archery: "weapon", cavalry: "mount", siege: "core" };
   const pieces = mil.gear_pieces || [];
@@ -2411,7 +2423,8 @@ function openEquipArmyModal(army) {
       applyMilitaryResponseState(res);
       closeMilitaryModal();
       showToast("Đã cập nhật Quân giới cho đội quân.", "success");
-      renderActiveTab();
+      if (opts.onAfter) await opts.onAfter(res);
+      else renderActiveTab();
     } catch (err) {
       $("mil-eq-err").textContent = err.message;
       $("btn-mil-eq-save").disabled = false;
@@ -2419,14 +2432,14 @@ function openEquipArmyModal(army) {
   };
 }
 
-function openRecruitModal() {
-  const cs = getTpCityState();
+function openRecruitModal(opts = {}) {
+  const cs = getMilitaryCityState(opts.cityId || null);
   const mil = cs?.military;
   if (!mil) {
     showToast('Vui lòng bấm "Tải quân" trước khi chiêu binh.', "error");
     return;
   }
-  const cityId = state.profile?.thao_phat?.city_id || cs?.city?.id || "";
+  const cityId = opts.cityId || state.profile?.thao_phat?.city_id || cs?.city?.id || "";
   const units = mil.recruitable_units || [];
   if (!units.length) {
     showToast("Không tìm thấy dữ liệu đơn vị chiêu binh.", "error");
@@ -2502,7 +2515,8 @@ function openRecruitModal() {
       applyMilitaryResponseState(res);
       closeMilitaryModal();
       showToast(`Đã chiêu binh ${fmtNum(res.quantity)} quân.`, "success");
-      renderActiveTab();
+      if (opts.onAfter) await opts.onAfter(res);
+      else renderActiveTab();
     } catch (err) {
       $("mil-rc-err").textContent = err.message;
       $("btn-mil-rc-submit").disabled = false;
@@ -2511,10 +2525,10 @@ function openRecruitModal() {
   updateQuote();
 }
 
-function openTransferModal(fromArmy) {
-  const cs = getTpCityState();
+function openTransferModal(fromArmy, opts = {}) {
+  const cs = getMilitaryCityState(opts.cityId || null);
   const armies = cs?.armies || [];
-  const cityId = state.profile?.thao_phat?.city_id || cs?.city?.id || "";
+  const cityId = opts.cityId || state.profile?.thao_phat?.city_id || cs?.city?.id || "";
   const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
   const weights = state.catalogs.troop_load_weight || { infantry: 1, archery: 1, cavalry: 1, siege: 5 };
   const order = state.catalogs.troop_order || ["infantry", "archery", "cavalry", "siege"];
@@ -2616,7 +2630,8 @@ function openTransferModal(fromArmy) {
       applyMilitaryResponseState(res);
       closeMilitaryModal();
       showToast("Đã điều chuyển quân.", "success");
-      renderActiveTab();
+      if (opts.onAfter) await opts.onAfter(res);
+      else renderActiveTab();
     } catch (err) {
       $("mil-tr-err").textContent = err.message;
       $("btn-mil-tr-submit").disabled = false;
@@ -3018,6 +3033,7 @@ async function refreshBinhManData(root) {
 }
 
 function renderBinhManTab(root) {
+  const prevBaseScroll = root.querySelector("#bm-base-table-wrap")?.scrollTop;
   const getBm = () => {
     if (!state.profile) return null;
     state.profile.binh_man = state.profile.binh_man || {
@@ -3029,6 +3045,7 @@ function renderBinhManTab(root) {
     return state.profile.binh_man;
   };
   const bm = getBm();
+  if (!bm) return;
   const data = state.binhManData || {};
   const cities = data.cities || [];
   const outposts = data.outposts || [];
@@ -3036,6 +3053,10 @@ function renderBinhManTab(root) {
   const manTribes = state.catalogs.man_tribes || {};
   const manOrder = state.catalogs.man_order || Object.keys(manTribes);
   const manCollection = data.man_collection || [];
+  const refillModesCat = state.catalogs.refill_modes || { per_squad: "Theo từng đội", shared: "Biên chế chung" };
+  const bt = state.profile?.battle || {};
+  const btModeLbl = state.catalogs.target_modes?.[bt.target_mode || "spread"] || "Phân bổ đồng đều";
+  const btCounterLbl = bt.auto_counter_formation !== false ? "Tự khắc chế đội hình" : "Giữ trận mặc định";
   const baseKeys = Object.keys(bm.bases);
   if (!state.selectedBinhManBaseId || !bm.bases[state.selectedBinhManBaseId]) {
     state.selectedBinhManBaseId = baseKeys[0] || "";
@@ -3046,6 +3067,12 @@ function renderBinhManTab(root) {
     return liveBm && selId ? liveBm.bases[selId] || null : null;
   };
   const selCfg = getSelBase();
+  const isOutpost = selCfg?.base_kind === "outpost";
+  const ownerCityId = selCfg ? (isOutpost ? (selCfg.from_city_id || "") : selCfg.base_id) : "";
+  const bmCityState = ownerCityId ? getMilitaryCityState(ownerCityId) : null;
+  const bmMil = bmCityState?.military || null;
+  const bmRichArmies = bmCityState?.armies || [];
+  const bmRichMap = Object.fromEntries(bmRichArmies.map((a) => [String(a.id), a]));
 
   const coordMap = {};
   cities.forEach((c) => (coordMap[c.id] = `(${c.x}, ${c.y})`));
@@ -3059,14 +3086,15 @@ function renderBinhManTab(root) {
         .map((bid) => {
           const cfg = bm.bases[bid];
           const icon = cfg.base_kind === "outpost" ? "⛺" : "🏰";
-          const activeCls = bid === selId ? " style=\"background:#1e293b;\"" : "";
+          const activeCls = bid === selId ? " selected" : "";
           const typesTxt = formatTypesSummary(cfg);
-          return `<tr${activeCls} data-bm-select="${esc(bid)}">
-            <td class="center"><input type="checkbox" data-bm-enable="${esc(bid)}" ${cfg.enabled ? "checked" : ""}></td>
-            <td style="cursor:pointer;">${icon} <strong>${esc(cfg.name || bid)}</strong> <small class="hint">${esc(coordMap[bid] || "")}</small></td>
-            <td class="center" data-bm-cell="radius">${cfg.radius ?? 30}</td>
-            <td data-bm-cell="types"><small>${esc(typesTxt)}</small></td>
-            <td class="center" data-bm-cell="armies">${(cfg.army_ids || []).length} đội</td>
+          const coordTxt = coordMap[bid] || "";
+          return `<tr class="row-clickable${activeCls}" data-bm-select="${esc(bid)}">
+            <td class="center bm-col-tight"><input type="checkbox" data-bm-enable="${esc(bid)}" ${cfg.enabled ? "checked" : ""}></td>
+            <td class="bm-wrap">${icon} <strong>${esc(cfg.name || bid)}</strong>${coordTxt ? `<br><small class="hint" style="margin:0;">${esc(coordTxt)}</small>` : ""}</td>
+            <td class="center bm-col-tight" data-bm-cell="radius">${cfg.radius ?? 30}</td>
+            <td class="bm-wrap" data-bm-cell="types"><small>${esc(typesTxt)}</small></td>
+            <td class="center bm-col-tight" data-bm-cell="armies">${(cfg.army_ids || []).length} đội</td>
           </tr>`;
         })
         .join("")
@@ -3079,10 +3107,37 @@ function renderBinhManTab(root) {
     return `Lv.${fallbackLevel ?? 0} ${esc(fallbackTitle || campId)}`;
   };
 
-  let detailHtml = `<p class="hint">Chọn một Căn cứ ở bảng bên trái để cấu hình chi tiết.</p>`;
+  const availArmies = ownerCityId ? (armiesByCity[ownerCityId] || []) : [];
+  const mergedArmies = availArmies.map((a) => {
+    const rich = bmRichMap[String(a.id)] || null;
+    if (!rich) return { ...a, _hasRich: false };
+    return {
+      ...rich,
+      ...a,
+      advisorTitle: rich.advisorTitle || a.advisorTitle || "",
+      capacity: rich.capacity,
+      load: rich.load,
+      gear_summary: rich.gear_summary,
+      groups: rich.groups,
+      counts: rich.counts,
+      edit_locked: rich.edit_locked,
+      equip_locked: rich.equip_locked,
+      transfer_eligible: rich.transfer_eligible,
+      _hasRich: true,
+    };
+  });
+
+  const formatBmTargetCell = (army) => {
+    if (!selCfg) return "—";
+    const isSel = (selCfg.army_ids || []).includes(army.id);
+    if (selCfg.refill_mode === "shared" && isSel) {
+      return formatSharedTargetPreview(army, selCfg.shared_targets || {});
+    }
+    return formatTroopTarget(selCfg.squad_targets?.[army.id]);
+  };
+
+  let baseCfgHtml = `<div class="bm-base-divider"><p class="hint" style="margin:0;">Chọn một Căn cứ ở panel bên trái để cấu hình chi tiết.</p></div>`;
   if (selCfg) {
-    const isOutpost = selCfg.base_kind === "outpost";
-    const ownerCityId = isOutpost ? (selCfg.from_city_id || "") : selCfg.base_id;
     const cityOpts = [
       ...(isOutpost ? [`<option value="" ${ownerCityId === "" ? "selected" : ""}>-- Chọn thành quản quân --</option>`] : []),
       ...cities.map((c) => `<option value="${esc(c.id)}" ${c.id === ownerCityId ? "selected" : ""}>${esc(c.title)} (${c.x}, ${c.y})</option>`),
@@ -3094,79 +3149,120 @@ function renderBinhManTab(root) {
         const nameTxt = formatManTargetName(tid, spec.title, spec.level);
         if (spec.kind === "festival") {
           const sealsTxt = spec.seals ? ` · ${spec.seals} Ấn` : "";
-          return `<label style="min-width:195px;">
+          return `<label>
             <input type="checkbox" data-bm-tribe="${esc(tid)}" ${checked}>
-            ${nameTxt} <small class="hint">(${fmtNum(spec.troops_min)}${sealsTxt})</small>
+            ${nameTxt} <small class="hint" style="margin:0;">(${fmtNum(spec.troops_min)}${sealsTxt})</small>
           </label>`;
         }
-        return `<label style="min-width:175px;">
+        return `<label>
           <input type="checkbox" data-bm-tribe="${esc(tid)}" ${checked}>
-          ${nameTxt} <small class="hint">(${fmtNum(spec.troops_min)}–${fmtNum(spec.troops_max)})</small>
+          ${nameTxt} <small class="hint" style="margin:0;">(${fmtNum(spec.troops_min)}–${fmtNum(spec.troops_max)})</small>
         </label>`;
       })
       .join("");
+    const selCoord = coordMap[selCfg.base_id] || "";
+    const curShared = selCfg.shared_targets || { infantry: 0, cavalry: 0, archery: 0 };
 
-    const availArmies = armiesByCity[ownerCityId] || [];
-    const armyChecks = availArmies.length
-      ? availArmies
-          .map((a) => {
-            const checked = (selCfg.army_ids || []).includes(a.id) ? "checked" : "";
-            const st = a.wounded || !a.ready ? ` [${formatArmyStatus(a)}]` : "";
-            return `<label style="min-width:210px;">
-              <input type="checkbox" data-bm-army="${esc(a.id)}" ${checked}>
-              ${esc(a.officerTitle)} · ${fmtNum(a.units)} quân · SK ${a.morale}${esc(st)}
-            </label>`;
-          })
-          .join("")
-      : `<span class="hint">Không có đội quân nào ở thành này (hoặc bấm Làm mới).</span>`;
-
-    detailHtml = `
-      <div class="form-row" style="margin-bottom:6px;">
-        <strong>${isOutpost ? "⛺ Doanh trại" : "🏰 Thành trì"}: ${esc(selCfg.name || selCfg.base_id)}</strong>
-        <label style="margin-left:auto;">Bán kính <input id="bm-radius" class="num-sm" type="number" min="1" max="512" value="${selCfg.radius ?? 30}"> ô</label>
-        <label>Số lượt tối đa <input id="bm-max-runs" class="num-sm" type="number" min="0" value="${selCfg.max_runs ?? 0}" title="0 = không giới hạn"></label>
-      </div>
-      <div class="field" style="margin-bottom:8px;">
-        <label>Mục tiêu (Trại Man &amp; Quân hội)</label>
-        <div class="form-row" style="flex-wrap:wrap;gap:6px 12px;">${tribeChecks}</div>
-      </div>
-      <div class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;">
-        <label><input id="bm-reinforce" type="checkbox" ${selCfg.allow_reinforce ? "checked" : ""}> Cho phép tiếp viện trại đang giao chiến</label>
-        <label><input id="bm-skip-wounded" type="checkbox" ${selCfg.skip_wounded ? "checked" : ""}> Bỏ qua đội trọng thương</label>
-        <label>Sĩ khí tối thiểu <input id="bm-min-morale" class="num-sm" type="number" min="20" max="100" value="${selCfg.min_morale ?? 20}"></label>
-        <label><input id="bm-auto-train" type="checkbox" ${selCfg.auto_train_morale ? "checked" : ""}> Tự luyện sĩ khí</label>
-        <label>Gói luyện <select id="bm-train-goal">${optsHtml(state.catalogs.train_morale_goals, String(selCfg.train_morale_goal ?? 60))}</select></label>
-      </div>
-      ${
-        isOutpost
-          ? `<div class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;padding:8px;background:#0f172a;border-radius:6px;">
-              <label>Thành quản quân <select id="bm-from-city">${cityOpts || `<option value="">--</option>`}</select></label>
-              <label><input id="bm-auto-move" type="checkbox" ${selCfg.auto_move_camp !== false ? "checked" : ""}> Tự dời trại áp sát</label>
-              <label>Cự ly tiếp cận <input id="bm-approach" class="num-sm" type="number" min="0" max="20" value="${selCfg.approach_distance ?? 2}"> ô</label>
-              <label>Ngưỡng hồi Thành <input id="bm-army-thr" class="num-sm" type="number" min="0" max="95" value="${selCfg.army_threshold ?? 30}">%</label>
-            </div>`
-          : ""
-      }
-      <div class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;">
-        <label><input id="bm-auto-refill" type="checkbox" ${selCfg.auto_refill ? "checked" : ""}> Tự bù quân</label>
-        <label>Chế độ <select id="bm-refill-mode">${optsHtml(state.catalogs.refill_modes || { per_squad: "Theo từng đội", shared: "Biên chế chung" }, selCfg.refill_mode || "per_squad")}</select></label>
-        <label><input id="bm-partial-refill" type="checkbox" ${selCfg.allow_partial_refill ? "checked" : ""}> Cho xuất thiếu</label>
-        <label><input id="bm-auto-balance" type="checkbox" ${selCfg.auto_balance ? "checked" : ""}> San đều quân</label>
-        <label><input id="bm-auto-recruit" type="checkbox" ${selCfg.auto_recruit ? "checked" : ""}> Tự chiêu binh</label>
-        <label>Dự trữ dân <input id="bm-res-pop" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_pop ?? 0}"></label>
-        <label>Dự trữ vàng <input id="bm-res-gold" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_gold ?? 0}"></label>
-      </div>
-      <div id="bm-shared-row" class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;${selCfg.refill_mode === "shared" ? "" : "display:none;"}">
-        <span class="hint">Biên chế chung:</span>
-        <label>Bộ binh <input id="bm-sh-inf" class="num-sm" type="number" min="0" value="${selCfg.shared_targets?.infantry ?? 0}"></label>
-        <label>Kỵ binh <input id="bm-sh-cav" class="num-sm" type="number" min="0" value="${selCfg.shared_targets?.cavalry ?? 0}"></label>
-        <label>Cung thủ <input id="bm-sh-arc" class="num-sm" type="number" min="0" value="${selCfg.shared_targets?.archery ?? 0}"></label>
-      </div>
-      <div class="field" style="margin-bottom:6px;">
-        <label>Đội quân xuất kích ${isOutpost ? "(cùng 1 Thành quản quân)" : ""}</label>
-        <div class="form-row" style="flex-wrap:wrap;gap:6px 12px;">${armyChecks}</div>
+    baseCfgHtml = `
+      <div class="bm-base-divider">
+        <div class="bm-base-header">
+          <span>
+            <strong>${isOutpost ? "⛺ Doanh trại" : "🏰 Thành trì"}: ${esc(selCfg.name || selCfg.base_id)}</strong>
+            ${selCoord ? `<small class="hint" style="margin:0 0 0 4px;">${esc(selCoord)}</small>` : ""}
+          </span>
+          <div class="form-row" style="margin:0;gap:8px;">
+            <span id="bm-save-status" class="hint" style="margin:0;font-size:12px;">Tự động lưu khi thay đổi</span>
+            <button id="btn-bm-save" type="button" class="btn-primary btn-sm">💾 Lưu cấu hình</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label>Bán kính <input id="bm-radius" class="num-sm" type="number" min="1" max="512" value="${selCfg.radius ?? 30}"> ô</label>
+          <label>Số lượt tối đa <input id="bm-max-runs" class="num-sm" type="number" min="0" value="${selCfg.max_runs ?? 0}" title="0 = không giới hạn"></label>
+          <label>Sĩ khí tối thiểu <input id="bm-min-morale" class="num-sm" type="number" min="20" max="100" value="${selCfg.min_morale ?? 20}"></label>
+          <label><input id="bm-auto-train" type="checkbox" ${selCfg.auto_train_morale ? "checked" : ""}> Tự luyện sĩ khí</label>
+          <label>Mục tiêu sĩ khí <select id="bm-train-goal">${optsHtml(state.catalogs.train_morale_goals, String(selCfg.train_morale_goal ?? 60))}</select></label>
+          <label><input id="bm-reinforce" type="checkbox" ${selCfg.allow_reinforce ? "checked" : ""}> Cho phép tiếp viện</label>
+          <label><input id="bm-skip-wounded" type="checkbox" ${selCfg.skip_wounded ? "checked" : ""}> Bỏ qua trọng thương</label>
+        </div>
+        ${
+          isOutpost
+            ? `<div class="bm-outpost-box">
+                <div class="form-row" style="margin:0;">
+                  <label>Thành quản quân <select id="bm-from-city">${cityOpts || `<option value="">--</option>`}</select></label>
+                  <label><input id="bm-auto-move" type="checkbox" ${selCfg.auto_move_camp !== false ? "checked" : ""}> Tự dời trại áp sát</label>
+                  <label>Cự ly tiếp cận <input id="bm-approach" class="num-sm" type="number" min="0" max="20" value="${selCfg.approach_distance ?? 2}"> ô</label>
+                  <label>Ngưỡng hồi Thành <input id="bm-army-thr" class="num-sm" type="number" min="0" max="95" value="${selCfg.army_threshold ?? 30}">%</label>
+                </div>
+              </div>`
+            : ""
+        }
+        <div class="form-row" style="margin-top:2px;">
+          <label><input id="bm-auto-refill" type="checkbox" ${selCfg.auto_refill ? "checked" : ""}> Tự bù quân</label>
+          <label><input id="bm-partial-refill" type="checkbox" ${selCfg.allow_partial_refill ? "checked" : ""}> Xuất thiếu</label>
+          <label><input id="bm-auto-balance" type="checkbox" ${selCfg.auto_balance ? "checked" : ""}> San đều quân</label>
+          <label><input id="bm-auto-recruit" type="checkbox" ${selCfg.auto_recruit ? "checked" : ""}> Tự chiêu binh</label>
+          <label>Dự trữ Dân <input id="bm-res-pop" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_pop ?? 0}"></label>
+          <label>Dự trữ Vàng <input id="bm-res-gold" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_gold ?? 0}"></label>
+        </div>
+        <div class="form-row" style="margin-top:2px;">
+          <label>Chế độ định mức <select id="bm-refill-mode">${optsHtml(refillModesCat, selCfg.refill_mode || "per_squad")}</select></label>
+          <span id="bm-shared-row" class="form-row" style="margin:0;">
+            <label>Bộ <input id="bm-sh-inf" class="num-sm" type="number" min="0" value="${curShared.infantry ?? 0}"></label>
+            <label>Kỵ <input id="bm-sh-cav" class="num-sm" type="number" min="0" value="${curShared.cavalry ?? 0}"></label>
+            <label>Cung <input id="bm-sh-arc" class="num-sm" type="number" min="0" value="${curShared.archery ?? 0}"></label>
+          </span>
+        </div>
+        <div class="field" style="margin-top:6px;margin-bottom:6px;">
+          <label>Mục tiêu (Trại Man &amp; Quân hội)</label>
+          <div class="bm-tribes-grid">${tribeChecks}</div>
+        </div>
+        <div class="hint" style="margin:4px 0 0;">
+          💡 Chiến thuật giao chiến đang dùng chung từ lõi <b>Chiến Trường</b>:
+          <strong>${esc(btModeLbl)}</strong> · <strong>${esc(btCounterLbl)}</strong>.
+          <button id="btn-bm-go-battle-tab" type="button" class="btn-sm" style="margin-left:6px;">🎯 Chỉnh chiến thuật</button>
+        </div>
       </div>`;
   }
+
+  const reserveText = bmMil
+    ? (bmMil.recruits || []).map((r) => `${r.name}: ${fmtNum(r.count)}`).join(" · ") || "Kho dự bị trống"
+    : "—";
+  const selectedIds = new Set((selCfg?.army_ids || []).map(String));
+  const armyRowsHtml = !selCfg
+    ? `<tr><td colspan="8" class="hint" style="text-align:center;">Chọn một Căn cứ ở panel bên trái để xem đội quân.</td></tr>`
+    : isOutpost && !ownerCityId
+      ? `<tr><td colspan="8" class="hint" style="text-align:center;">Chọn "Thành quản quân" cho Doanh trại để nạp danh sách đội quân.</td></tr>`
+      : mergedArmies.length
+        ? mergedArmies
+            .map((a) => {
+              const advTxt = a.advisorTitle ? `<br><small class="hint" style="margin:0;">Mưu sĩ: ${esc(a.advisorTitle)}</small>` : "";
+              const loadTxt = a.capacity ? `${fmtNum(a.load)}/${fmtNum(a.capacity)} chỗ` : "";
+              const gearTxt = a._hasRich ? (a.gear_summary || "—") : "—";
+              const stTxt = esc(formatArmyStatus(a));
+              const editDis = !a._hasRich || a.edit_locked ? "disabled" : "";
+              const eqDis = !a._hasRich || a.equip_locked ? "disabled" : "";
+              const trDis = !a._hasRich || !a.transfer_eligible ? "disabled" : "";
+              const disTitle = !a._hasRich ? ` title="Bấm Tải quân để mở thao tác biên chế"` : "";
+              return `<tr>
+                <td class="center"><input type="checkbox" data-bm-army="${esc(a.id)}" ${selectedIds.has(String(a.id)) ? "checked" : ""}></td>
+                <td><strong>${esc(a.officerTitle || a.id)}</strong>${advTxt}</td>
+                <td class="num">${fmtNum(a.units)}${loadTxt ? `<br><small class="hint" style="margin:0;">${loadTxt}</small>` : ""}</td>
+                <td data-bm-target="${esc(a.id)}">${esc(formatBmTargetCell(a))}</td>
+                <td title="${esc(gearTxt)}">${esc(gearTxt.slice(0, 32))}${gearTxt.length > 32 ? "…" : ""}</td>
+                <td class="center">${a.morale}</td>
+                <td>${stTxt}</td>
+                <td class="center">
+                  <div class="mil-row-actions">
+                    <button type="button" class="btn-sm btn-bm-mil-edit" data-aid="${esc(a.id)}" ${editDis}${disTitle}>Sửa</button>
+                    <button type="button" class="btn-sm btn-bm-mil-equip" data-aid="${esc(a.id)}" ${eqDis}${disTitle}>Quân giới</button>
+                    <button type="button" class="btn-sm btn-bm-mil-transfer" data-aid="${esc(a.id)}" ${trDis}${disTitle}>Chuyển</button>
+                    <button type="button" class="btn-sm btn-danger btn-bm-mil-release" data-aid="${esc(a.id)}" ${editDis}${disTitle}>Giải</button>
+                  </div>
+                </td>
+              </tr>`;
+            })
+            .join("")
+        : `<tr><td colspan="8" class="hint" style="text-align:center;">Không có đội quân nào ở thành này (hoặc bấm "Tải quân" / "Đồng bộ Căn cứ").</td></tr>`;
 
   const scanSites = state.binhManScanSites || [];
   const scanRowsHtml = scanSites.length
@@ -3195,7 +3291,7 @@ function renderBinhManTab(root) {
       .map((c) => {
         const heldTxt = c.held ? ` (giữ ${c.held})` : "";
         const avail = c.available ?? c.left;
-        return `<span class="pill ${avail > 0 ? "ok" : ""}" style="margin-right:4px;">${esc(c.title)}: ${c.left}/${cap}${heldTxt}</span>`;
+        return `<span class="pill ${avail > 0 ? "ok" : ""}">${esc(c.title)}: ${c.left}/${cap}${heldTxt}</span>`;
       })
       .join("");
     if (pills) festivalHtml = pills;
@@ -3206,76 +3302,106 @@ function renderBinhManTab(root) {
         : festival.error
           ? "Không tải được"
           : "Hết sự kiện";
-    festivalHtml = `<span class="pill" style="margin-right:4px;">Quân hội: ${phaseTxt}</span>`;
+    festivalHtml = `<span class="pill">Quân hội: ${phaseTxt}</span>`;
   }
 
   const emblemHtml = manCollection.length
     ? manCollection
         .map(
           (m) =>
-            `<span class="pill ${m.count >= m.goal ? "ok" : ""}" style="margin-right:4px;">${esc(m.title)}: ${m.count}/${m.goal}</span>`,
+            `<span class="pill ${m.count >= m.goal ? "ok" : ""}">${esc(m.title)}: ${m.count}/${m.goal}</span>`,
         )
         .join("")
-    : `<span class="hint">Chưa có dữ liệu phù hiệu.</span>`;
+    : `<span class="hint" style="margin:0;">Chưa có dữ liệu phù hiệu.</span>`;
 
   root.innerHTML = `
-    <div class="card">
-      <div class="card-title">
-        <span>🏹 Bình Man Đa Căn Cứ (Thành trì &amp; Doanh trại)</span>
-        <div class="form-row" style="margin:0;">
-          <button id="btn-bm-sync" type="button" class="btn-primary btn-sm">🔄 Đồng bộ Căn cứ</button>
-          <button id="btn-bm-scan" type="button" class="btn-sm">🔍 Quét mục tiêu</button>
-          <button id="btn-bm-claim" type="button" class="btn-sm">🏅 Đổi Phù hiệu</button>
-          <button id="btn-tgl-bm" type="button" class="btn-success btn-sm">▶️ Bắt đầu Bình Man</button>
+    <div class="grid-binhman">
+      <div class="card bm-base-panel">
+        <div class="card-title">
+          <span>🗺️ Danh sách Căn cứ</span>
         </div>
-      </div>
-      <div class="form-row" style="margin-bottom:4px;flex-wrap:wrap;gap:6px 10px;">
-        <label><input id="bm-auto-claim" type="checkbox" ${bm.auto_claim_emblems ? "checked" : ""}> Tự động đổi Phù hiệu Man tộc khi đủ mốc</label>
-        <label>Chu kỳ lặp <input id="bm-interval" class="num-sm" type="number" min="2" max="600" value="${bm.interval_seconds ?? 10}">s</label>
-        <span style="margin-left:auto;display:flex;flex-wrap:wrap;gap:4px;align-items:center;">${festivalHtml}${emblemHtml}</span>
-      </div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-title"><span>🗺️ Danh sách Căn cứ</span></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th class="center">Bật</th><th>Căn cứ</th><th class="center">R</th><th>Mục tiêu</th><th class="center">Đội</th></tr></thead>
+        <div id="bm-base-table-wrap" class="table-wrap" style="max-height:calc(100vh - 210px);">
+          <table class="bm-base-table">
+            <thead><tr><th class="center bm-col-tight">Bật</th><th>Căn cứ</th><th class="center bm-col-tight">R</th><th>Mục tiêu</th><th class="center bm-col-tight">Đội</th></tr></thead>
             <tbody>${baseRowsHtml}</tbody>
           </table>
         </div>
       </div>
-      <div class="card">
-        <div class="card-title">
-          <span>⚙️ Cấu hình Căn cứ đang chọn</span>
-          <div class="form-row" style="margin:0;gap:8px;">
-            <span id="bm-save-status" class="hint" style="font-size:12px;">Tự động lưu khi thay đổi</span>
-            <button id="btn-bm-save" type="button" class="btn-primary btn-sm">💾 Lưu cấu hình</button>
+
+      <div class="bm-main-panel">
+        <div class="card">
+          <div class="card-title">
+            <span>🏹 Cấu hình Bình Man</span>
+            <div class="form-row" style="margin:0;">
+              <button id="btn-bm-sync" type="button" class="btn-primary btn-sm">🔄 Đồng bộ Căn cứ</button>
+              <button id="btn-bm-scan" type="button" class="btn-sm">🔍 Quét mục tiêu</button>
+              <button id="btn-bm-claim" type="button" class="btn-sm">🏅 Đổi Phù hiệu</button>
+              <button id="btn-tgl-bm" type="button" class="btn-success btn-sm">▶️ Bắt đầu Bình Man</button>
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom:2px;">
+            <label><input id="bm-auto-claim" type="checkbox" ${bm.auto_claim_emblems ? "checked" : ""}> Tự động đổi Phù hiệu Man tộc khi đủ mốc</label>
+            <label>Chu kỳ <input id="bm-interval" class="num-sm" type="number" min="2" max="600" value="${bm.interval_seconds ?? 10}">s</label>
+            <span class="bm-status-row">${festivalHtml}${emblemHtml}</span>
+          </div>
+          ${baseCfgHtml}
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>🛡️ Đội quân xuất kích &amp; Biên chế Quân đội${isOutpost ? ` <small class="hint" style="margin:0;font-weight:400;">(cùng 1 Thành quản quân)</small>` : ""}</span>
+            <div class="form-row" style="margin:0;">
+              <button id="btn-bm-load-armies" type="button" class="btn-primary btn-sm" ${!ownerCityId ? "disabled" : ""}>🔄 Tải quân</button>
+              <button id="btn-bm-new-army" type="button" class="btn-sm" ${!bmMil ? "disabled" : ""}>➕ Lập đội mới</button>
+              <button id="btn-bm-recruit" type="button" class="btn-sm" ${!bmMil ? "disabled" : ""}>🪖 Chiêu binh</button>
+            </div>
+          </div>
+          <div class="mil-summary-bar">
+            <span>Giới hạn đội: <strong>${mergedArmies.length}/${bmMil?.army_limit || "?"}</strong></span>
+            <span>Dự bị: <strong>${esc(reserveText)}</strong></span>
+            ${bmMil ? `<span>Dân rảnh: <strong>${fmtNum(bmMil.available_pop || 0)}</strong> · Vàng: <strong>${fmtNum(Math.floor(bmMil.gold || 0))}</strong></span>` : `<span class="hint" style="margin:0;">Bấm "Tải quân" để xem kho dự bị và thao tác biên chế.</span>`}
+          </div>
+          <div class="table-wrap" style="max-height:310px;">
+            <table class="bm-army-table">
+              <thead>
+                <tr>
+                  <th class="center">Chọn</th>
+                  <th>Võ tướng / Mưu sĩ</th>
+                  <th class="num">Quân / Sức chứa</th>
+                  <th>Định mức Biên chế</th>
+                  <th>Quân giới</th>
+                  <th class="center">Sĩ khí</th>
+                  <th>Trạng thái</th>
+                  <th class="center">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody>${armyRowsHtml}</tbody>
+            </table>
           </div>
         </div>
-        ${detailHtml}
-      </div>
-    </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-title"><span>📍 Xem trước mục tiêu</span></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Mục tiêu</th><th class="center">Tọa độ</th><th class="num">Khoảng cách</th><th class="num">Hành quân</th><th class="center">Trạng thái</th></tr></thead>
-            <tbody>${scanRowsHtml}</tbody>
-          </table>
+        <div class="card">
+          <div class="card-title"><span>📍 Xem trước mục tiêu</span></div>
+          <div class="table-wrap" style="max-height:240px;">
+            <table>
+              <thead><tr><th>Mục tiêu</th><th class="center">Tọa độ</th><th class="num">Khoảng cách</th><th class="num">Hành quân</th><th class="center">Trạng thái</th></tr></thead>
+              <tbody>${scanRowsHtml}</tbody>
+            </table>
+          </div>
         </div>
-      </div>
-      <div class="card">
-        <div class="card-title">
-          <span>📜 Nhật ký Bình Man</span>
-          <button id="btn-clr-bm" type="button" class="btn-sm">🗑️ Xóa</button>
+
+        <div class="card">
+          <div class="card-title">
+            <span>📜 Nhật ký Bình Man</span>
+            <button id="btn-clr-bm" type="button" class="btn-sm">🗑️ Xóa</button>
+          </div>
+          <pre id="log-binhman" class="log-box">Đang tải nhật ký...</pre>
         </div>
-        <pre id="log-binhman" class="log-box">Đang tải nhật ký...</pre>
       </div>
     </div>`;
+
+  const baseWrap = root.querySelector("#bm-base-table-wrap");
+  if (baseWrap && prevBaseScroll !== undefined) baseWrap.scrollTop = prevBaseScroll;
 
   if (!state.binhManData && !state._bmLoading) {
     state._bmLoading = true;
@@ -3283,6 +3409,14 @@ function renderBinhManTab(root) {
       state._bmLoading = false;
     });
   }
+
+  const flushBmIfPending = async () => {
+    bindGlobal({ save: false, isBlur: true });
+    if (getSelBase()) bindSel({ save: false, isBlur: true });
+    if (state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued) {
+      await saveProfileNow({ silent: true });
+    }
+  };
 
   const updateBaseRowSummary = (bid, cfg) => {
     if (!bid || !cfg) return;
@@ -3296,6 +3430,13 @@ function renderBinhManTab(root) {
     if (tCell) tCell.innerHTML = `<small>${esc(formatTypesSummary(cfg))}</small>`;
     const aCell = tr.querySelector('[data-bm-cell="armies"]');
     if (aCell) aCell.textContent = `${(cfg.army_ids || []).length} đội`;
+  };
+
+  const updateArmyTargetCells = () => {
+    mergedArmies.forEach((a) => {
+      const td = root.querySelector(`[data-bm-target="${CSS.escape ? CSS.escape(a.id) : a.id}"]`);
+      if (td) td.textContent = formatBmTargetCell(a);
+    });
   };
 
   const parseNumField = (id, currentVal, fallback, isBlur) => {
@@ -3333,7 +3474,6 @@ function renderBinhManTab(root) {
     liveCfg.train_morale_goal = Number($("bm-train-goal").value || 60);
     liveCfg.auto_refill = $("bm-auto-refill").checked;
     liveCfg.refill_mode = $("bm-refill-mode").value;
-    if ($("bm-shared-row")) $("bm-shared-row").style.display = liveCfg.refill_mode === "shared" ? "" : "none";
     const curSh = liveCfg.shared_targets || {};
     liveCfg.shared_targets = {
       infantry: Math.max(0, parseNumField("bm-sh-inf", curSh.infantry ?? 0, 0, isBlur)),
@@ -3360,6 +3500,7 @@ function renderBinhManTab(root) {
       liveCfg.army_ids = Array.from(root.querySelectorAll("[data-bm-army]:checked")).map((el) => el.dataset.bmArmy);
     }
     updateBaseRowSummary(selId, liveCfg);
+    updateArmyTargetCells();
     if (save) scheduleProfileSave();
   };
 
@@ -3372,22 +3513,26 @@ function renderBinhManTab(root) {
     if (getSelBase()) bindSel({ save: false, isBlur: true });
     toggleTask("binhman");
   };
-  $("btn-bm-save").onclick = async () => {
-    bindGlobal({ save: false, isBlur: true });
-    if (getSelBase()) bindSel({ save: false, isBlur: true });
-    try {
-      await saveProfileNow({ silent: false });
-    } catch (err) {
-      showToast(`Lỗi lưu cấu hình: ${err.message}`, "error");
-    }
-  };
-  $("btn-bm-sync").onclick = async () => {
-    try {
+  if ($("btn-bm-save")) {
+    $("btn-bm-save").onclick = async () => {
       bindGlobal({ save: false, isBlur: true });
       if (getSelBase()) bindSel({ save: false, isBlur: true });
-      if (state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued) {
-        await saveProfileNow({ silent: true });
+      try {
+        await saveProfileNow({ silent: false });
+      } catch (err) {
+        showToast(`Lỗi lưu cấu hình: ${err.message}`, "error");
       }
+    };
+  }
+  if ($("btn-bm-go-battle-tab")) {
+    $("btn-bm-go-battle-tab").onclick = () => {
+      state.activeTab = "battle";
+      renderActiveTab();
+    };
+  }
+  $("btn-bm-sync").onclick = async () => {
+    try {
+      await flushBmIfPending();
       const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/binhman`, { method: "POST" });
       state.binhManData = res;
       if (res.binh_man) state.profile.binh_man = res.binh_man;
@@ -3423,6 +3568,75 @@ function renderBinhManTab(root) {
       showToast(err.message, "error");
     }
   };
+  $("btn-bm-load-armies").onclick = async () => {
+    if (!ownerCityId) return;
+    try {
+      await flushBmIfPending();
+      await loadMilitaryCityState(ownerCityId, { render: false });
+      await refreshBinhManData(root);
+    } catch (err) {
+      showToast(`Không tải được quân đội: ${err.message}`, "error");
+    }
+  };
+  const bmMilOpts = {
+    cityId: ownerCityId,
+    source: "binhman",
+    onAfter: () => refreshBinhManData(root),
+  };
+  $("btn-bm-new-army").onclick = async () => {
+    await flushBmIfPending();
+    openSaveArmyModal(null, bmMilOpts);
+  };
+  $("btn-bm-recruit").onclick = async () => {
+    await flushBmIfPending();
+    openRecruitModal(bmMilOpts);
+  };
+  root.querySelectorAll(".btn-bm-mil-edit").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = mergedArmies.find((x) => x.id === btn.dataset.aid);
+      if (a && a._hasRich) {
+        await flushBmIfPending();
+        openSaveArmyModal(a, bmMilOpts);
+      }
+    };
+  });
+  root.querySelectorAll(".btn-bm-mil-equip").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = mergedArmies.find((x) => x.id === btn.dataset.aid);
+      if (a && a._hasRich) {
+        await flushBmIfPending();
+        openEquipArmyModal(a, bmMilOpts);
+      }
+    };
+  });
+  root.querySelectorAll(".btn-bm-mil-transfer").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = mergedArmies.find((x) => x.id === btn.dataset.aid);
+      if (a && a._hasRich) {
+        await flushBmIfPending();
+        openTransferModal(a, bmMilOpts);
+      }
+    };
+  });
+  root.querySelectorAll(".btn-bm-mil-release").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = mergedArmies.find((x) => x.id === btn.dataset.aid);
+      if (!a || !a._hasRich) return;
+      if (!confirm(`Giải thể đội quân của ${a.officerTitle || a.id}? Quân sẽ trở về kho dự bị.`)) return;
+      try {
+        await flushBmIfPending();
+        const res = await api(`/api/accounts/${encKey(state.currentKey)}/military/release-army`, {
+          method: "POST",
+          body: JSON.stringify({ city_id: ownerCityId, army_id: a.id }),
+        });
+        applyMilitaryResponseState(res);
+        showToast("Đã giải thể đội quân.", "success");
+        await refreshBinhManData(root);
+      } catch (err) {
+        showToast(`Không giải đội được: ${err.message}`, "error");
+      }
+    };
+  });
   $("bm-auto-claim").onchange = () => bindGlobal({ save: true, isBlur: true });
   $("bm-interval").oninput = () => bindGlobal({ save: true, isBlur: false });
   $("bm-interval").onchange = () => bindGlobal({ save: true, isBlur: true });
