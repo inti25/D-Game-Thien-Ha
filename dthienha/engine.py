@@ -239,6 +239,14 @@ class AutomationEngine:
             r = self._runners.get(task_id)
             return r is not None and r.is_alive()
 
+    def update_interval(self, task_id: str, interval: float) -> bool:
+        with self._lock:
+            runner = self._runners.get(task_id)
+            if runner is None or not runner.is_alive():
+                return False
+            runner.interval = max(1.0, float(interval))
+            return True
+
     def get_status(self, task_id: str) -> str:
         with self._lock:
             return self._statuses.get(task_id, TaskStatus.STOPPED)

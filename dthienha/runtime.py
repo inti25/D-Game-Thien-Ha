@@ -823,6 +823,14 @@ class AccountSession:
         if profile is not None:
             self.profile = profile
         self.profile_store.save(self.profile)
+        self.engine.update_interval("building", self.profile.building.interval_seconds)
+        self.engine.update_interval("research", self.profile.research.interval_seconds)
+        self.engine.update_interval("craft", self.profile.craft.interval_seconds)
+        self.engine.update_interval("thaophat", self.profile.thao_phat.interval_seconds)
+        self.engine.update_interval("binhman", self.profile.binh_man.interval_seconds)
+        self.engine.update_interval("battle", self.profile.battle.interval_seconds)
+        self.engine.update_interval("arena", self.profile.arena.interval_seconds)
+        self.engine.update_interval("welfare", max(10.0, float(self.profile.welfare.interval_seconds or 15.0)))
         self._emit("profile_updated", self.profile.to_dict())
         self.sync_welfare_task(initial_delay=0.0)
         return self.profile
@@ -1454,7 +1462,6 @@ class AccountSession:
                 changed = True
         if changed:
             self.save_profile()
-            self._emit("profile_updated", {"profile": self.profile.to_dict()})
 
     def sync_binh_man_bases(self) -> dict[str, Any]:
         """Đồng bộ bảo toàn danh sách Căn cứ Bình Man (Thành trì + Doanh trại) từ máy chủ."""
@@ -1467,7 +1474,6 @@ class AccountSession:
             self.profile.binh_man.bases, live_cities, live_outposts
         )
         self.save_profile()
-        self._emit("profile_updated", {"profile": self.profile.to_dict()})
         return self.inspect_binh_man()
 
     def inspect_binh_man(self) -> dict[str, Any]:
@@ -1658,7 +1664,6 @@ class AccountSession:
             profile_changed = True
         if profile_changed:
             self.save_profile()
-            self._emit("profile_updated", {"profile": self.profile.to_dict()})
         verb = "Cập nhật Đội quân" if aid else "Lập Đội quân mới"
         unit_desc = ", ".join(f"{TROOP_KINDS[k]}={v:,}" for k, v in clean_units.items() if v > 0)
         self._append_log("thaophat", f"✏️ {verb} ({resolved_aid or officer_id}): {unit_desc}.")
@@ -1802,7 +1807,6 @@ class AccountSession:
                 updated[aid] = counts
         if updated:
             self.save_profile()
-            self._emit("profile_updated", {"profile": self.profile.to_dict()})
             self._append_log("thaophat", f"📌 Đã lưu Định mức Biên chế từ quân số hiện tại cho {len(updated)} đội.")
         return {"updated": updated, "profile": self.profile.to_dict(), "state": summary}
 

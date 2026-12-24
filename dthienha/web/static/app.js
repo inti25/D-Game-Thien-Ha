@@ -435,9 +435,28 @@ function showDashboardView() {
   renderActiveTab();
 }
 
+function setBinhManSaveStatus(status) {
+  const el = $("bm-save-status");
+  if (!el) return;
+  if (status === "saving") {
+    el.textContent = "⏳ Đang tự động lưu...";
+    el.style.color = "#fbbf24";
+  } else if (status === "saved") {
+    el.textContent = "✅ Đã tự động lưu";
+    el.style.color = "#34d399";
+  } else if (status === "error") {
+    el.textContent = "⚠️ Lỗi lưu";
+    el.style.color = "#f87171";
+  } else {
+    el.textContent = "Tự động lưu khi thay đổi";
+    el.style.color = "";
+  }
+}
+
 function scheduleProfileSave() {
   if (!state.currentKey || !state.profile) return;
   state.profileRevision += 1;
+  setBinhManSaveStatus("saving");
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => {
     state.saveTimer = null;
@@ -455,6 +474,7 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
     if (isCurrent) {
       clearTimeout(state.saveTimer);
       state.saveTimer = null;
+      setBinhManSaveStatus("saving");
     }
     const payload = profileSnapshot || (isCurrent ? state.profile : null);
     if (!key || !payload) return;
@@ -473,10 +493,14 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
           state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
           state.profileRevision += 1;
         }
+        setBinhManSaveStatus("saved");
       }
       if (!silent) showToast("Đã lưu cấu hình.", "success");
     } catch (err) {
-      if (isCurrent) unmarkSelfProfileEcho();
+      if (isCurrent) {
+        unmarkSelfProfileEcho();
+        setBinhManSaveStatus("error");
+      }
       throw err;
     }
     return;
@@ -493,6 +517,7 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
   }
 
   state.profileSaveInFlight = true;
+  setBinhManSaveStatus("saving");
   state.profileSavePromise = (async () => {
     let firstPass = true;
     try {
@@ -527,9 +552,13 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
             state.profile = res.profile;
             state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
           }
+          if (!state.saveTimer && !state.profileSaveQueued) {
+            setBinhManSaveStatus("saved");
+          }
           if (!runSilent) showToast("Đã lưu cấu hình.", "success");
         } catch (err) {
           unmarkSelfProfileEcho();
+          setBinhManSaveStatus("error");
           throw err;
         }
 
@@ -2962,26 +2991,33 @@ function renderThaoPhatTab(root) {
 // ---------------------------------------------------------------------------
 async function refreshBinhManData(root) {
   if (!state.currentKey) return;
+  const targetRoot = root || $("tab-content");
   try {
     const data = await api(`/api/accounts/${encKey(state.currentKey)}/binhman`);
     state.binhManData = data;
     const hasPendingSave = !!(state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued);
-    if (data.binh_man && !hasPendingSave) {
+    const editing = isEditingInTabContent();
+    if (data.binh_man && !hasPendingSave && !editing) {
       state.profile.binh_man = data.binh_man;
     }
-    if (state.activeTab === "binhman" && root) renderBinhManTab(root);
+    if (state.activeTab === "binhman" && targetRoot && !editing) renderBinhManTab(targetRoot);
   } catch (err) {
     showToast(`Không tải được dữ liệu Bình Man: ${err.message}`, "error");
   }
 }
 
 function renderBinhManTab(root) {
-  const bm = (state.profile.binh_man = state.profile.binh_man || {
-    auto_claim_emblems: false,
-    interval_seconds: 10,
-    bases: {},
-  });
-  bm.bases = bm.bases || {};
+  const getBm = () => {
+    if (!state.profile) return null;
+    state.profile.binh_man = state.profile.binh_man || {
+      auto_claim_emblems: false,
+      interval_seconds: 10,
+      bases: {},
+    };
+    state.profile.binh_man.bases = state.profile.binh_man.bases || {};
+    return state.profile.binh_man;
+  };
+  const bm = getBm();
   const data = state.binhManData || {};
   const cities = data.cities || [];
   const outposts = data.outposts || [];
@@ -2994,11 +3030,18 @@ function renderBinhManTab(root) {
     state.selectedBinhManBaseId = baseKeys[0] || "";
   }
   const selId = state.selectedBinhManBaseId;
-  const selCfg = selId ? bm.bases[selId] : null;
+  const getSelBase = () => {
+    const liveBm = getBm();
+    return liveBm && selId ? liveBm.bases[selId] || null : null;
+  };
+  const selCfg = getSelBase();
 
   const coordMap = {};
   cities.forEach((c) => (coordMap[c.id] = `(${c.x}, ${c.y})`));
   outposts.forEach((o) => (coordMap[o.id] = `(${o.x}, ${o.y})`));
+
+  const formatTypesSummary = (cfg) =>
+    (cfg.man_types || []).map((t) => manTribes[t]?.title || t).join(", ") || "Chưa chọn";
 
   const baseRowsHtml = baseKeys.length
     ? baseKeys
@@ -3006,15 +3049,13 @@ function renderBinhManTab(root) {
           const cfg = bm.bases[bid];
           const icon = cfg.base_kind === "outpost" ? "⛺" : "🏰";
           const activeCls = bid === selId ? " style=\"background:#1e293b;\"" : "";
-          const typesTxt = (cfg.man_types || [])
-            .map((t) => manTribes[t]?.title || t)
-            .join(", ") || "Chưa chọn";
+          const typesTxt = formatTypesSummary(cfg);
           return `<tr${activeCls} data-bm-select="${esc(bid)}">
             <td class="center"><input type="checkbox" data-bm-enable="${esc(bid)}" ${cfg.enabled ? "checked" : ""}></td>
             <td style="cursor:pointer;">${icon} <strong>${esc(cfg.name || bid)}</strong> <small class="hint">${esc(coordMap[bid] || "")}</small></td>
-            <td class="center">${cfg.radius ?? 30}</td>
-            <td><small>${esc(typesTxt)}</small></td>
-            <td class="center">${(cfg.army_ids || []).length} đội</td>
+            <td class="center" data-bm-cell="radius">${cfg.radius ?? 30}</td>
+            <td data-bm-cell="types"><small>${esc(typesTxt)}</small></td>
+            <td class="center" data-bm-cell="armies">${(cfg.army_ids || []).length} đội</td>
           </tr>`;
         })
         .join("")
@@ -3193,7 +3234,13 @@ function renderBinhManTab(root) {
         </div>
       </div>
       <div class="card">
-        <div class="card-title"><span>⚙️ Cấu hình Căn cứ đang chọn</span></div>
+        <div class="card-title">
+          <span>⚙️ Cấu hình Căn cứ đang chọn</span>
+          <div class="form-row" style="margin:0;gap:8px;">
+            <span id="bm-save-status" class="hint" style="font-size:12px;">Tự động lưu khi thay đổi</span>
+            <button id="btn-bm-save" type="button" class="btn-primary btn-sm">💾 Lưu cấu hình</button>
+          </div>
+        </div>
         ${detailHtml}
       </div>
     </div>
@@ -3224,9 +3271,110 @@ function renderBinhManTab(root) {
     });
   }
 
-  $("btn-tgl-bm").onclick = () => toggleTask("binhman");
+  const updateBaseRowSummary = (bid, cfg) => {
+    if (!bid || !cfg) return;
+    const tr = Array.from(root.querySelectorAll("[data-bm-select]")).find(
+      (el) => el.dataset.bmSelect === bid,
+    );
+    if (!tr) return;
+    const rCell = tr.querySelector('[data-bm-cell="radius"]');
+    if (rCell) rCell.textContent = String(cfg.radius ?? 30);
+    const tCell = tr.querySelector('[data-bm-cell="types"]');
+    if (tCell) tCell.innerHTML = `<small>${esc(formatTypesSummary(cfg))}</small>`;
+    const aCell = tr.querySelector('[data-bm-cell="armies"]');
+    if (aCell) aCell.textContent = `${(cfg.army_ids || []).length} đội`;
+  };
+
+  const parseNumField = (id, currentVal, fallback, isBlur) => {
+    const raw = $(id)?.value?.trim();
+    if (raw === "" || raw === undefined) {
+      return isBlur ? fallback : (Number.isFinite(Number(currentVal)) ? Number(currentVal) : fallback);
+    }
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : (isBlur ? fallback : currentVal);
+  };
+
+  const bindGlobal = ({ save = true, isBlur = true } = {}) => {
+    const liveBm = getBm();
+    if (!liveBm) return;
+    if ($("bm-auto-claim")) liveBm.auto_claim_emblems = $("bm-auto-claim").checked;
+    if ($("bm-interval")) {
+      const nextInt = parseNumField("bm-interval", liveBm.interval_seconds ?? 10, 10, isBlur);
+      liveBm.interval_seconds = isBlur ? Math.max(2, Math.min(600, nextInt)) : Math.max(1, Math.min(600, nextInt));
+    }
+    if (save) scheduleProfileSave();
+  };
+
+  const bindSel = ({ save = true, isBlur = true } = {}) => {
+    const liveCfg = getSelBase();
+    if (!liveCfg) return;
+    const nextRadius = parseNumField("bm-radius", liveCfg.radius ?? 30, 30, isBlur);
+    liveCfg.radius = isBlur ? Math.max(1, Math.min(512, nextRadius)) : nextRadius;
+    const nextMaxRuns = parseNumField("bm-max-runs", liveCfg.max_runs ?? 0, 0, isBlur);
+    liveCfg.max_runs = Math.max(0, nextMaxRuns);
+    liveCfg.allow_reinforce = $("bm-reinforce").checked;
+    liveCfg.skip_wounded = $("bm-skip-wounded").checked;
+    const nextMinMorale = parseNumField("bm-min-morale", liveCfg.min_morale ?? 20, 20, isBlur);
+    liveCfg.min_morale = isBlur ? Math.max(20, Math.min(100, nextMinMorale)) : nextMinMorale;
+    liveCfg.auto_train_morale = $("bm-auto-train").checked;
+    liveCfg.train_morale_goal = Number($("bm-train-goal").value || 60);
+    liveCfg.auto_refill = $("bm-auto-refill").checked;
+    liveCfg.refill_mode = $("bm-refill-mode").value;
+    if ($("bm-shared-row")) $("bm-shared-row").style.display = liveCfg.refill_mode === "shared" ? "" : "none";
+    const curSh = liveCfg.shared_targets || {};
+    liveCfg.shared_targets = {
+      infantry: Math.max(0, parseNumField("bm-sh-inf", curSh.infantry ?? 0, 0, isBlur)),
+      cavalry: Math.max(0, parseNumField("bm-sh-cav", curSh.cavalry ?? 0, 0, isBlur)),
+      archery: Math.max(0, parseNumField("bm-sh-arc", curSh.archery ?? 0, 0, isBlur)),
+    };
+    liveCfg.allow_partial_refill = $("bm-partial-refill").checked;
+    liveCfg.auto_balance = $("bm-auto-balance").checked;
+    liveCfg.auto_recruit = $("bm-auto-recruit").checked;
+    liveCfg.recruit_reserve_pop = Math.max(0, parseNumField("bm-res-pop", liveCfg.recruit_reserve_pop ?? 0, 0, isBlur));
+    liveCfg.recruit_reserve_gold = Math.max(0, parseNumField("bm-res-gold", liveCfg.recruit_reserve_gold ?? 0, 0, isBlur));
+    if ($("bm-from-city")) liveCfg.from_city_id = $("bm-from-city").value;
+    if ($("bm-auto-move")) liveCfg.auto_move_camp = $("bm-auto-move").checked;
+    if ($("bm-approach")) {
+      const nextApp = parseNumField("bm-approach", liveCfg.approach_distance ?? 2, 2, isBlur);
+      liveCfg.approach_distance = isBlur ? Math.max(0, Math.min(20, nextApp)) : nextApp;
+    }
+    if ($("bm-army-thr")) {
+      const nextThr = parseNumField("bm-army-thr", liveCfg.army_threshold ?? 30, 30, isBlur);
+      liveCfg.army_threshold = isBlur ? Math.max(0, Math.min(95, nextThr)) : nextThr;
+    }
+    liveCfg.man_types = Array.from(root.querySelectorAll("[data-bm-tribe]:checked")).map((el) => el.dataset.bmTribe);
+    if (root.querySelectorAll("[data-bm-army]").length > 0) {
+      liveCfg.army_ids = Array.from(root.querySelectorAll("[data-bm-army]:checked")).map((el) => el.dataset.bmArmy);
+    }
+    updateBaseRowSummary(selId, liveCfg);
+    if (save) scheduleProfileSave();
+  };
+
+  if (state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued) {
+    setBinhManSaveStatus("saving");
+  }
+
+  $("btn-tgl-bm").onclick = () => {
+    bindGlobal({ save: false, isBlur: true });
+    if (getSelBase()) bindSel({ save: false, isBlur: true });
+    toggleTask("binhman");
+  };
+  $("btn-bm-save").onclick = async () => {
+    bindGlobal({ save: false, isBlur: true });
+    if (getSelBase()) bindSel({ save: false, isBlur: true });
+    try {
+      await saveProfileNow({ silent: false });
+    } catch (err) {
+      showToast(`Lỗi lưu cấu hình: ${err.message}`, "error");
+    }
+  };
   $("btn-bm-sync").onclick = async () => {
     try {
+      bindGlobal({ save: false, isBlur: true });
+      if (getSelBase()) bindSel({ save: false, isBlur: true });
+      if (state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued) {
+        await saveProfileNow({ silent: true });
+      }
       const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/binhman`, { method: "POST" });
       state.binhManData = res;
       if (res.binh_man) state.profile.binh_man = res.binh_man;
@@ -3239,6 +3387,9 @@ function renderBinhManTab(root) {
   $("btn-bm-scan").onclick = async () => {
     if (!selId) return showToast("Chưa chọn Căn cứ để quét.", "error");
     try {
+      bindGlobal({ save: false, isBlur: true });
+      if (getSelBase()) bindSel({ save: false, isBlur: true });
+      await saveProfileNow({ silent: true });
       const res = await api(`/api/accounts/${encKey(state.currentKey)}/binhman/scan`, {
         method: "POST",
         body: JSON.stringify({ base_id: selId }),
@@ -3259,14 +3410,9 @@ function renderBinhManTab(root) {
       showToast(err.message, "error");
     }
   };
-  $("bm-auto-claim").onchange = () => {
-    state.profile.binh_man.auto_claim_emblems = $("bm-auto-claim").checked;
-    scheduleProfileSave();
-  };
-  $("bm-interval").onchange = () => {
-    state.profile.binh_man.interval_seconds = Math.max(2, Math.min(600, Number($("bm-interval").value || 10)));
-    scheduleProfileSave();
-  };
+  $("bm-auto-claim").onchange = () => bindGlobal({ save: true, isBlur: true });
+  $("bm-interval").oninput = () => bindGlobal({ save: true, isBlur: false });
+  $("bm-interval").onchange = () => bindGlobal({ save: true, isBlur: true });
   $("btn-clr-bm").onclick = async () => {
     await api(`/api/accounts/${encKey(state.currentKey)}/logs/clear`, {
       method: "POST",
@@ -3279,8 +3425,9 @@ function renderBinhManTab(root) {
     cb.onchange = (e) => {
       e.stopPropagation();
       const bid = cb.dataset.bmEnable;
-      if (bm.bases[bid]) {
-        bm.bases[bid].enabled = cb.checked;
+      const liveBm = getBm();
+      if (liveBm && liveBm.bases[bid]) {
+        liveBm.bases[bid].enabled = cb.checked;
         scheduleProfileSave();
       }
     };
@@ -3288,81 +3435,58 @@ function renderBinhManTab(root) {
   root.querySelectorAll("[data-bm-select]").forEach((tr) => {
     tr.onclick = (e) => {
       if (e.target.tagName === "INPUT") return;
+      if (getSelBase()) bindSel({ save: false, isBlur: true });
       state.selectedBinhManBaseId = tr.dataset.bmSelect;
       renderBinhManTab(root);
     };
   });
 
   if (selCfg) {
-    const parseNonNeg = (id, fallback) => {
-      const raw = $(id)?.value?.trim();
-      if (raw === "" || raw === undefined) return fallback;
-      const n = Number(raw);
-      return Number.isFinite(n) ? n : fallback;
-    };
-    const bindSel = () => {
-      selCfg.radius = Math.max(1, Math.min(512, parseNonNeg("bm-radius", 30)));
-      selCfg.max_runs = Math.max(0, parseNonNeg("bm-max-runs", 0));
-      selCfg.allow_reinforce = $("bm-reinforce").checked;
-      selCfg.skip_wounded = $("bm-skip-wounded").checked;
-      selCfg.min_morale = Math.max(20, Math.min(100, parseNonNeg("bm-min-morale", 20)));
-      selCfg.auto_train_morale = $("bm-auto-train").checked;
-      selCfg.train_morale_goal = Number($("bm-train-goal").value || 60);
-      selCfg.auto_refill = $("bm-auto-refill").checked;
-      selCfg.refill_mode = $("bm-refill-mode").value;
-      if ($("bm-shared-row")) $("bm-shared-row").style.display = selCfg.refill_mode === "shared" ? "" : "none";
-      selCfg.shared_targets = {
-        infantry: Math.max(0, parseNonNeg("bm-sh-inf", 0)),
-        cavalry: Math.max(0, parseNonNeg("bm-sh-cav", 0)),
-        archery: Math.max(0, parseNonNeg("bm-sh-arc", 0)),
-      };
-      selCfg.allow_partial_refill = $("bm-partial-refill").checked;
-      selCfg.auto_balance = $("bm-auto-balance").checked;
-      selCfg.auto_recruit = $("bm-auto-recruit").checked;
-      selCfg.recruit_reserve_pop = Math.max(0, parseNonNeg("bm-res-pop", 0));
-      selCfg.recruit_reserve_gold = Math.max(0, parseNonNeg("bm-res-gold", 0));
-      if ($("bm-from-city")) selCfg.from_city_id = $("bm-from-city").value;
-      if ($("bm-auto-move")) selCfg.auto_move_camp = $("bm-auto-move").checked;
-      if ($("bm-approach")) selCfg.approach_distance = Math.max(0, Math.min(20, parseNonNeg("bm-approach", 2)));
-      if ($("bm-army-thr")) selCfg.army_threshold = Math.max(0, Math.min(95, parseNonNeg("bm-army-thr", 30)));
-      selCfg.man_types = Array.from(root.querySelectorAll("[data-bm-tribe]:checked")).map((el) => el.dataset.bmTribe);
-      selCfg.army_ids = Array.from(root.querySelectorAll("[data-bm-army]:checked")).map((el) => el.dataset.bmArmy);
-      scheduleProfileSave();
-    };
     [
       "bm-radius",
       "bm-max-runs",
+      "bm-min-morale",
+      "bm-sh-inf",
+      "bm-sh-cav",
+      "bm-sh-arc",
+      "bm-res-pop",
+      "bm-res-gold",
+      "bm-approach",
+      "bm-army-thr",
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) {
+        el.oninput = () => bindSel({ save: true, isBlur: false });
+        el.onchange = () => bindSel({ save: true, isBlur: true });
+      }
+    });
+    [
       "bm-reinforce",
       "bm-skip-wounded",
-      "bm-min-morale",
       "bm-auto-train",
       "bm-train-goal",
       "bm-auto-refill",
       "bm-refill-mode",
-      "bm-sh-inf",
-      "bm-sh-cav",
-      "bm-sh-arc",
       "bm-partial-refill",
       "bm-auto-balance",
       "bm-auto-recruit",
-      "bm-res-pop",
-      "bm-res-gold",
       "bm-auto-move",
-      "bm-approach",
-      "bm-army-thr",
     ].forEach((id) => {
-      if ($(id)) $(id).onchange = bindSel;
+      const el = $(id);
+      if (el) el.onchange = () => bindSel({ save: true, isBlur: true });
     });
     if ($("bm-from-city")) {
       $("bm-from-city").onchange = () => {
-        selCfg.from_city_id = $("bm-from-city").value;
-        selCfg.army_ids = [];
+        const liveCfg = getSelBase();
+        if (!liveCfg) return;
+        liveCfg.from_city_id = $("bm-from-city").value;
+        liveCfg.army_ids = [];
         scheduleProfileSave();
         renderBinhManTab(root);
       };
     }
     root.querySelectorAll("[data-bm-tribe], [data-bm-army]").forEach((cb) => {
-      cb.onchange = bindSel;
+      cb.onchange = () => bindSel({ save: true, isBlur: true });
     });
   }
 
@@ -4527,7 +4651,7 @@ function bindEvents() {
         !state._bmLoading
       ) {
         state._bmLoading = true;
-        refreshBinhManData($("tab-root")).finally(() => {
+        refreshBinhManData($("tab-content")).finally(() => {
           state._bmLoading = false;
         });
       }
@@ -4629,7 +4753,13 @@ async function handleWsEvent(msg) {
       }
       state.pendingSelfProfileUpdates = 0;
       state.pendingSelfProfileExpiresAt = 0;
-      state.profile = payload;
+      const incomingProfile =
+        payload && typeof payload.profile === "object" && !payload.building && !payload.binh_man
+          ? payload.profile
+          : payload;
+      if (!incomingProfile || typeof incomingProfile !== "object") return;
+      state.profile = incomingProfile;
+      state.profile.research = state.profile.research || { plans: [] };
       state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
       ensureCraftProfile(state.profile);
       state.profileRevision += 1;

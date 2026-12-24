@@ -951,6 +951,28 @@ class DThienHaApp(tk.Tk):
         self.var_bm_sh_arc = tk.IntVar(value=0)
         self._bm_tribe_vars: dict[str, tk.BooleanVar] = {tid: tk.BooleanVar(value=False) for tid in MAN_ORDER}
         self._bm_army_vars: dict[str, tk.BooleanVar] = {}
+        for _v in (
+            self.var_bm_radius,
+            self.var_bm_max_runs,
+            self.var_bm_reinforce,
+            self.var_bm_skip_wounded,
+            self.var_bm_min_morale,
+            self.var_bm_auto_train,
+            self.var_bm_auto_move,
+            self.var_bm_approach,
+            self.var_bm_army_thr,
+            self.var_bm_auto_refill,
+            self.var_bm_partial_refill,
+            self.var_bm_auto_balance,
+            self.var_bm_auto_recruit,
+            self.var_bm_res_pop,
+            self.var_bm_res_gold,
+            self.var_bm_sh_inf,
+            self.var_bm_sh_cav,
+            self.var_bm_sh_arc,
+            *self._bm_tribe_vars.values(),
+        ):
+            _v.trace_add("write", lambda *_a: self._on_bm_editor_changed())
 
         top = ttk.LabelFrame(tab, text="🏹 Điều khiển Bình Man Đa Căn Cứ", style="Card.TLabelframe")
         top.pack(fill="x", padx=8, pady=(8, 4))
@@ -1016,7 +1038,7 @@ class DThienHaApp(tk.Tk):
         tk.Label(r2, text="SK tối thiểu:", bg=CARD, fg=MUTED).pack(side="left", padx=(6, 2))
         ttk.Spinbox(r2, from_=20, to=100, textvariable=self.var_bm_min_morale, width=4).pack(side="left")
         ttk.Checkbutton(r2, text="Tự luyện SK", variable=self.var_bm_auto_train).pack(side="left", padx=4)
-        self.cb_bm_train_goal = _LabeledCombobox(r2, TRAIN_MORALE_GOALS, initial_key="60", width=11)
+        self.cb_bm_train_goal = _LabeledCombobox(r2, TRAIN_MORALE_GOALS, initial_key="60", width=11, on_change=self._on_bm_editor_changed)
         self.cb_bm_train_goal.widget.pack(side="left", padx=2)
 
         r_op = tk.Frame(f_cfg, bg=CARD)
@@ -1033,7 +1055,7 @@ class DThienHaApp(tk.Tk):
         r_rf = tk.Frame(f_cfg, bg=CARD)
         r_rf.pack(fill="x", padx=6, pady=2)
         ttk.Checkbutton(r_rf, text="Tự bù quân", variable=self.var_bm_auto_refill).pack(side="left", padx=2)
-        self.cb_bm_refill_mode = _LabeledCombobox(r_rf, REFILL_MODES, initial_key="per_squad", width=13)
+        self.cb_bm_refill_mode = _LabeledCombobox(r_rf, REFILL_MODES, initial_key="per_squad", width=13, on_change=self._on_bm_editor_changed)
         self.cb_bm_refill_mode.widget.pack(side="left", padx=2)
         ttk.Checkbutton(r_rf, text="Xuất thiếu", variable=self.var_bm_partial_refill).pack(side="left", padx=2)
         ttk.Checkbutton(r_rf, text="San đều", variable=self.var_bm_auto_balance).pack(side="left", padx=2)
@@ -1105,6 +1127,7 @@ class DThienHaApp(tk.Tk):
         for idx, a in enumerate(armies):
             aid = str(a.get("id") or "")
             var = tk.BooleanVar(value=(aid in sel_set))
+            var.trace_add("write", lambda *_a: self._on_bm_editor_changed())
             self._bm_army_vars[aid] = var
             lbl = f"{a.get('officerTitle')} · {a.get('units', 0):,} quân · SK {a.get('morale', 0)}"
             if a.get("wounded"):
@@ -1165,13 +1188,29 @@ class DThienHaApp(tk.Tk):
         except (TypeError, ValueError):
             return default
 
-    def _save_bm_current_base(self) -> None:
-        if not self.current_session or not self._bm_selected_base_id:
+    def _update_bm_base_tree_row(self, bid: str) -> None:
+        if not self.current_session or not bid:
             return
+        cfg = self.current_session.profile.binh_man.bases.get(bid)
+        if not cfg or not self.bm_bases_tree.exists(bid):
+            return
+        mark = "☑" if cfg.enabled else "☐"
+        kind_lbl = "Trại" if cfg.base_kind == "outpost" else "Thành"
+        tribes = ", ".join(MAN_CATALOG[t]["title"] for t in cfg.man_types if t in MAN_CATALOG) or "—"
+        self.bm_bases_tree.item(bid, text=f"{mark} {cfg.name or bid}", values=(kind_lbl, cfg.radius, tribes))
+
+    def _apply_bm_editor_to_profile(self) -> bool:
+        if (
+            self._bm_loading_base
+            or self._syncing_ui
+            or not self.current_session
+            or not self._bm_selected_base_id
+        ):
+            return False
         bid = self._bm_selected_base_id
         cfg = self.current_session.profile.binh_man.bases.get(bid)
         if not cfg:
-            return
+            return False
         cfg.radius = max(1, min(WORLD_MAP_SIZE, self._safe_int(self.var_bm_radius, 30)))
         cfg.max_runs = max(0, self._safe_int(self.var_bm_max_runs, 0))
         cfg.allow_reinforce = bool(self.var_bm_reinforce.get())
@@ -1197,9 +1236,28 @@ class DThienHaApp(tk.Tk):
         if cfg.base_kind == "outpost":
             cfg.from_city_id = self.cb_bm_from_city.get_key().strip()
         cfg.man_types = [tid for tid, v in self._bm_tribe_vars.items() if v.get()]
-        cfg.army_ids = [aid for aid, v in self._bm_army_vars.items() if v.get()]
+        if self._bm_army_vars:
+            cfg.army_ids = [aid for aid, v in self._bm_army_vars.items() if v.get()]
+        return True
+
+    def _on_bm_editor_changed(self) -> None:
+        if self._bm_loading_base or self._syncing_ui or not self.current_session:
+            return
+        if self._apply_bm_editor_to_profile():
+            self._update_bm_base_tree_row(self._bm_selected_base_id)
+            self._schedule_auto_save()
+
+    def _save_bm_current_base(self) -> None:
+        if not self.current_session or not self._bm_selected_base_id:
+            return
+        if not self._apply_bm_editor_to_profile():
+            return
         self.current_session.save_profile()
-        self._render_bm_bases_tree()
+        bid = self._bm_selected_base_id
+        if self.bm_bases_tree.exists(bid):
+            self._update_bm_base_tree_row(bid)
+        else:
+            self._render_bm_bases_tree()
 
     def _on_bm_base_selected(self, _evt: Any = None) -> None:
         sel = self.bm_bases_tree.selection()
@@ -1228,9 +1286,19 @@ class DThienHaApp(tk.Tk):
             self._render_bm_bases_tree()
 
     def _on_bm_from_city_changed(self) -> None:
-        if self._bm_loading_base:
+        if self._bm_loading_base or self._syncing_ui:
             return
-        self._render_bm_army_checkboxes(self.cb_bm_from_city.get_key().strip(), [])
+        self._bm_loading_base = True
+        try:
+            self._render_bm_army_checkboxes(self.cb_bm_from_city.get_key().strip(), [])
+        finally:
+            self._bm_loading_base = False
+        if self.current_session and self._bm_selected_base_id:
+            cfg = self.current_session.profile.binh_man.bases.get(self._bm_selected_base_id)
+            if cfg and cfg.base_kind == "outpost":
+                cfg.from_city_id = self.cb_bm_from_city.get_key().strip()
+                cfg.army_ids = []
+                self._schedule_auto_save()
 
     def _update_bm_festival_label(self, data: dict[str, Any]) -> None:
         fest = (data or {}).get("festival") or {}
@@ -1283,6 +1351,7 @@ class DThienHaApp(tk.Tk):
         sess = self.current_session
         if not sess or not sess.logged_in:
             return
+        self._save_bm_current_base()
         def _work():
             return sess.sync_binh_man_bases()
         def _done(data, err):
@@ -1302,6 +1371,7 @@ class DThienHaApp(tk.Tk):
         sess = self.current_session
         if not sess or not sess.logged_in or not self._bm_selected_base_id:
             return
+        self._save_bm_current_base()
         bid = self._bm_selected_base_id
         def _work():
             return sess.scan_man_targets(bid)
@@ -2100,6 +2170,8 @@ class DThienHaApp(tk.Tk):
         bm = prof.binh_man
         bm.auto_claim_emblems = bool(self.var_bm_auto_claim.get())
         bm.interval_seconds = max(2.0, min(600.0, float(self.var_bm_interval.get() or 10)))
+        if self._apply_bm_editor_to_profile():
+            self._update_bm_base_tree_row(self._bm_selected_base_id)
 
         ap = prof.arena
         ap.city_id = self.cb_ar_city.get_key().strip()
