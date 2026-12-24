@@ -3175,15 +3175,17 @@ function renderBinhManTab(root) {
           const nameTxt = s.kind === "festival"
             ? `Hội · ${esc(s.title)}`
             : formatManTargetName(s.camp, s.title, s.level);
+          const marchTxt = s.march_seconds != null ? formatDurationShort(s.march_seconds) : "—";
           return `<tr>
             <td>${nameTxt}</td>
             <td class="center">(${s.x}, ${s.y})</td>
             <td class="num">${s.distance} ô</td>
+            <td class="num">${marchTxt}</td>
             <td class="center">${s.fighting ? "⚔️ Đang đánh" : "🟢 Trống"}</td>
           </tr>`;
         })
         .join("")
-    : `<tr><td colspan="4" class="hint" style="text-align:center;">Bấm "Quét mục tiêu" để xem các mục tiêu quanh căn cứ đang chọn.</td></tr>`;
+    : `<tr><td colspan="5" class="hint" style="text-align:center;">Bấm "Quét mục tiêu" để xem các mục tiêu quanh căn cứ đang chọn.</td></tr>`;
 
   const festival = data.festival || null;
   let festivalHtml = "";
@@ -3261,7 +3263,7 @@ function renderBinhManTab(root) {
         <div class="card-title"><span>📍 Xem trước mục tiêu</span></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Mục tiêu</th><th class="center">Tọa độ</th><th class="num">Khoảng cách</th><th class="center">Trạng thái</th></tr></thead>
+            <thead><tr><th>Mục tiêu</th><th class="center">Tọa độ</th><th class="num">Khoảng cách</th><th class="num">Hành quân</th><th class="center">Trạng thái</th></tr></thead>
             <tbody>${scanRowsHtml}</tbody>
           </table>
         </div>

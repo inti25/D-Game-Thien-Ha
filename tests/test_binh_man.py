@@ -10,7 +10,12 @@ from dthienha.catalog import (
     MAN_CATALOG,
     MAN_ID_TO_LEVEL,
     MAN_LEVEL_TO_ID,
+    calc_march_seconds,
+    calc_march_speed,
+    calc_morale_round_seconds,
     calc_outpost_move_range,
+    calc_route_march_seconds,
+    calc_train_morale,
     calc_works_capacity,
     format_man_target_label,
     is_festival_man,
@@ -30,6 +35,7 @@ from dthienha.tasks.binh_man import (
     ManMapScanner,
     ManPeer,
     TargetLockRegistry,
+    scan_man_sites_for_base,
     build_man_launch_option,
     claim_ready_man_emblems,
 )
@@ -369,7 +375,8 @@ def test_outpost_move_spiral_retreat_train_and_launch():
     assert task.run_step() == "retreating_to_city"
     assert ("dispatch", "c1", "a1", None) in gw.calls
 
-    # Test 3: đủ quân ở trại nhưng sĩ khí thấp -> luyện tại Tướng phủ (train-hall)
+    # Test 3: đã áp sát (cách <= 2 ô) nhưng sĩ khí thấp -> luyện tại Tướng phủ (train-hall)
+    base_state["outposts"]["items"][0]["x"] = 110
     base_state["garrisons"][0]["units"] = 10000
     base_state["garrisons"][0]["morale"] = 50
     gw.calls.clear()
@@ -380,7 +387,6 @@ def test_outpost_move_spiral_retreat_train_and_launch():
     assert drills[0][3]["army"] == "a1"
 
     # Test 4: đã áp sát (cách <= 2 ô) và đủ sĩ khí -> xuất kích kèm fromCamp + fromCity
-    base_state["outposts"]["items"][0]["x"] = 110
     base_state["garrisons"][0]["morale"] = 90
     gw.calls.clear()
     assert task.run_step() == "launched"
@@ -1206,3 +1212,550 @@ def test_city_base_detects_wounded_officer_from_state_officers_when_army_flag_mi
     assert task.run_step() == "waiting_wounded"
     heals = [c for c in gw.calls if c[0] == "heal_officer"]
     assert heals == [("heal_officer", "off1", "normal", "c1")]
+
+
+def test_march_and_morale_duration_formulas():
+    # Tốc độ gia quyền theo groups: (1000*60 + 1000*120) / 2000 = 90
+    spd = calc_march_speed([
+        {"groups": [{"count": 1000, "speed": 60}]},
+        {"groups": [{"count": 1000, "speed": 120}]},
+    ])
+    assert math.isclose(spd, 90.0)
+    # Fallback marchSpeed khi thiếu groups
+    spd_fb = calc_march_speed([
+        {"units": 1000, "marchSpeed": 80},
+        {"units": 3000, "marchSpeed": 40},
+    ])
+    assert math.isclose(spd_fb, 50.0)
+    # Mặc định 60 khi rỗng
+    assert calc_march_speed([]) == 60.0
+    assert calc_march_speed([{"units": 0, "groups": []}]) == 60.0
+
+    # op(cells, speed): 10 ô @ 60 ô/h = 600s; 0 ô -> min 1s
+    assert calc_march_seconds(10.0, 60.0) == 600
+    assert calc_march_seconds(0.0, 60.0) == 1
+    assert calc_march_seconds(1.0, 120.0) == 30
+    cells, sec = calc_route_march_seconds(100, 100, 103, 104, 60.0)
+    assert math.isclose(cells, 5.0)
+    assert sec == 300
+
+    # K$(lv) và calc_train_morale["seconds"]
+    assert calc_morale_round_seconds(1) == 1800
+    assert calc_morale_round_seconds(10) == math.ceil(1800.0 / (1.0 + 0.055 * 9))
+    tm = calc_train_morale(1, 100, 40, 60, quick_remaining=1)
+    assert tm["rounds"] == 2
+    assert tm["quick"] == 1
+    assert tm["seconds"] == 10 + 1800
+
+
+def test_city_parallel_training_same_cycle_launch_and_margin():
+    now_ms = 1_000_000
+    city_state = {
+        "world": {"clock": {"now": now_ms}},
+        "city": {
+            "id": "c1",
+            "title": "Thành 1",
+            "x": 100,
+            "y": 100,
+            "buildings": [{"type": "barracks", "copy": 1, "level": 10}],
+        },
+        "colonies": {"main": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100}, "cities": []},
+        "resources": {"grain": 500000},
+        "officers": [],
+        "services": {
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {
+                        "id": "a1",
+                        "officerTitle": "Quan Vũ",
+                        "units": 2000,
+                        "people": 2000,
+                        "morale": 50,
+                        "status": "idle",
+                        "stationed": True,
+                        "wounded": False,
+                        "groups": [{"count": 2000, "speed": 60}],
+                    }
+                ],
+            },
+        },
+        "outposts": {"items": []},
+        "garrisons": [],
+    }
+
+    class _TrainThenLiveGW(_FakeBinhManGateway):
+        def __init__(self, *args, rem_ms=500_000, amount=30, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.rem_ms = rem_ms
+            self.amount = amount
+
+        def district_action(self, action, target="", option="", *, city_id=None, command=None):
+            res = super().district_action(action, target, option, city_id=city_id, command=command)
+            if action == "train-army":
+                due = now_ms + self.rem_ms
+                city_state["services"]["military"]["armies"][0]["status"] = "training"
+                city_state["services"]["military"]["armies"][0]["trainingUntil"] = due
+                city_state["services"]["military"]["jobs"] = [
+                    {"army": "a1", "workshop": "barracks", "copy": 1, "due": due, "amount": self.amount, "goal": 80}
+                ]
+            return res
+
+    # Khoảng cách 10 ô @ 60 ô/h = 600s. Luyện còn 500s (+5s biên = 505s < 600s) -> xuất quân luôn cùng chu kỳ
+    logs = []
+    gw = _TrainThenLiveGW(
+        states_by_city={"c1": city_state},
+        overview={"patrols": [[110, 100, 1]]},
+        sectors={(3, 3): {"settlements": [{"id": "s10", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 110, "y": 100, "fighting": False}]}},
+        rem_ms=500_000,
+        amount=30,
+    )
+    prof = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["uy-quoc"],
+                army_ids=["a1"],
+                auto_train_morale=True,
+                train_morale_goal=80,
+                min_morale=80,
+            )
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=logs.append)
+    assert task.run_step() == "launched"
+    actions = [c[1] for c in gw.calls if c[0] == "district"]
+    assert actions == ["train-army", "launch-campaign"]
+    assert any("hành quân ~10m" in m and "luyện sĩ khí còn tối đa 8m20s" in m for m in logs)
+
+    # Biên an toàn 5s: rem = 595s -> 595 + 5 = 600 >= 600 -> phải chờ, KHÔNG khóa mục tiêu
+    city_state["services"]["military"]["armies"][0]["trainingUntil"] = now_ms + 595_000
+    city_state["services"]["military"]["jobs"][0]["due"] = now_ms + 595_000
+    locks = TargetLockRegistry()
+    gw.calls.clear()
+    task2 = BinhManTask(gw, prof, BattleTacticsConfig(), locks=locks, notify=lambda _m: None)
+    assert task2.run_step() == "waiting_morale"
+    assert locks.is_locked_by_other("s10", "other_base") is False
+    assert task2.suggested_wait_seconds() == 2.0
+    assert not any(c[0] == "district" and c[1] == "launch-campaign" for c in gw.calls)
+
+    # Dịch đồng hồ thêm 2s (rem = 593s -> 593 + 5 = 598 < 600) -> xuất quân
+    city_state["world"]["clock"]["now"] = now_ms + 2_000
+    assert task2.run_step() == "launched"
+
+
+def test_city_parallel_training_guards_morale20_projected_and_multi_squad():
+    now_ms = 2_000_000
+    state = {
+        "world": {"clock": {"now": now_ms}},
+        "city": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100, "buildings": [{"type": "barracks", "copy": 1, "level": 10}]},
+        "colonies": {"main": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100}, "cities": []},
+        "resources": {"grain": 500000},
+        "officers": [],
+        "services": {
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {
+                "jobs": [
+                    {"army": "a1", "workshop": "barracks", "copy": 1, "due": now_ms + 60_000, "amount": 15},
+                    {"army": "a2", "workshop": "barracks", "copy": 3, "due": now_ms + 900_000, "amount": 20},
+                ],
+                "armies": [
+                    {"id": "a1", "officerTitle": "Vũ", "units": 2000, "morale": 40, "status": "training", "stationed": True, "groups": [{"count": 2000, "speed": 60}]},
+                    {"id": "a2", "officerTitle": "Phi", "units": 2000, "morale": 85, "status": "training", "stationed": True, "groups": [{"count": 2000, "speed": 60}]},
+                ],
+            },
+        },
+        "outposts": {"items": []},
+        "garrisons": [],
+    }
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": state},
+        overview={"patrols": [[110, 100, 1]]},  # 600s march
+        sectors={(3, 3): {"settlements": [{"id": "s1", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 110, "y": 100, "fighting": False}]}},
+    )
+    prof = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["uy-quoc"],
+                army_ids=["a1", "a2"],
+                auto_train_morale=False,  # Q6: người chơi tự bấm luyện tay
+                min_morale=80,
+            )
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+
+    # Q8: a1 mới luyện 1 lượt (40+15=55 < 80) -> phải chờ dù 60s < 600s
+    assert task.run_step() == "waiting_morale"
+
+    # Q8 + Q9 + Q6: lượt cuối a1 đạt 40+40=80 >= 80, còn a2 đã 85 >= 80 (dù đang luyện thêm 900s > 600s) -> xuất quân luôn!
+    state["services"]["military"]["jobs"][0]["amount"] = 40
+    assert task.run_step() == "launched"
+
+    # Hard guard morale < 20 -> chặn dù luyện xong rất nhanh
+    state["services"]["military"]["armies"][0]["morale"] = 15
+    state["services"]["military"]["jobs"][0]["amount"] = 70
+    gw.calls.clear()
+    assert task.run_step() == "waiting_ready"
+    assert not any(c[0] == "district" and c[1] == "launch-campaign" for c in gw.calls)
+
+
+def test_city_proactive_train_when_no_target_and_blocks_if_missing_slot():
+    now_ms = 3_000_000
+    state = {
+        "world": {"clock": {"now": now_ms}},
+        "city": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100, "buildings": [{"type": "barracks", "copy": 1, "level": 1}]},
+        "colonies": {"main": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100}, "cities": []},
+        "resources": {"grain": 500000},
+        "officers": [],
+        "services": {
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {"id": "a1", "officerTitle": "Vũ", "units": 1000, "people": 1000, "morale": 50, "status": "idle", "stationed": True, "groups": [{"count": 1000, "speed": 60}]},
+                    {"id": "a2", "officerTitle": "Phi", "units": 1000, "people": 1000, "morale": 50, "status": "idle", "stationed": True, "groups": [{"count": 1000, "speed": 60}]},
+                ],
+            },
+        },
+        "outposts": {"items": []},
+        "garrisons": [],
+    }
+    gw = _FakeBinhManGateway(states_by_city={"c1": state}, overview={"patrols": []})
+    prof = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["uy-quoc"],
+                army_ids=["a1", "a2"],
+                auto_train_morale=True,
+                train_morale_goal=80,
+                min_morale=80,
+            )
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    # Q3: chưa có mục tiêu vẫn chủ động luyện đội a1 (Binh Trường Lv.1 chỉ có 1 suất)
+    assert task.run_step() == "training_morale"
+    trains = [c for c in gw.calls if c[0] == "district" and c[1] == "train-army"]
+    assert len(trains) == 1
+    assert trains[0][2] == "a1"
+
+    # Q9: a1 đang luyện (đủ đích), nhưng a2 thiếu suất nên chưa vào luyện -> cả đội bị chặn kể cả khi có mục tiêu xa
+    state["services"]["military"]["armies"][0]["status"] = "training"
+    state["services"]["military"]["armies"][0]["trainingUntil"] = now_ms + 60_000
+    state["services"]["military"]["jobs"] = [
+        {"army": "a1", "workshop": "barracks", "copy": 1, "due": now_ms + 60_000, "amount": 30}
+    ]
+    gw.overview = {"patrols": [[120, 100, 1]]}
+    gw.sectors = {(3, 3): {"settlements": [{"id": "s_far", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 120, "y": 100, "fighting": False}]}}
+    gw.calls.clear()
+    assert task.run_step() == "waiting_morale"
+    assert not any(c[0] == "district" and c[1] == "launch-campaign" for c in gw.calls)
+
+
+def test_outpost_q11_move_before_train_q4_guard_and_parallel_launch():
+    now_ms = 4_000_000
+    state = {
+        "world": {"clock": {"now": now_ms}},
+        "city": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100},
+        "colonies": {"main": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100}, "cities": []},
+        "officers": [],
+        "services": {
+            "technology": {"encampment": 10, "leadership": 5},
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {"armies": [], "jobs": []},
+        },
+        "outposts": {
+            "tech": 10,
+            "items": [
+                {
+                    "id": "op1",
+                    "title": "Trại 1",
+                    "x": 100,
+                    "y": 100,
+                    "ready": True,
+                    "job": None,
+                    "buildings": {"hall": 8},
+                    "stock": {"grain": 50000},
+                    "drills": [],
+                }
+            ],
+        },
+        "garrisons": [
+            {
+                "camp": "op1",
+                "city": "c1",
+                "army": "a1",
+                "commander": "Triệu Vân",
+                "units": 5000,
+                "people": 5000,
+                "capacity": 10000,
+                "morale": 50,
+                "wounded": False,
+                "fighting": False,
+                "solo": False,
+                "groups": [{"count": 5000, "speed": 60}],
+            }
+        ],
+    }
+
+    class _DrillGW(_FakeBinhManGateway):
+        def outpost_order(self, action, camp_id, *, payload=None, city_id=None, command=None):
+            res = super().outpost_order(action, camp_id, payload=payload, city_id=city_id, command=command)
+            if action == "train-hall":
+                due = now_ms + 200_000  # 200s < 600s (10 ô)
+                state["garrisons"][0]["trainingUntil"] = due
+                state["outposts"]["items"][0]["drills"] = [
+                    {"city": "c1", "army": "a1", "due": due, "amount": 30, "goal": 80}
+                ]
+            return res
+
+    gw = _DrillGW(
+        states_by_city={"c1": state},
+        overview={"patrols": [[110, 100, 1]]},  # 10 ô -> 600s march
+        sectors={(3, 3): {"settlements": [{"id": "s10", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 110, "y": 100, "fighting": False}]}},
+    )
+    prof = BinhManProfile(
+        bases={
+            "op1": BinhManBaseConfig(
+                base_id="op1",
+                base_kind="outpost",
+                name="Trại 1",
+                enabled=True,
+                from_city_id="c1",
+                radius=25,
+                man_types=["uy-quoc"],
+                army_ids=["a1"],
+                auto_move_camp=True,
+                approach_distance=2,
+                army_threshold=30,
+                min_morale=80,
+                auto_train_morale=True,
+                train_morale_goal=80,
+            )
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+
+    # Q11: xa hơn approach_distance, chưa có đội luyện -> ưu tiên dời trại trước khi bấm train-hall
+    assert task.run_step() == "outpost_relocating"
+    assert not any(c[0] == "outpost_order" and c[1] == "train-hall" for c in gw.calls)
+
+    # Q4: đang luyện nhưng vẫn xa hơn approach_distance khi auto_move_camp=True -> KHÔNG bỏ qua dời trại để đi bộ xa
+    gw.calls.clear()
+    state["garrisons"][0]["trainingUntil"] = now_ms + 200_000
+    state["outposts"]["items"][0]["drills"] = [{"city": "c1", "army": "a1", "due": now_ms + 200_000, "amount": 30}]
+    assert task.run_step() == "waiting_morale"
+    assert not any(c[0] == "district" and c[1] == "launch-campaign" for c in gw.calls)
+
+    # Tắt auto_move_camp -> tại chỗ cũ (cách 10 ô, 600s > 200s+5s), bấm train-hall hoặc đang luyện -> xuất quân ngay!
+    prof.bases["op1"].auto_move_camp = False
+    state["garrisons"][0].pop("trainingUntil", None)
+    state["outposts"]["items"][0]["drills"] = []
+    gw.calls.clear()
+    assert task.run_step() == "launched"
+    assert any(c[0] == "outpost_order" and c[1] == "train-hall" for c in gw.calls)
+    launches = [c for c in gw.calls if c[0] == "district" and c[1] == "launch-campaign"]
+    assert len(launches) == 1
+    assert json.loads(launches[0][3]) == [["a1"], "auto", "auto", 1, "s10", "op1", "c1"]
+
+
+def test_scan_man_sites_calculates_march_seconds_or_none():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "city": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100},
+        "colonies": {"main": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100}, "cities": []},
+        "outposts": {"items": [{"id": "op1", "title": "Trại 1", "x": 100, "y": 100, "ready": True}]},
+        "garrisons": [
+            {"camp": "op1", "city": "c1", "army": "a2", "units": 1000, "solo": False, "groups": [{"count": 1000, "speed": 120}]}
+        ],
+        "services": {
+            "military": {
+                "armies": [
+                    {"id": "a1", "units": 1000, "groups": [{"count": 1000, "speed": 60}]},
+                ]
+            }
+        },
+    }
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": state},
+        overview={"patrols": [[110, 100, 1]]},
+        sectors={(3, 3): {"settlements": [{"id": "s1", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 110, "y": 100, "fighting": False}]}},
+    )
+    # Chưa chọn đội -> march_seconds là None
+    _ox, _oy, sites_none = scan_man_sites_for_base(
+        gw, state, BinhManBaseConfig(base_id="c1", base_kind="city", radius=20, man_types=["uy-quoc"], army_ids=[])
+    )
+    assert sites_none[0].march_seconds is None
+
+    # Thành trì chọn a1 (60 ô/h, cách 10 ô) -> 600s
+    _ox, _oy, sites_city = scan_man_sites_for_base(
+        gw, state, BinhManBaseConfig(base_id="c1", base_kind="city", radius=20, man_types=["uy-quoc"], army_ids=["a1"])
+    )
+    assert sites_city[0].march_seconds == 600
+    assert sites_city[0].to_dict()["march_seconds"] == 600
+
+    # Doanh trại chọn a2 (120 ô/h, cách 10 ô) -> 300s
+    _ox, _oy, sites_op = scan_man_sites_for_base(
+        gw, state, BinhManBaseConfig(base_id="op1", base_kind="outpost", from_city_id="c1", radius=20, man_types=["uy-quoc"], army_ids=["a2"])
+    )
+    assert sites_op[0].march_seconds == 300
+
+    # Đội có 0 quân & không có groups -> march_seconds là None
+    state["services"]["military"]["armies"].append({"id": "a_empty", "units": 0, "groups": []})
+    _ox, _oy, sites_empty = scan_man_sites_for_base(
+        gw, state, BinhManBaseConfig(base_id="c1", base_kind="city", radius=20, man_types=["uy-quoc"], army_ids=["a_empty"])
+    )
+    assert sites_empty[0].march_seconds is None
+
+
+def test_review_fixes_hard_blocker_logging_missing_slot_and_drills_fallback():
+    now_ms = 5_000_000
+    state = {
+        "world": {"clock": {"now": now_ms}},
+        "city": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100, "buildings": [{"type": "barracks", "copy": 1, "level": 1}]},
+        "colonies": {"main": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100}, "cities": []},
+        "resources": {"grain": 500000},
+        "officers": [],
+        "services": {
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {
+                "jobs": [{"army": "a1", "workshop": "barracks", "copy": 1, "due": now_ms + 60_000, "amount": 30}],
+                "armies": [
+                    {"id": "a1", "officerTitle": "Vũ", "units": 1000, "people": 1000, "morale": 50, "status": "training", "trainingUntil": now_ms + 60_000, "stationed": True, "groups": [{"count": 1000, "speed": 60}]},
+                    {"id": "a2", "officerTitle": "Phi", "units": 1000, "people": 1000, "morale": 90, "status": "idle", "missingCore": True, "stationed": True, "groups": [{"count": 1000, "speed": 60}]},
+                ],
+            },
+        },
+        "outposts": {"items": []},
+        "garrisons": [],
+    }
+    logs = []
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": state},
+        overview={"patrols": [[110, 100, 1]]},
+        sectors={(3, 3): {"settlements": [{"id": "s1", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 110, "y": 100, "fighting": False}]}},
+    )
+    prof = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["uy-quoc"],
+                army_ids=["a1", "a2"],
+                auto_train_morale=True,
+                min_morale=80,
+            )
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=logs.append)
+    # Hard blocker (missingCore) KHÔNG bị nuốt bởi a1 đang luyện sĩ khí
+    assert task.run_step() == "waiting_ready"
+    assert any("thiếu Lõi Công thành xa" in m for m in logs)
+
+    # Bỏ hard blocker nhưng a2 thiếu sĩ khí & không đủ suất luyện -> có log giải thích + waiting_morale
+    logs.clear()
+    state["services"]["military"]["armies"][1]["missingCore"] = False
+    state["services"]["military"]["armies"][1]["morale"] = 50
+    assert task.run_step() == "waiting_morale"
+    assert any("chưa luyện" in m for m in logs)
+
+    # Kiểm tra câu log chờ luyện sĩ khí không bị đảo nghĩa
+    logs.clear()
+    state["services"]["military"]["armies"] = [state["services"]["military"]["armies"][0]]
+    state["services"]["military"]["armies"][0]["trainingUntil"] = now_ms + 598_000
+    state["services"]["military"]["jobs"][0]["due"] = now_ms + 598_000
+    prof.bases["c1"].army_ids = ["a1"]
+    assert task.run_step() == "waiting_morale"
+    assert any("để còn ngắn hơn hành quân tới" in m for m in logs)
+
+    # Outpost: trainingUntil bị thiếu nhưng drills có lệnh đang chạy -> Q11 không dời trại giữa chừng
+    op_state = {
+        "world": {"clock": {"now": now_ms}},
+        "city": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100},
+        "colonies": {"main": {"id": "c1", "title": "Thành 1", "x": 100, "y": 100}, "cities": []},
+        "officers": [],
+        "services": {
+            "technology": {"encampment": 10, "leadership": 5},
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {"armies": [], "jobs": []},
+        },
+        "outposts": {
+            "tech": 10,
+            "items": [
+                {
+                    "id": "op1",
+                    "title": "Trại 1",
+                    "x": 100,
+                    "y": 100,
+                    "ready": True,
+                    "job": None,
+                    "buildings": {"hall": 8},
+                    "stock": {"grain": 50000},
+                    "drills": [{"city": "c1", "army": "a1", "due": now_ms + 200_000, "amount": 30}],
+                }
+            ],
+        },
+        "garrisons": [
+            {
+                "camp": "op1",
+                "city": "c1",
+                "army": "a1",
+                "commander": "Triệu Vân",
+                "units": 5000,
+                "people": 5000,
+                "capacity": 10000,
+                "morale": 50,
+                "wounded": False,
+                "fighting": False,
+                "solo": False,
+                "groups": [{"count": 5000, "speed": 60}],
+            }
+        ],
+    }
+    op_gw = _FakeBinhManGateway(
+        states_by_city={"c1": op_state},
+        overview={"patrols": [[112, 100, 1]]},
+        sectors={(3, 3): {"settlements": [{"id": "s10", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 112, "y": 100, "fighting": False}]}},
+    )
+    op_prof = BinhManProfile(
+        bases={
+            "op1": BinhManBaseConfig(
+                base_id="op1",
+                base_kind="outpost",
+                name="Trại 1",
+                enabled=True,
+                from_city_id="c1",
+                radius=25,
+                man_types=["uy-quoc"],
+                army_ids=["a1"],
+                auto_move_camp=True,
+                approach_distance=2,
+                auto_train_morale=True,
+                min_morale=80,
+            )
+        }
+    )
+    op_logs = []
+    op_task = BinhManTask(op_gw, op_prof, BattleTacticsConfig(), notify=op_logs.append)
+    assert op_task.run_step() == "waiting_morale"
+    assert not any(c[0] == "outpost_order" and c[1] in ("move", "train-hall") for c in op_gw.calls)
+    assert any("trước khi dời trại" in m for m in op_logs)

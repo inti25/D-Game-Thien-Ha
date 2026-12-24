@@ -73,6 +73,7 @@ from .profile import (
     merge_research_plans,
 )
 from .runtime import AccountSession, WorkspaceManager
+from .tasks.base import format_duration_s
 
 BG = "#14161f"
 BG_DEEP = "#0d0e15"
@@ -1084,14 +1085,16 @@ class DThienHaApp(tk.Tk):
 
         f_scan = ttk.LabelFrame(bot, text="📍 Xem trước mục tiêu", style="Card.TLabelframe")
         f_scan.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        self.bm_scan_tree = ttk.Treeview(f_scan, columns=("coords", "dist", "state"), show="tree headings", height=6)
+        self.bm_scan_tree = ttk.Treeview(f_scan, columns=("coords", "dist", "march", "state"), show="tree headings", height=6)
         self.bm_scan_tree.heading("#0", text="Mục tiêu")
         self.bm_scan_tree.heading("coords", text="Tọa độ")
         self.bm_scan_tree.heading("dist", text="Cách")
+        self.bm_scan_tree.heading("march", text="Hành quân")
         self.bm_scan_tree.heading("state", text="Trạng thái")
         self.bm_scan_tree.column("#0", width=130)
         self.bm_scan_tree.column("coords", width=85, anchor="center")
         self.bm_scan_tree.column("dist", width=60, anchor="e")
+        self.bm_scan_tree.column("march", width=75, anchor="e")
         self.bm_scan_tree.column("state", width=90, anchor="center")
         self.bm_scan_tree.pack(fill="both", expand=True, padx=4, pady=4)
 
@@ -1385,7 +1388,8 @@ class DThienHaApp(tk.Tk):
                 st_lbl = "Đang đánh" if s.get("fighting") else "Trống"
                 camp = str(s.get("camp") or "")
                 lbl = format_man_target_label(camp) if camp in MAN_CATALOG else str(s.get("title") or camp)
-                self.bm_scan_tree.insert("", "end", text=lbl, values=(f"({s.get('x')}, {s.get('y')})", f"{s.get('distance')} ô", st_lbl))
+                march_lbl = format_duration_s(s["march_seconds"]) if s.get("march_seconds") is not None else "—"
+                self.bm_scan_tree.insert("", "end", text=lbl, values=(f"({s.get('x')}, {s.get('y')})", f"{s.get('distance')} ô", march_lbl, st_lbl))
         self._run_bg(_work, _done)
 
     def _on_bm_claim_emblems(self) -> None:

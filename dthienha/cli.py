@@ -67,6 +67,7 @@ from .profile import (
     normalize_shared_targets,
 )
 from .session_store import SessionCookieStore
+from .tasks.base import format_duration_s
 from .tasks.binh_man import BinhManTask, scan_man_sites_for_base
 from .tasks.building import BuildingTask
 from .tasks.craft import (
@@ -941,7 +942,8 @@ def _cmd_binh_man(args: argparse.Namespace) -> int:
         print(f"Quét quanh {bcfg.name or target_id} ({ox}, {oy}) · R={bcfg.radius}: {len(sites)} mục tiêu")
         for s in sites:
             flag = " [Đang đánh]" if s.fighting else ""
-            print(f"  - {format_man_target_label(s.camp)} @ ({s.x}, {s.y}) cách {s.distance:.1f} ô | id={s.site_id}{flag}")
+            march_txt = f" | hành quân ~{format_duration_s(s.march_seconds)}" if s.march_seconds is not None else ""
+            print(f"  - {format_man_target_label(s.camp)} @ ({s.x}, {s.y}) cách {s.distance:.1f} ô{march_txt} | id={s.site_id}{flag}")
         return 0
 
     task = BinhManTask(

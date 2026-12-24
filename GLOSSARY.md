@@ -65,7 +65,7 @@ Một tuyến ải PvE theo chương (*Sơn tặc*, *Đổng Trác*, *Quan Độ
 _Avoid_: Farm map, dungeon, mission ID
 
 **Sĩ khí tối thiểu**:
-Ngưỡng sĩ khí tối thiểu (từ 20 đến 100) mà toàn bộ đội quân được chọn phải đạt trước khi xuất quân đi **Chiến dịch Thảo phạt**.
+Ngưỡng sĩ khí mục tiêu (từ 20 đến 100) mà toàn bộ **Đội quân** được chọn phải đạt để đủ chuẩn giao chiến trong **Chiến dịch Thảo phạt** hoặc **Bình Man**.
 _Avoid_: min_morale, sàn sĩ khí, ngưỡng luyện
 
 **Mục tiêu Luyện Sĩ khí**:
@@ -197,3 +197,7 @@ _Avoid_: Cầm hoạch, capture skill, bắt tướng mù quáng
 **Phù hiệu Man tộc**:
 Vật phẩm bộ tộc thu được khi thắng **Trại Man**, dùng đổi Uy danh và **Quân giới** đặc biệt theo từng mốc hoặc bán lấy Vàng.
 _Avoid_: Emblem, huy hiệu quái, man token
+
+**Thời gian Hành quân**:
+Thời lượng di chuyển một chiều từ **Căn cứ** tới mục tiêu trên Sơn Hà Đồ, tính theo khoảng cách và tốc độ trung bình gia quyền theo quân số của toàn bộ **Đội quân** xuất kích.
+_Avoid_: travel time, march_s, thời gian đi bộ

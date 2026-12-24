@@ -673,8 +673,14 @@ def calc_civic_aid(aid_id: str, city_id: str, people_cap: int, anger: float) -> 
 
 
 def calc_morale_gain(barracks_level: int) -> int:
-    """Sĩ khí tăng mỗi lượt huấn luyện (hàm Yr trong play-ANGR2TOV.js)."""
+    """Sĩ khí tăng mỗi lượt huấn luyện (hàm Yr/oo trong play-UDOGVGUW.js)."""
     return 10 + (max(1, int(barracks_level)) - 1) // 3
+
+
+def calc_morale_round_seconds(barracks_level: int) -> int:
+    """Thời gian một lượt luyện sĩ khí theo giây (hàm K$ trong play-UDOGVGUW.js)."""
+    lv = max(1, int(barracks_level or 1))
+    return math.ceil(1800.0 / (1.0 + 0.055 * (lv - 1)))
 
 
 def barracks_slots_for_level(level: int) -> int:
@@ -747,12 +753,14 @@ def calc_train_morale(
     else:
         quick = 0
     grain = math.ceil(max(0, people) / 2) * rounds
+    seconds = quick * 10 + (rounds - quick) * calc_morale_round_seconds(barracks_level)
     return {
         "rounds": rounds,
         "quick": quick,
         "amount": gain * rounds,
         "grain": grain,
         "goal": goal,
+        "seconds": seconds,
     }
 
 
@@ -843,6 +851,7 @@ def calc_recruit_max(
 
 WORLD_MAP_SIZE = 512
 MAP_SECTOR_SIZE = 32
+DEFAULT_MARCH_SPEED = 60.0
 
 CAPTURE_RULES_MAN_ELITE = "man-elite-v1"
 CAPTURE_COIN_COST = 5
@@ -1013,3 +1022,54 @@ def calc_works_capacity(works_level: int) -> int:
     """Sức chứa Võ tướng tại Võ Tướng Phủ (cấp 1 có 5 vị trí, mỗi cấp thêm 1)."""
     lv = int(works_level or 0)
     return (4 + lv) if lv > 0 else 0
+
+
+def calc_march_speed(armies: list[dict[str, Any]]) -> float:
+    """Tốc độ hành quân trung bình gia quyền theo quân số (hàm Ee trong play-UDOGVGUW.js)."""
+    weighted_sum = 0.0
+    total_units = 0.0
+    for army in armies or []:
+        if not isinstance(army, dict):
+            continue
+        used_groups = False
+        for grp in army.get("groups") or []:
+            if not isinstance(grp, dict):
+                continue
+            try:
+                cnt = float(grp.get("count") or 0)
+                spd = float(grp.get("speed") or 0)
+            except (TypeError, ValueError):
+                continue
+            if cnt > 0 and spd > 0:
+                weighted_sum += cnt * spd
+                total_units += cnt
+                used_groups = True
+        if not used_groups:
+            try:
+                spd = float(army.get("marchSpeed") or 0)
+                cnt = float(army.get("units") or army.get("people") or 0)
+            except (TypeError, ValueError):
+                continue
+            if cnt > 0 and spd > 0:
+                weighted_sum += cnt * spd
+                total_units += cnt
+    return (weighted_sum / total_units) if total_units > 0 else DEFAULT_MARCH_SPEED
+
+
+def calc_march_seconds(distance_cells: float, speed: float = DEFAULT_MARCH_SPEED) -> int:
+    """Thời gian hành quân một chiều theo giây (hàm op trong play-UDOGVGUW.js)."""
+    dist = max(0.0, float(distance_cells or 0.0))
+    spd = float(speed) if speed and float(speed) > 0 else DEFAULT_MARCH_SPEED
+    return max(1, math.ceil(3600.0 * dist / spd - 1e-9))
+
+
+def calc_route_march_seconds(
+    origin_x: int,
+    origin_y: int,
+    target_x: int,
+    target_y: int,
+    speed: float = DEFAULT_MARCH_SPEED,
+) -> tuple[float, int]:
+    """Tính khoảng cách (ô) và Thời gian Hành quân một chiều (giây) (hàm Zi trong play-UDOGVGUW.js)."""
+    cells = math.hypot(target_x - origin_x, target_y - origin_y)
+    return cells, calc_march_seconds(cells, speed)
