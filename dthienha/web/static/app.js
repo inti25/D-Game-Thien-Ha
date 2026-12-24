@@ -3020,6 +3020,13 @@ function renderBinhManTab(root) {
         .join("")
     : `<tr><td colspan="5" class="hint" style="text-align:center;">Chưa có căn cứ nào. Bấm "Đồng bộ Căn cứ" để tải Thành trì &amp; Doanh trại.</td></tr>`;
 
+  const formatManTargetName = (campId, fallbackTitle, fallbackLevel) => {
+    const spec = manTribes[campId];
+    if (spec?.kind === "festival") return `Hội · ${esc(spec.title || fallbackTitle || campId)}`;
+    if (spec) return `Lv.${spec.level ?? fallbackLevel ?? 0} ${esc(spec.title || fallbackTitle || campId)}`;
+    return `Lv.${fallbackLevel ?? 0} ${esc(fallbackTitle || campId)}`;
+  };
+
   let detailHtml = `<p class="hint">Chọn một Căn cứ ở bảng bên trái để cấu hình chi tiết.</p>`;
   if (selCfg) {
     const isOutpost = selCfg.base_kind === "outpost";
@@ -3032,9 +3039,17 @@ function renderBinhManTab(root) {
       .map((tid) => {
         const spec = manTribes[tid] || { title: tid, level: 0, troops_min: 0, troops_max: 0 };
         const checked = (selCfg.man_types || []).includes(tid) ? "checked" : "";
+        const nameTxt = formatManTargetName(tid, spec.title, spec.level);
+        if (spec.kind === "festival") {
+          const sealsTxt = spec.seals ? ` · ${spec.seals} Ấn` : "";
+          return `<label style="min-width:195px;">
+            <input type="checkbox" data-bm-tribe="${esc(tid)}" ${checked}>
+            ${nameTxt} <small class="hint">(${fmtNum(spec.troops_min)}${sealsTxt})</small>
+          </label>`;
+        }
         return `<label style="min-width:175px;">
           <input type="checkbox" data-bm-tribe="${esc(tid)}" ${checked}>
-          Lv.${spec.level} ${esc(spec.title)} <small class="hint">(${fmtNum(spec.troops_min)}–${fmtNum(spec.troops_max)})</small>
+          ${nameTxt} <small class="hint">(${fmtNum(spec.troops_min)}–${fmtNum(spec.troops_max)})</small>
         </label>`;
       })
       .join("");
@@ -3060,7 +3075,7 @@ function renderBinhManTab(root) {
         <label>Số lượt tối đa <input id="bm-max-runs" class="num-sm" type="number" min="0" value="${selCfg.max_runs ?? 0}" title="0 = không giới hạn"></label>
       </div>
       <div class="field" style="margin-bottom:8px;">
-        <label>Bộ tộc Man mục tiêu</label>
+        <label>Mục tiêu (Trại Man &amp; Quân hội)</label>
         <div class="form-row" style="flex-wrap:wrap;gap:6px 12px;">${tribeChecks}</div>
       </div>
       <div class="form-row" style="flex-wrap:wrap;gap:8px 14px;margin-bottom:8px;">
@@ -3104,16 +3119,41 @@ function renderBinhManTab(root) {
   const scanSites = state.binhManScanSites || [];
   const scanRowsHtml = scanSites.length
     ? scanSites
-        .map(
-          (s) => `<tr>
-            <td>Lv.${s.level} ${esc(s.title)}</td>
+        .map((s) => {
+          const nameTxt = s.kind === "festival"
+            ? `Hội · ${esc(s.title)}`
+            : formatManTargetName(s.camp, s.title, s.level);
+          return `<tr>
+            <td>${nameTxt}</td>
             <td class="center">(${s.x}, ${s.y})</td>
             <td class="num">${s.distance} ô</td>
             <td class="center">${s.fighting ? "⚔️ Đang đánh" : "🟢 Trống"}</td>
-          </tr>`,
-        )
+          </tr>`;
+        })
         .join("")
-    : `<tr><td colspan="4" class="hint" style="text-align:center;">Bấm "Quét Trại Man" để xem các mục tiêu quanh căn cứ đang chọn.</td></tr>`;
+    : `<tr><td colspan="4" class="hint" style="text-align:center;">Bấm "Quét mục tiêu" để xem các mục tiêu quanh căn cứ đang chọn.</td></tr>`;
+
+  const festival = data.festival || null;
+  let festivalHtml = "";
+  if (festival && festival.active && festival.counters) {
+    const cap = festival.cap ?? 0;
+    const pills = Object.values(festival.counters)
+      .map((c) => {
+        const heldTxt = c.held ? ` (giữ ${c.held})` : "";
+        const avail = c.available ?? c.left;
+        return `<span class="pill ${avail > 0 ? "ok" : ""}" style="margin-right:4px;">${esc(c.title)}: ${c.left}/${cap}${heldTxt}</span>`;
+      })
+      .join("");
+    if (pills) festivalHtml = pills;
+  } else if (festival && !festival.active) {
+    const phaseTxt =
+      festival.phase === "before"
+        ? "Chưa mở"
+        : festival.error
+          ? "Không tải được"
+          : "Hết sự kiện";
+    festivalHtml = `<span class="pill" style="margin-right:4px;">Quân hội: ${phaseTxt}</span>`;
+  }
 
   const emblemHtml = manCollection.length
     ? manCollection
@@ -3130,15 +3170,15 @@ function renderBinhManTab(root) {
         <span>🏹 Bình Man Đa Căn Cứ (Thành trì &amp; Doanh trại)</span>
         <div class="form-row" style="margin:0;">
           <button id="btn-bm-sync" type="button" class="btn-primary btn-sm">🔄 Đồng bộ Căn cứ</button>
-          <button id="btn-bm-scan" type="button" class="btn-sm">🔍 Quét Trại Man</button>
+          <button id="btn-bm-scan" type="button" class="btn-sm">🔍 Quét mục tiêu</button>
           <button id="btn-bm-claim" type="button" class="btn-sm">🏅 Đổi Phù hiệu</button>
           <button id="btn-tgl-bm" type="button" class="btn-success btn-sm">▶️ Bắt đầu Bình Man</button>
         </div>
       </div>
-      <div class="form-row" style="margin-bottom:4px;">
+      <div class="form-row" style="margin-bottom:4px;flex-wrap:wrap;gap:6px 10px;">
         <label><input id="bm-auto-claim" type="checkbox" ${bm.auto_claim_emblems ? "checked" : ""}> Tự động đổi Phù hiệu Man tộc khi đủ mốc</label>
         <label>Chu kỳ lặp <input id="bm-interval" class="num-sm" type="number" min="2" max="600" value="${bm.interval_seconds ?? 10}">s</label>
-        <span style="margin-left:auto;">${emblemHtml}</span>
+        <span style="margin-left:auto;display:flex;flex-wrap:wrap;gap:4px;align-items:center;">${festivalHtml}${emblemHtml}</span>
       </div>
     </div>
 
@@ -3147,7 +3187,7 @@ function renderBinhManTab(root) {
         <div class="card-title"><span>🗺️ Danh sách Căn cứ</span></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th class="center">Bật</th><th>Căn cứ</th><th class="center">R</th><th>Bộ tộc</th><th class="center">Đội</th></tr></thead>
+            <thead><tr><th class="center">Bật</th><th>Căn cứ</th><th class="center">R</th><th>Mục tiêu</th><th class="center">Đội</th></tr></thead>
             <tbody>${baseRowsHtml}</tbody>
           </table>
         </div>
@@ -3160,10 +3200,10 @@ function renderBinhManTab(root) {
 
     <div class="grid-2">
       <div class="card">
-        <div class="card-title"><span>📍 Xem trước Trại Man</span></div>
+        <div class="card-title"><span>📍 Xem trước mục tiêu</span></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Bộ tộc</th><th class="center">Tọa độ</th><th class="num">Khoảng cách</th><th class="center">Trạng thái</th></tr></thead>
+            <thead><tr><th>Mục tiêu</th><th class="center">Tọa độ</th><th class="num">Khoảng cách</th><th class="center">Trạng thái</th></tr></thead>
             <tbody>${scanRowsHtml}</tbody>
           </table>
         </div>
@@ -4479,6 +4519,17 @@ function bindEvents() {
         !(state.selectedCraftCityId && state.stateByCity[state.selectedCraftCityId]?.workshops)
       ) {
         syncCraft(state.selectedCraftCityId, { silent: true });
+      }
+      if (
+        state.activeTab === "binhman" &&
+        currentAccount()?.logged_in &&
+        !currentAccount()?.session_expired &&
+        !state._bmLoading
+      ) {
+        state._bmLoading = true;
+        refreshBinhManData($("tab-root")).finally(() => {
+          state._bmLoading = false;
+        });
       }
     };
   });

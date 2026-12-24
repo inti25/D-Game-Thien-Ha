@@ -133,6 +133,7 @@ from .tasks.binh_man import (
     TargetLockRegistry,
     claim_ready_man_emblems,
     scan_man_sites_for_base,
+    summarize_festival_status,
 )
 from .tasks.building import BuildingTask
 from .tasks.craft import (
@@ -1551,12 +1552,14 @@ class AccountSession:
             )
 
         man_collection = list(((state.get("services") or {}).get("missions") or {}).get("manCollection") or [])
+        festival = summarize_festival_status(self.gateway)
         return {
             "binh_man": self.profile.binh_man.to_dict(),
             "cities": cities_out,
             "outposts": outposts_out,
             "armies_by_city": armies_by_city,
             "man_collection": man_collection,
+            "festival": festival,
             "task_status": self.engine.get_status("binhman"),
             "task_running": self.engine.is_running("binhman"),
         }

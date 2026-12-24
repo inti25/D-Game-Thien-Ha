@@ -159,12 +159,16 @@ _Avoid_: Online gift, quà trực tuyến, mốc phút
 ## Bình Man & Sơn Hà Đồ
 
 **Bình Man**:
-Tác vụ tự động quét và xuất quân đánh **Trại Man** quanh nhiều **Căn cứ** song song, tách biệt khỏi **Chiến dịch Thảo phạt**.
+Tác vụ tự động quét và xuất quân đánh **Trại Man** và **Quân hội** quanh nhiều **Căn cứ** song song, tách biệt khỏi **Chiến dịch Thảo phạt**.
 _Avoid_: Farm Man, auto quái, đánh Man thủ công
 
 **Trại Man**:
 Mục tiêu dã ngoại thuộc 7 bộ tộc trên Sơn Hà Đồ (*Uy Quốc*, *Tiên Ti*, *Ô Hoàn*, *Sơn Việt*, *Khương Để*, *Nữ Chân*, *Hung Nô*) mà người chơi xuất quân tiêu diệt hoặc **Bắt sống** **Tướng Man tộc**.
 _Avoid_: Bãi quái, mob, dungeon node, Man Thường
+
+**Quân hội**:
+Mục tiêu dã ngoại theo sự kiện trên Sơn Hà Đồ (*Tuyết Khấu*, *Hắc Phong Kỵ*) có hạn mức lượt thắng tích lũy theo ngày, không thuộc 7 bộ tộc **Trại Man** và không rơi **Phù hiệu Man tộc** hay **Tướng Man tộc**.
+_Avoid_: Tuyết khẩu, Man sự kiện, boss hội, vd27
 
 **Doanh trại**:
 Căn cứ dã ngoại lưu động do người chơi dựng trên Sơn Hà Đồ, có thể dời vị trí để áp sát **Trại Man**, luyện sĩ khí bằng Lương kho trại và tiếp nhận **Đội quân** từ một **Thành trì** quản quân để xuất kích.

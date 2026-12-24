@@ -12,6 +12,8 @@ from dthienha.catalog import (
     MAN_LEVEL_TO_ID,
     calc_outpost_move_range,
     calc_works_capacity,
+    format_man_target_label,
+    is_festival_man,
     outpost_hall_slots,
 )
 from dthienha.cli import main as cli_main
@@ -36,12 +38,21 @@ from dthienha.web.app import create_app
 
 
 class _FakeBinhManGateway:
-    def __init__(self, states_by_city=None, overview=None, sectors=None, quotes=None):
+    def __init__(self, states_by_city=None, overview=None, sectors=None, quotes=None, festival=None):
         self.states_by_city = dict(states_by_city or {})
         self.main_state = next(iter(self.states_by_city.values()), {})
         self.overview = overview or {"patrols": [], "settlements": []}
         self.sectors = sectors or {}
         self.quotes = quotes or {}
+        self.festival = (
+            festival
+            if festival is not None
+            else {
+                "phase": "active",
+                "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]},
+                "counters": [{"left": 4, "held": 0}, {"left": 4, "held": 0}],
+            }
+        )
         self.calls = []
 
     def get_state(self, city_id=None, *, full_sync=False):
@@ -56,6 +67,12 @@ class _FakeBinhManGateway:
     def get_map_sector(self, cx, cy, *, city_id=None):
         self.calls.append(("map_sector", cx, cy))
         return self.sectors.get((cx, cy), {"settlements": []})
+
+    def get_festival(self, *, city_id=None):
+        self.calls.append(("get_festival",))
+        if callable(self.festival):
+            return self.festival()
+        return self.festival
 
     def quote_outpost_move(self, camp_id, x, y, *, city_id=None):
         self.calls.append(("quote_move", camp_id, x, y))
@@ -96,11 +113,27 @@ class _FakeBinhManGateway:
 
 
 def test_man_catalog_and_formulas():
-    assert len(MAN_CATALOG) == 7
+    assert len(MAN_CATALOG) == 9
     assert MAN_CATALOG["nam-man"]["title"] == "Nữ Chân"
     assert MAN_LEVEL_TO_ID[1] == "uy-quoc"
     assert MAN_LEVEL_TO_ID[7] == "hung-no"
     assert MAN_ID_TO_LEVEL["hung-no"] == 7
+    assert MAN_LEVEL_TO_ID[8] == "vd27-snow"
+    assert MAN_LEVEL_TO_ID[9] == "vd27-wind"
+    assert MAN_CATALOG["vd27-snow"]["title"] == "Tuyết Khấu"
+    assert MAN_CATALOG["vd27-snow"]["troops_min"] == 19600
+    assert MAN_CATALOG["vd27-snow"]["troops_max"] == 19600
+    assert MAN_CATALOG["vd27-wind"]["title"] == "Hắc Phong Kỵ"
+    assert MAN_CATALOG["vd27-wind"]["troops_min"] == 94600
+    assert MAN_CATALOG["vd27-wind"]["troops_max"] == 94600
+    assert is_festival_man("vd27-snow") is True
+    assert is_festival_man("vd27-wind") is True
+    assert is_festival_man("uy-quoc") is False
+    assert format_man_target_label("vd27-snow") == "Hội · Tuyết Khấu"
+    assert format_man_target_label("vd27-snow", include_troops=True) == "Hội · Tuyết Khấu (19.600)"
+    assert format_man_target_label("vd27-wind", include_troops=True) == "Hội · Hắc Phong Kỵ (94.600)"
+    assert format_man_target_label("uy-quoc") == "Lv.1 Uy Quốc"
+    assert format_man_target_label("uy-quoc", include_troops=True) == "Lv.1 Uy Quốc (3.600–4.950)"
 
     assert calc_outpost_move_range(0) == 5
     assert calc_outpost_move_range(5) == 6
@@ -568,3 +601,489 @@ def test_inspect_battles_shows_man_catalog_title(tmp_path):
     )
     res = sess.inspect_battles()
     assert res["runs"][0]["camp_title"] == "Nữ Chân"
+
+
+def _make_city_state(city_id="c1", x=100, y=100, army_id="a1", extra_cities=None, outposts=None, garrisons=None):
+    return {
+        "world": {"clock": {"now": 1000}},
+        "city": {"id": city_id, "title": f"Thành {city_id}", "x": x, "y": y, "buildings": [{"type": "works", "level": 5}]},
+        "colonies": {
+            "main": {"id": "c1", "title": "Thành c1", "x": 100, "y": 100},
+            "cities": extra_cities or [],
+        },
+        "officers": [],
+        "services": {
+            "missions": {"active": None, "additional": [], "manCollection": []},
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {"id": army_id, "officerTitle": f"Tướng {army_id}", "units": 20000, "morale": 90, "status": "idle", "wounded": False},
+                ],
+            },
+        },
+        "outposts": {"items": outposts or [], "tech": 0},
+        "garrisons": garrisons or [],
+    }
+
+
+def test_festival_priority_and_nearest_among_festival_targets():
+    # Uy Quốc rất gần (cách 2 ô), Hắc Phong Kỵ cách 10 ô, Tuyết Khấu cách 6 ô
+    gw = _FakeBinhManGateway(
+        overview={"patrols": [[102, 100, 1], [110, 100, 9], [106, 100, 8]]},
+        sectors={
+            (3, 3): {
+                "settlements": [
+                    {"id": "s_uy", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 102, "y": 100, "fighting": False},
+                    {"id": "s_wind", "kind": "man", "camp": "vd27-wind", "level": 9, "x": 110, "y": 100, "fighting": False},
+                    {"id": "s_snow", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 106, "y": 100, "fighting": False},
+                ]
+            }
+        },
+    )
+    scanner = ManMapScanner(gw)
+    # Ưu tiên Quân hội hơn Trại Man thường, giữa Tuyết Khấu (6) & Hắc Phong Kỵ (10) chọn Tuyết Khấu
+    site = scanner.find_nearest(100, 100, 20, ["uy-quoc", "vd27-snow", "vd27-wind"])
+    assert site is not None
+    assert site.site_id == "s_snow"
+    assert site.camp == "vd27-snow"
+    assert site.to_dict()["kind"] == "festival"
+
+    # Khi chỉ còn uy-quoc và vd27-wind -> chọn Hắc Phong Kỵ (10) trước Uy Quốc (2)
+    site2 = scanner.find_nearest(100, 100, 20, ["uy-quoc", "vd27-wind"])
+    assert site2 is not None
+    assert site2.site_id == "s_wind"
+    assert site2.camp == "vd27-wind"
+
+
+def test_festival_quota_exhausted_fallback_and_log_once():
+    c1_state = _make_city_state("c1", 100, 100, "a1")
+    quota_state = {"left_snow": 0, "left_wind": 0, "phase": "active"}
+
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": c1_state},
+        overview={"patrols": [[102, 100, 1], [104, 100, 8]]},
+        sectors={
+            (3, 3): {
+                "settlements": [
+                    {"id": "s_uy", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 102, "y": 100, "fighting": False},
+                    {"id": "s_snow", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 104, "y": 100, "fighting": False},
+                ]
+            }
+        },
+        festival=lambda: {
+            "phase": quota_state["phase"],
+            "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]},
+            "counters": [{"left": quota_state["left_snow"], "held": 0}, {"left": quota_state["left_wind"], "held": 0}],
+        },
+    )
+
+    # 1) Có chọn cả Quân hội + Uy Quốc, Quân hội hết lượt -> rơi về Uy Quốc
+    logs = []
+    prof_mix = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["vd27-snow", "uy-quoc"],
+                army_ids=["a1"],
+            )
+        }
+    )
+    task_mix = BinhManTask(gw, prof_mix, BattleTacticsConfig(), notify=logs.append)
+    assert task_mix.run_step() == "launched"
+    launch = next(c for c in gw.calls if c[0] == "district" and c[1] == "launch-campaign")
+    assert launch[2] == "uy-quoc"
+
+    # 2) Chỉ chọn Quân hội, hết lượt -> chờ 60s, chỉ log 1 lần qua nhiều run_step
+    gw.calls.clear()
+    logs.clear()
+    prof_only = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["vd27-snow"],
+                army_ids=["a1"],
+            )
+        }
+    )
+    task_only = BinhManTask(gw, prof_only, BattleTacticsConfig(), notify=logs.append)
+    assert task_only.run_step() == "festival_quota_exhausted"
+    assert task_only.suggested_wait_seconds() == 60.0
+    assert task_only.run_step() == "festival_quota_exhausted"
+    assert len([m for m in logs if "hết lượt" in m]) == 1
+    assert not any(c[0] == "district" for c in gw.calls)
+
+    # 3) Khi hồi lượt (và cache invalidate) -> tự xuất quân lại
+    quota_state["left_snow"] = 2
+    task_only.festival_tracker.invalidate()
+    assert task_only.run_step() == "launched"
+    launch2 = next(c for c in gw.calls if c[0] == "district" and c[1] == "launch-campaign")
+    assert launch2[2] == "vd27-snow"
+    assert json.loads(launch2[3])[3] == 8
+
+
+def test_festival_multi_base_shares_last_quota_in_same_cycle():
+    c1_state = _make_city_state(
+        "c1",
+        100,
+        100,
+        "a1",
+        extra_cities=[{"id": "c2", "title": "Thành c2", "x": 100, "y": 100}],
+    )
+    c2_state = _make_city_state("c2", 100, 100, "a2")
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": c1_state, "c2": c2_state},
+        overview={"patrols": [[105, 100, 8], [102, 100, 1]]},
+        sectors={
+            (3, 3): {
+                "settlements": [
+                    {"id": "s_snow", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 105, "y": 100, "fighting": False},
+                    {"id": "s_uy", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 102, "y": 100, "fighting": False},
+                ]
+            }
+        },
+        festival={
+            "phase": "active",
+            "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]},
+            "counters": [{"left": 1, "held": 0}, {"left": 0, "held": 0}],
+        },
+    )
+    prof = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["vd27-snow", "uy-quoc"],
+                army_ids=["a1"],
+            ),
+            "c2": BinhManBaseConfig(
+                base_id="c2",
+                base_kind="city",
+                name="Thành 2",
+                enabled=True,
+                radius=20,
+                man_types=["vd27-snow", "uy-quoc"],
+                army_ids=["a2"],
+            ),
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    assert task.run_step() == "launched"
+    launches = [c for c in gw.calls if c[0] == "district" and c[1] == "launch-campaign"]
+    assert len(launches) == 2
+    targets_by_city = {c[4]: c[2] for c in launches}
+    assert targets_by_city["c1"] == "vd27-snow"
+    assert targets_by_city["c2"] == "uy-quoc"
+
+
+def test_festival_inactive_keeps_profile_and_skips_festival_target():
+    c1_state = _make_city_state("c1", 100, 100, "a1")
+    prof = BinhManProfile.from_dict(
+        {
+            "bases": {
+                "c1": {
+                    "base_id": "c1",
+                    "base_kind": "city",
+                    "name": "Thành 1",
+                    "enabled": True,
+                    "radius": 20,
+                    "man_types": ["vd27-snow", "uy-quoc"],
+                    "army_ids": ["a1"],
+                }
+            }
+        }
+    )
+    assert prof.bases["c1"].man_types == ["vd27-snow", "uy-quoc"]
+
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": c1_state},
+        overview={"patrols": [[105, 100, 8], [102, 100, 1]]},
+        sectors={
+            (3, 3): {
+                "settlements": [
+                    {"id": "s_snow", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 105, "y": 100, "fighting": False},
+                    {"id": "s_uy", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 102, "y": 100, "fighting": False},
+                ]
+            }
+        },
+        festival={
+            "phase": "shop",
+            "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]},
+            "counters": [{"left": 0, "held": 0}, {"left": 0, "held": 0}],
+        },
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    assert task.run_step() == "launched"
+    launch = next(c for c in gw.calls if c[0] == "district" and c[1] == "launch-campaign")
+    assert launch[2] == "uy-quoc"
+    assert prof.bases["c1"].man_types == ["vd27-snow", "uy-quoc"]
+
+
+def test_festival_api_not_called_when_only_regular_tribes_selected():
+    c1_state = _make_city_state("c1", 100, 100, "a1")
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": c1_state},
+        overview={"patrols": [[102, 100, 1]]},
+        sectors={
+            (3, 3): {
+                "settlements": [
+                    {"id": "s_uy", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 102, "y": 100, "fighting": False},
+                ]
+            }
+        },
+    )
+    prof = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Thành 1",
+                enabled=True,
+                radius=20,
+                man_types=["uy-quoc"],
+                army_ids=["a1"],
+            )
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    assert task.run_step() == "launched"
+    assert not any(c[0] == "get_festival" for c in gw.calls)
+
+
+def test_inspect_binhman_api_includes_festival(tmp_path):
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
+    client = TestClient(app)
+    client.post("/api/accounts", json={"username": "fest_u", "server_id": "S1"})
+    key = "fest_u @ S1"
+    sess = app.state.manager.get_session(key)
+    sess.logged_in = True
+    sess.gateway = _FakeBinhManGateway(
+        states_by_city={"c1": _make_city_state("c1", 100, 100, "a1")},
+        festival={
+            "phase": "active",
+            "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]},
+            "counters": [{"left": 5, "held": 1}, {"left": 3, "held": 0}],
+        },
+    )
+    resp = client.get(f"/api/accounts/{key}/binhman")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["festival"]["active"] is True
+    assert body["festival"]["cap"] == 6
+    assert body["festival"]["counters"]["vd27-snow"]["left"] == 5
+    assert body["festival"]["counters"]["vd27-snow"]["held"] == 1
+    assert body["festival"]["counters"]["vd27-wind"]["left"] == 3
+
+
+def test_parse_festival_payload_held_and_explicit_available():
+    from dthienha.tasks.binh_man import parse_festival_payload
+
+    parsed = parse_festival_payload(
+        {
+            "phase": "active",
+            "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]},
+            "counters": [{"left": 1, "held": 1}, {"left": 4, "held": 1, "available": 3}],
+        }
+    )
+    assert parsed["active"] is True
+    assert parsed["daily"] == 2
+    assert parsed["cap"] == 6
+    assert parsed["counters"]["vd27-snow"]["left"] == 1
+    assert parsed["counters"]["vd27-snow"]["held"] == 1
+    assert parsed["counters"]["vd27-snow"]["available"] == 1
+    assert parsed["counters"]["vd27-wind"]["available"] == 3
+
+
+def test_festival_api_error_fallback_and_summary():
+    from dthienha.gateway import GatewayError
+    from dthienha.tasks.binh_man import summarize_festival_status
+
+    c1_state = _make_city_state("c1", 100, 100, "a1")
+
+    def _boom():
+        raise GatewayError("festival unavailable", status=503)
+
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": c1_state},
+        overview={"patrols": [[102, 100, 1], [104, 100, 8]]},
+        sectors={
+            (3, 3): {
+                "settlements": [
+                    {"id": "s_uy", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 102, "y": 100, "fighting": False},
+                    {"id": "s_snow", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 104, "y": 100, "fighting": False},
+                ]
+            }
+        },
+        festival=_boom,
+    )
+
+    summary = summarize_festival_status(gw)
+    assert summary["active"] is False
+    assert summary["phase"] == ""
+    assert "festival unavailable" in summary["error"]
+
+    # Mixed base still falls back to regular uy-quoc
+    prof_mix = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1", base_kind="city", name="Thành 1", enabled=True, radius=20, man_types=["vd27-snow", "uy-quoc"], army_ids=["a1"]
+            )
+        }
+    )
+    task_mix = BinhManTask(gw, prof_mix, BattleTacticsConfig(), notify=lambda _m: None)
+    assert task_mix.run_step() == "launched"
+    assert next(c for c in gw.calls if c[0] == "district" and c[1] == "launch-campaign")[2] == "uy-quoc"
+
+    # Festival-only base returns festival_unavailable with 60s wait and logs once
+    logs = []
+    prof_only = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1", base_kind="city", name="Thành 1", enabled=True, radius=20, man_types=["vd27-snow"], army_ids=["a1"]
+            )
+        }
+    )
+    task_only = BinhManTask(gw, prof_only, BattleTacticsConfig(), notify=logs.append)
+    assert task_only.run_step() == "festival_unavailable"
+    assert task_only.suggested_wait_seconds() == 60.0
+    assert task_only.run_step() == "festival_unavailable"
+    assert len(logs) == 1
+
+
+def test_festival_launch_error_invalidates_without_false_exhausted():
+    from dthienha.gateway import GatewayError
+
+    c1_state = _make_city_state("c1", 100, 100, "a1")
+
+    class _FlakyLaunchGw(_FakeBinhManGateway):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.fail_once = True
+
+        def district_action(self, action, target="", option="", *, city_id=None, command=None):
+            self.calls.append(("district", action, target, option, city_id))
+            if self.fail_once and action == "launch-campaign":
+                self.fail_once = False
+                raise GatewayError("Mục tiêu vừa bị đánh mất", status=409)
+            return {"ok": True}
+
+    gw = _FlakyLaunchGw(
+        states_by_city={"c1": c1_state},
+        overview={"patrols": [[104, 100, 8]]},
+        sectors={(3, 3): {"settlements": [{"id": "s_snow", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 104, "y": 100, "fighting": False}]}},
+        festival={"phase": "active", "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]}, "counters": [{"left": 2, "held": 0}, {"left": 0, "held": 0}]},
+    )
+    logs = []
+    prof = BinhManProfile(
+        bases={"c1": BinhManBaseConfig(base_id="c1", base_kind="city", name="Thành 1", enabled=True, radius=20, man_types=["vd27-snow"], army_ids=["a1"])}
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=logs.append)
+    assert task.run_step() == "launch_failed"
+    assert not any("hết lượt" in m for m in logs)
+    assert task.run_step() == "launched"
+    assert len([c for c in gw.calls if c[0] == "get_festival"]) == 2
+
+
+def test_festival_battle_entering_return_invalidates_quota_cache():
+    c1_state = _make_city_state("c1", 100, 100, "a1")
+    quota = {"left": 0}
+    c1_state["services"]["missions"]["active"] = {
+        "command": "run-snow-1",
+        "camp": "vd27-snow",
+        "owner": "c1",
+        "arrived": 50000,
+        "due": 90000,
+        "battle": {"fromCamp": "op1", "targetSite": {"id": "s_snow"}},
+    }
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": c1_state},
+        overview={"patrols": [[104, 100, 8]]},
+        sectors={(3, 3): {"settlements": [{"id": "s_snow2", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 104, "y": 100, "fighting": False}]}},
+        festival=lambda: {"phase": "active", "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]}, "counters": [{"left": quota["left"], "held": 0}, {"left": 0, "held": 0}]},
+    )
+    prof = BinhManProfile(
+        bases={"c1": BinhManBaseConfig(base_id="c1", base_kind="city", name="Thành 1", enabled=True, radius=20, man_types=["vd27-snow"], army_ids=["a1"])}
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    # Step 1: trận đang hành quân, cache đã lưu left=0
+    assert task.run_step() == "festival_quota_exhausted"
+    # Giữa 2 chu kỳ, trận kết thúc/bị rút sang phase="return" và hoàn lượt
+    quota["left"] = 1
+    c1_state["services"]["missions"]["active"]["arrived"] = 500
+    c1_state["services"]["missions"]["active"]["report"] = {"endedAt": 100, "won": False}
+    c1_state["services"]["missions"]["active"]["battle"]["recalledAt"] = 100
+    # Step 2: chuyển sang return phải invalidate cache ngay để nhận lượt hoàn mà không chờ TTL 25s
+    assert task.run_step() == "launched"
+    assert len([c for c in gw.calls if c[0] == "get_festival"]) == 2
+
+
+def test_outpost_before_city_reserves_last_turn_and_skips_when_exhausted():
+    outpost = {"id": "op1", "title": "Trại 1", "x": 100, "y": 100, "ready": True, "job": None, "buildings": {"hall": 1}, "stock": {"grain": 10000}, "drills": []}
+    garrisons = [{"camp": "op1", "city": "c1", "army": "a_op", "commander": "Triệu Vân", "units": 20000, "morale": 90, "wounded": False, "fighting": False, "solo": False}]
+    c1_state = _make_city_state("c1", 100, 100, "a_city", outposts=[outpost], garrisons=garrisons)
+    quota = {"left": 1}
+
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": c1_state},
+        overview={"patrols": [[112, 100, 8], [102, 100, 1]]},
+        sectors={
+            (3, 3): {
+                "settlements": [
+                    {"id": "s_snow", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 112, "y": 100, "fighting": False},
+                    {"id": "s_uy", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 102, "y": 100, "fighting": False},
+                ]
+            }
+        },
+        festival=lambda: {"phase": "active", "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]}, "counters": [{"left": quota["left"], "held": 0}, {"left": 0, "held": 0}]},
+    )
+    prof = BinhManProfile(
+        bases={
+            "op1": BinhManBaseConfig(
+                base_id="op1", base_kind="outpost", name="Trại 1", enabled=True, from_city_id="c1", radius=20, man_types=["vd27-snow"], army_ids=["a_op"], auto_move_camp=True, approach_distance=2
+            ),
+            "c1": BinhManBaseConfig(
+                base_id="c1", base_kind="city", name="Thành 1", enabled=True, radius=20, man_types=["vd27-snow", "uy-quoc"], army_ids=["a_city"]
+            ),
+        }
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    task.run_step()
+    # Outpost relocated toward vd27-snow and reserved the last turn -> City fell back to uy-quoc
+    assert any(c[0] == "outpost_order" and c[1] == "move" for c in gw.calls)
+    launches = [c for c in gw.calls if c[0] == "district" and c[1] == "launch-campaign"]
+    assert len(launches) == 1
+    assert launches[0][2] == "uy-quoc"
+
+    # When quota is 0, Outpost does not relocate and does not block City in peers
+    gw.calls.clear()
+    quota["left"] = 0
+    task.festival_tracker.invalidate()
+    task.run_step()
+    assert not any(c[0] == "outpost_order" and c[1] == "move" for c in gw.calls)
+    assert any(c[0] == "district" and c[1] == "launch-campaign" and c[2] == "uy-quoc" for c in gw.calls)
+
+
+def test_festival_before_phase_returns_inactive():
+    c1_state = _make_city_state("c1", 100, 100, "a1")
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": c1_state},
+        overview={"patrols": [[104, 100, 8]]},
+        sectors={(3, 3): {"settlements": [{"id": "s_snow", "kind": "man", "camp": "vd27-snow", "level": 8, "x": 104, "y": 100, "fighting": False}]}},
+        festival={"phase": "before", "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]}, "counters": [{"left": 0, "held": 0}, {"left": 0, "held": 0}]},
+    )
+    prof = BinhManProfile(
+        bases={"c1": BinhManBaseConfig(base_id="c1", base_kind="city", name="Thành 1", enabled=True, radius=20, man_types=["vd27-snow"], army_ids=["a1"])}
+    )
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=lambda _m: None)
+    assert task.run_step() == "festival_inactive"
+    assert task.suggested_wait_seconds() == 60.0

@@ -556,6 +556,10 @@ class DThienHaGateway:
         """Đọc tổng quan Sơn Hà Đồ (`GET /api/map/settlements/overview`: `settlements` & `patrols`)."""
         return self._request("map/settlements/overview", city_id=city_id)
 
+    def get_festival(self, *, city_id: Optional[str] = None) -> dict[str, Any]:
+        """Đọc trạng thái sự kiện & hạn mức lượt Quân hội (`GET /api/festival`)."""
+        return self._request("festival", city_id=city_id)
+
     def get_map_sector(self, cx: int, cy: int, *, city_id: Optional[str] = None) -> dict[str, Any]:
         """Đọc chi tiết 1 ô sector 32×32 trên Sơn Hà Đồ (`GET /api/map/settlements/{cx}/{cy}`)."""
         return self._request(f"map/settlements/{int(cx)}/{int(cy)}", city_id=city_id)

@@ -148,3 +148,17 @@ def test_list_cities_marks_main_and_colonies_explicitly():
     assert "main" not in state["colonies"]["main"]
     assert "main" not in state["colonies"]["cities"][0]
 
+
+def test_get_festival_calls_festival_endpoint():
+    payload = {
+        "phase": "active",
+        "hunt": {"daily": 2, "cap": 6, "hours": [4, 6]},
+        "counters": [{"left": 4, "held": 0}, {"left": 2, "held": 1}],
+    }
+    sess = _FakeSession([_FakeResp(200, payload)])
+    gw = DThienHaGateway(sess, "acc1")
+    res = gw.get_festival()
+    assert res == payload
+    assert sess.calls[0][0] == "GET"
+    assert sess.calls[0][1].endswith("/api/festival")
+

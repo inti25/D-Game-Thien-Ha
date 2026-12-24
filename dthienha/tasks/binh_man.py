@@ -1,9 +1,10 @@
 """Tác vụ tự động Bình Man đa căn cứ (BinhManTask) cho D-Game: Thiên Hạ.
 
-Khớp chính xác bundle `play-AKNVZD3N.js`:
-- Quét 2 tầng: `GET /api/map/settlements/overview` (lấy toàn bộ `patrols: [[x, y, level_1..7]]`)
+Khớp chính xác bundle trò chơi:
+- Quét 2 tầng: `GET /api/map/settlements/overview` (lấy toàn bộ `patrols: [[x, y, level_1..9]]`)
   rồi chỉ gọi `GET /api/map/settlements/{x//32}/{y//32}` cho sector chứa mục tiêu.
-- Hỗ trợ 7 bộ tộc Man (`MAN_CATALOG`: Uy Quốc, Tiên Ti, Ô Hoàn, Sơn Việt, Khương Để, Nữ Chân, Hung Nô).
+- Hỗ trợ 7 bộ tộc **Trại Man** và 2 **Quân hội** sự kiện (`vd27-snow` Tuyết Khấu, `vd27-wind` Hắc Phong Kỵ)
+  với kiểm tra hạn mức lượt qua `GET /api/festival`.
 - Điều phối đa căn cứ song song (Thành trì & Doanh trại) với **Khóa mục tiêu** (`TargetLockRegistry`)
   và quy tắc **Ưu tiên Căn cứ gần nhất**.
 - Doanh trại non-blocking: kiểm tra `GET /api/outposts/quote` kèm dò xoắn ốc ô trống lân cận,
@@ -33,6 +34,7 @@ from ..battle import (
     get_active_campaign_runs,
 )
 from ..catalog import (
+    FESTIVAL_MAN_ORDER,
     MAN_CATALOG,
     MAN_ID_TO_LEVEL,
     MAN_LEVEL_TO_ID,
@@ -44,6 +46,7 @@ from ..catalog import (
     calc_outpost_move_range,
     calc_train_morale,
     effective_train_goal,
+    is_festival_man,
     outpost_hall_slots,
     resolve_auto_train_goal,
 )
@@ -62,7 +65,13 @@ logger = logging.getLogger("dthienha.tasks.binh_man")
 _MAX_SAFE_INJURED_TS = 10**15
 _LOCK_TTL_SECONDS = 900.0
 _OVERVIEW_CACHE_TTL_S = 10.0
+_FESTIVAL_CACHE_TTL_S = 25.0
 _MAX_MOVE_QUOTE_CANDIDATES = 12
+_FESTIVAL_BLOCK_INFO: dict[str, tuple[str, str]] = {
+    "inactive": ("festival_inactive", "⏸️ [{label}] Sự kiện Quân hội chưa mở hoặc đã kết thúc — tạm chờ."),
+    "exhausted": ("festival_quota_exhausted", "⏸️ [{label}] Đã hết lượt Quân hội hôm nay — tạm chờ hồi lượt."),
+    "unavailable": ("festival_unavailable", "⚠️ [{label}] Không đọc được hạn mức Quân hội — tạm chờ thử lại."),
+}
 
 
 @dataclass
@@ -80,6 +89,7 @@ class ManSite:
         return {
             "site_id": self.site_id,
             "camp": self.camp,
+            "kind": str(MAN_CATALOG.get(self.camp, {}).get("kind") or "tribe"),
             "level": self.level,
             "title": self.title,
             "x": self.x,
@@ -160,6 +170,166 @@ class ManPeer:
 class TrackedManRun:
     base_id: str
     site_id: str
+    camp: str = ""
+
+
+def _non_neg_int(val: Any) -> int:
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_festival_payload(data: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Chuẩn hóa payload `GET /api/festival` thành cấu trúc hạn mức lượt Quân hội."""
+    if not isinstance(data, dict):
+        return {"phase": "", "active": False, "daily": 0, "cap": 0, "counters": {}}
+    phase = str(data.get("phase") or "").strip()
+    active = phase == "active"
+    hunt = data.get("hunt") if isinstance(data.get("hunt"), dict) else {}
+    daily = _non_neg_int(hunt.get("daily"))
+    cap = _non_neg_int(hunt.get("cap"))
+    raw_counters = data.get("counters") if isinstance(data.get("counters"), list) else []
+    counters: dict[str, dict[str, Any]] = {}
+    for cid in FESTIVAL_MAN_ORDER:
+        spec = MAN_CATALOG[cid]
+        idx = int(spec.get("festival_index", 0))
+        entry = raw_counters[idx] if 0 <= idx < len(raw_counters) and isinstance(raw_counters[idx], dict) else {}
+        left = _non_neg_int(entry.get("left"))
+        held = _non_neg_int(entry.get("held"))
+        raw_avail = entry.get("available")
+        available = _non_neg_int(raw_avail) if raw_avail is not None else left
+        counters[cid] = {
+            "id": cid,
+            "title": str(spec.get("title") or cid),
+            "left": left,
+            "held": held,
+            "available": available,
+            "cap": cap,
+        }
+    return {
+        "phase": phase,
+        "active": active,
+        "daily": daily,
+        "cap": cap,
+        "counters": counters,
+    }
+
+
+def summarize_festival_status(gateway: DThienHaGateway) -> dict[str, Any]:
+    """Đọc tóm tắt trạng thái sự kiện & lượt Quân hội an toàn cho API/UI."""
+    if not hasattr(gateway, "get_festival"):
+        return {"phase": "", "active": False, "daily": 0, "cap": 0, "counters": {}}
+    try:
+        raw = gateway.get_festival()
+    except SessionExpiredError:
+        raise
+    except GatewayError as exc:
+        return {
+            "phase": "",
+            "active": False,
+            "daily": 0,
+            "cap": 0,
+            "counters": {},
+            "error": str(exc),
+        }
+    return parse_festival_payload(raw)
+
+
+class FestivalQuotaTracker:
+    """Theo dõi trạng thái sự kiện và hạn mức lượt Quân hội (`GET /api/festival`)."""
+
+    def __init__(
+        self,
+        gateway: DThienHaGateway,
+        *,
+        ttl_s: float = _FESTIVAL_CACHE_TTL_S,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ):
+        self.gateway = gateway
+        self.ttl_s = max(1.0, float(ttl_s))
+        self._clock = clock_fn
+        self._snapshot: Optional[dict[str, Any]] = None
+        self._fetched_at: float = -1.0
+        self._cycle_snapshot: Optional[dict[str, Any]] = None
+        self._cycle_consumed: dict[str, int] = {}
+        self.consumed_version: int = 0
+
+    def invalidate(self) -> None:
+        self._fetched_at = -1.0
+
+    def reset(self) -> None:
+        self.invalidate()
+        self._snapshot = None
+        self._cycle_snapshot = None
+        self._cycle_consumed.clear()
+        self.consumed_version = 0
+
+    def begin_cycle(self, *, enabled: bool) -> None:
+        self._cycle_consumed.clear()
+        self._cycle_snapshot = self.refresh() if enabled else None
+
+    def consume(self, camp_id: str) -> bool:
+        cid = str(camp_id or "").strip()
+        if not is_festival_man(cid):
+            return False
+        self._cycle_consumed[cid] = self._cycle_consumed.get(cid, 0) + 1
+        self.consumed_version += 1
+        return True
+
+    def refresh(self, *, force: bool = False) -> Optional[dict[str, Any]]:
+        if not hasattr(self.gateway, "get_festival"):
+            return None
+        now = self._clock()
+        if not force and self._fetched_at >= 0 and (now - self._fetched_at) < self.ttl_s:
+            return self._snapshot
+        try:
+            raw = self.gateway.get_festival()
+        except SessionExpiredError:
+            raise
+        except GatewayError:
+            self._fetched_at = now
+            self._snapshot = None
+            return None
+        self._snapshot = parse_festival_payload(raw)
+        self._fetched_at = now
+        return self._snapshot
+
+    def filter_eligible_types(self, man_types: list[str]) -> tuple[list[str], str]:
+        """Lọc danh sách mục tiêu hợp lệ theo trạng thái sự kiện & lượt Quân hội còn lại."""
+        snapshot = self._cycle_snapshot
+        consumed = self._cycle_consumed
+        eligible: list[str] = []
+        festival_reasons: set[str] = set()
+        for raw_t in man_types or []:
+            cid = str(raw_t or "").strip()
+            if cid not in MAN_CATALOG:
+                continue
+            if not is_festival_man(cid):
+                eligible.append(cid)
+                continue
+            if snapshot is None:
+                festival_reasons.add("unavailable")
+                continue
+            if not snapshot.get("active"):
+                festival_reasons.add("inactive")
+                continue
+            counter = (snapshot.get("counters") or {}).get(cid)
+            if not isinstance(counter, dict):
+                festival_reasons.add("unavailable")
+                continue
+            remaining = int(counter.get("available") or 0) - int(consumed.get(cid, 0))
+            if remaining <= 0:
+                festival_reasons.add("exhausted")
+                continue
+            eligible.append(cid)
+
+        if eligible:
+            return eligible, ""
+        for key in ("inactive", "exhausted", "unavailable"):
+            if key in festival_reasons:
+                return [], key
+        return [], ""
 
 
 class ManMapScanner:
@@ -297,7 +467,15 @@ class ManMapScanner:
             dist = math.hypot(x - origin_x, y - origin_y)
             if dist <= max_r + 1e-9:
                 candidates.append((dist, x, y, camp_id, lv))
-        candidates.sort(key=lambda item: (item[0], item[3], item[1], item[2]))
+        candidates.sort(
+            key=lambda item: (
+                0 if is_festival_man(item[3]) else 1,
+                item[0],
+                item[3],
+                item[1],
+                item[2],
+            )
+        )
         return candidates
 
     def find_nearest(
@@ -661,6 +839,7 @@ class BinhManTask:
         order_guard: Optional[OrderGuard] = None,
         locks: Optional[TargetLockRegistry] = None,
         scanner: Optional[ManMapScanner] = None,
+        festival_tracker: Optional[FestivalQuotaTracker] = None,
         notify: Callable[[str], None] = print,
     ):
         self.gateway = gateway
@@ -669,10 +848,13 @@ class BinhManTask:
         self.order_guard = order_guard if order_guard is not None else OrderGuard()
         self.locks = locks if locks is not None else TargetLockRegistry()
         self.scanner = scanner if scanner is not None else ManMapScanner(gateway)
+        self.festival_tracker = festival_tracker if festival_tracker is not None else FestivalQuotaTracker(gateway)
         self.notify = notify
 
         self._logged_rounds: set[tuple[str, int]] = set()
         self._active_runs_by_cmd: dict[str, TrackedManRun] = {}
+        self._invalidated_festival_cmds: set[str] = set()
+        self._festival_blocked_logged: dict[str, str] = {}
         self.runs_completed: dict[str, int] = {}
         self._next_wait_s: Optional[float] = None
 
@@ -685,9 +867,12 @@ class BinhManTask:
     def reset(self) -> None:
         self._logged_rounds.clear()
         self._active_runs_by_cmd.clear()
+        self._invalidated_festival_cmds.clear()
+        self._festival_blocked_logged.clear()
         self.runs_completed.clear()
         self.locks.clear()
         self.scanner.invalidate()
+        self.festival_tracker.reset()
         self._next_wait_s = None
 
     def suggested_wait_seconds(self) -> Optional[float]:
@@ -729,8 +914,11 @@ class BinhManTask:
         finished_cmds = [cmd for cmd in list(self._active_runs_by_cmd) if cmd not in active_cmds]
         for cmd in finished_cmds:
             tracked = self._active_runs_by_cmd.pop(cmd)
+            self._invalidated_festival_cmds.discard(cmd)
             if tracked.site_id:
                 self.locks.release(tracked.site_id, tracked.base_id)
+            if is_festival_man(tracked.camp):
+                self.festival_tracker.invalidate()
             if tracked.base_id:
                 self.runs_completed[tracked.base_id] = self.runs_completed.get(tracked.base_id, 0) + 1
             self.notify(
@@ -740,6 +928,7 @@ class BinhManTask:
         capture_ctx = extract_capture_context(main_state)
         for run in man_runs:
             cmd = str(run.get("command") or "")
+            camp_id = str(run.get("camp") or "")
             battle_obj = run.get("battle") or {}
             from_camp = str(battle_obj.get("fromCamp") or "")
             run_base_id = from_camp or str(run.get("owner") or "")
@@ -749,6 +938,7 @@ class BinhManTask:
                 self._active_runs_by_cmd[cmd] = TrackedManRun(
                     base_id=(from_camp or (prev.base_id if prev else run_base_id)),
                     site_id=(site_id or (prev.site_id if prev else "")),
+                    camp=(camp_id or (prev.camp if prev else "")),
                 )
 
             phase = determine_campaign_phase(run, now_ms)
@@ -757,13 +947,16 @@ class BinhManTask:
                 rem = max(2.0, (arrived - now_ms) / 1000.0)
                 self._update_wait(min(rem + 1.0, 30.0))
                 continue
-            if phase == "return":
-                due = int(run.get("due") or now_ms)
-                rem = max(2.0, (due - now_ms) / 1000.0)
-                self._update_wait(min(rem + 1.0, 30.0))
-                continue
-            if phase == "done":
-                self._update_wait(2.0)
+            if phase in ("return", "done"):
+                if is_festival_man(camp_id) and cmd and cmd not in self._invalidated_festival_cmds:
+                    self._invalidated_festival_cmds.add(cmd)
+                    self.festival_tracker.invalidate()
+                if phase == "return":
+                    due = int(run.get("due") or now_ms)
+                    rem = max(2.0, (due - now_ms) / 1000.0)
+                    self._update_wait(min(rem + 1.0, 30.0))
+                else:
+                    self._update_wait(2.0)
                 continue
 
             status, sent_count, detail = execute_battle_orders(
@@ -782,6 +975,8 @@ class BinhManTask:
                 self._log_battle_outcome(eff_run)
                 if is_rejected:
                     self.scanner.invalidate()
+                if is_festival_man(camp_id or str(eff_run.get("camp") or "")):
+                    self.festival_tracker.invalidate()
                 if cmd in self._active_runs_by_cmd:
                     tracked = self._active_runs_by_cmd.pop(cmd)
                     self.locks.release(tracked.site_id or site_id, tracked.base_id)
@@ -796,6 +991,24 @@ class BinhManTask:
                 self._update_wait(2.5)
         return man_runs
 
+    def _resolve_effective_man_types(
+        self,
+        cfg: BinhManBaseConfig,
+        label: str,
+    ) -> tuple[list[str], str]:
+        effective, reason = self.festival_tracker.filter_eligible_types(cfg.man_types)
+        if effective:
+            self._festival_blocked_logged.pop(cfg.base_id, None)
+            return effective, ""
+        if reason:
+            status_code, msg_tpl = _FESTIVAL_BLOCK_INFO.get(reason, _FESTIVAL_BLOCK_INFO["unavailable"])
+            if self._festival_blocked_logged.get(cfg.base_id) != reason:
+                self._festival_blocked_logged[cfg.base_id] = reason
+                self.notify(msg_tpl.format(label=label))
+            self._update_wait(60.0)
+            return [], status_code
+        return [], "no_man_type_selected"
+
     def _build_peers(
         self,
         enabled_bases: list[BinhManBaseConfig],
@@ -807,6 +1020,9 @@ class BinhManTask:
             if not cfg.man_types or not cfg.army_ids:
                 continue
             if cfg.max_runs > 0 and self.runs_completed.get(cfg.base_id, 0) >= cfg.max_runs:
+                continue
+            eff_types, _reason = self.festival_tracker.filter_eligible_types(cfg.man_types)
+            if not eff_types:
                 continue
             if cfg.base_kind == "outpost":
                 if not cfg.from_city_id:
@@ -820,7 +1036,7 @@ class BinhManTask:
                 if not c:
                     continue
                 px, py = c[0], c[1]
-            peers.append(ManPeer(cfg.base_id, px, py, float(cfg.radius), frozenset(cfg.man_types)))
+            peers.append(ManPeer(cfg.base_id, px, py, float(cfg.radius), frozenset(eff_types)))
         return peers
 
     def _launch_man_attack(
@@ -855,6 +1071,8 @@ class BinhManTask:
                 option=option_json,
                 city_id=city_id,
             )
+            if self.festival_tracker.consume(site.camp):
+                self.festival_tracker.invalidate()
             prefix = "Xuất quân từ Doanh trại" if from_camp else "Xuất quân"
             self.notify(
                 f"🚀 [{label}] {prefix} đánh {site.title} ({site.x}, {site.y}, cách {site.distance:.1f} ô, {len(army_ids)} đội)."
@@ -867,6 +1085,8 @@ class BinhManTask:
         except GatewayError as exc:
             self.locks.release(site.site_id, owner_base_id)
             self.scanner.invalidate()
+            if is_festival_man(site.camp):
+                self.festival_tracker.invalidate()
             self.notify(f"⚠️ [{label}] Không thể xuất quân đánh {site.title}: {exc}")
             self._update_wait(20.0)
             return "launch_failed"
@@ -998,9 +1218,13 @@ class BinhManTask:
             self._update_wait(25.0)
             return "no_army_selected"
         if not cfg.man_types:
-            self.notify(f"⚠️ [{label}] Chưa chọn bộ tộc Man mục tiêu.")
+            self.notify(f"⚠️ [{label}] Chưa chọn mục tiêu Bình Man.")
             self._update_wait(25.0)
             return "no_man_type_selected"
+
+        effective_types, block_status = self._resolve_effective_man_types(cfg, label)
+        if not effective_types:
+            return block_status
 
         state = self.gateway.get_state(city_id=bid)
         city = state.get("city") or {}
@@ -1091,7 +1315,7 @@ class BinhManTask:
             cx,
             cy,
             cfg.radius,
-            cfg.man_types,
+            effective_types,
             owner_base_id=bid,
             allow_reinforce=cfg.allow_reinforce,
             peers=peers,
@@ -1195,6 +1419,10 @@ class BinhManTask:
             self.notify(f"⚠️ [{label}] Có đội quân đang đóng tại doanh trại khác: {', '.join(other_camp_ids)}.")
             self._update_wait(20.0)
             return "squad_at_other_camp"
+
+        effective_types, block_status = self._resolve_effective_man_types(cfg, label)
+        if not effective_types:
+            return block_status
 
         # Xác định các đội đang ở Thành quản quân (không có mặt trong garrisons của trại nào)
         at_home_ids = [aid for aid in selected_ids if aid not in g_by_army]
@@ -1393,7 +1621,7 @@ class BinhManTask:
             ox,
             oy,
             cfg.radius,
-            cfg.man_types,
+            effective_types,
             owner_base_id=camp_id,
             allow_reinforce=cfg.allow_reinforce,
             peers=peers,
@@ -1413,6 +1641,8 @@ class BinhManTask:
                 from_city,
                 self.notify,
             )
+            if status == "outpost_relocating":
+                self.festival_tracker.consume(site.camp)
             self._update_wait(wait_s)
             return status
 
@@ -1445,17 +1675,39 @@ class BinhManTask:
             self._update_wait(20.0)
             return "no_enabled_base" if not active_man_runs else "managing_active_battles"
 
+        needs_festival = any(
+            any(is_festival_man(t) for t in cfg.man_types)
+            for cfg in enabled_bases
+        )
+        self.festival_tracker.begin_cycle(enabled=needs_festival)
+
         city_coords = _collect_city_coords(main_state)
         outposts = _collect_outposts(main_state)
         peers = self._build_peers(enabled_bases, city_coords, outposts)
 
         results: list[str] = []
         for cfg in enabled_bases:
+            prev_ver = self.festival_tracker.consumed_version
             try:
                 if cfg.base_kind == "outpost":
-                    res = self._run_outpost_base(cfg, battle_cfg, main_state, outposts, active_man_runs, peers, now_ms)
+                    res = self._run_outpost_base(
+                        cfg,
+                        battle_cfg,
+                        main_state,
+                        outposts,
+                        active_man_runs,
+                        peers,
+                        now_ms,
+                    )
                 else:
-                    res = self._run_city_base(cfg, battle_cfg, active_man_runs, peers, city_coords, now_ms)
+                    res = self._run_city_base(
+                        cfg,
+                        battle_cfg,
+                        active_man_runs,
+                        peers,
+                        city_coords,
+                        now_ms,
+                    )
             except SessionExpiredError:
                 raise
             except GatewayError as exc:
@@ -1463,6 +1715,8 @@ class BinhManTask:
                 res = "base_error"
                 self._update_wait(15.0)
             results.append(res)
+            if self.festival_tracker.consumed_version != prev_ver:
+                peers = self._build_peers(enabled_bases, city_coords, outposts)
 
         if any(r == "launched" for r in results):
             return "launched"

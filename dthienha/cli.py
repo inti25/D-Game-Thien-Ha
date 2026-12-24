@@ -39,6 +39,7 @@ from .catalog import (
     TROOP_KINDS,
     TROOP_ORDER,
     WORKSHOP_LABELS,
+    format_man_target_label,
 )
 from .engine import AutomationEngine
 from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
@@ -937,10 +938,10 @@ def _cmd_binh_man(args: argparse.Namespace) -> int:
             raise ValueError("Không tìm thấy căn cứ nào để quét Trại Man.")
         bcfg = bm.bases[target_id]
         ox, oy, sites = scan_man_sites_for_base(gw, state, bcfg, limit=30)
-        print(f"Quét quanh {bcfg.name or target_id} ({ox}, {oy}) · R={bcfg.radius}: {len(sites)} Trại Man")
+        print(f"Quét quanh {bcfg.name or target_id} ({ox}, {oy}) · R={bcfg.radius}: {len(sites)} mục tiêu")
         for s in sites:
             flag = " [Đang đánh]" if s.fighting else ""
-            print(f"  - {s.title} Lv.{s.level} @ ({s.x}, {s.y}) cách {s.distance:.1f} ô | id={s.site_id}{flag}")
+            print(f"  - {format_man_target_label(s.camp)} @ ({s.x}, {s.y}) cách {s.distance:.1f} ô | id={s.site_id}{flag}")
         return 0
 
     task = BinhManTask(
@@ -1213,7 +1214,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_auth_args(p_bm)
     p_bm.add_argument("--base-id", default=None, help="ID căn cứ (Thành hoặc Doanh trại)")
     p_bm.add_argument("--from-city", default=None, help="Thành quản quân cho Doanh trại")
-    p_bm.add_argument("--man-types", default=None, help="Danh sách bộ tộc cách nhau dấu phẩy (VD: uy-quoc,tien-ti)")
+    p_bm.add_argument("--man-types", default=None, help="Danh sách bộ tộc/Quân hội cách nhau dấu phẩy (VD: uy-quoc,tien-ti,vd27-snow,vd27-wind)")
     p_bm.add_argument("--radius", type=int, default=None, help="Bán kính quét (ô)")
     p_bm.add_argument("--armies", default=None, help="Danh sách army_id cách nhau dấu phẩy")
     p_bm.add_argument("--min-morale", type=int, default=None, help="Sĩ khí tối thiểu (20..100)")

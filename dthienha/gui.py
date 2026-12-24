@@ -53,6 +53,8 @@ from .catalog import (
     WORKSHOP_CATALOG,
     WORKSHOP_LABELS,
     WORLD_MAP_SIZE,
+    format_man_target_label,
+    is_festival_man,
 )
 from .gateway import GatewayError
 from .military import calc_gear_limited_troop_cap, evaluate_transfer, resolve_shared_squad_plan
@@ -410,6 +412,15 @@ class DThienHaApp(tk.Tk):
         self._build_tab_arena(self.notebook)
         self._build_tab_overview(self.notebook)
         self._build_tab_logs(self.notebook)
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
+
+    def _on_notebook_tab_changed(self, _event: Any = None) -> None:
+        try:
+            selected = self.notebook.nametowidget(self.notebook.select())
+        except Exception:
+            return
+        if selected is getattr(self, "tab_binhman", None):
+            self._refresh_bm_overview()
 
     # -----------------------------------------------------------------------
     # TAB 1: NỘI CHÍNH & NGHIÊN CỨU
@@ -911,11 +922,13 @@ class DThienHaApp(tk.Tk):
     # -----------------------------------------------------------------------
     def _build_tab_binhman(self, nb: ttk.Notebook) -> None:
         tab = tk.Frame(nb, bg=BG)
+        self.tab_binhman = tab
         nb.add(tab, text="🏹 Bình Man")
 
         self._bm_data: dict[str, Any] = {}
         self._bm_selected_base_id: str = ""
         self._bm_loading_base: bool = False
+        self._bm_inspecting: bool = False
         self.var_bm_auto_claim = tk.BooleanVar(value=False)
         self.var_bm_interval = tk.IntVar(value=10)
         self.var_bm_radius = tk.IntVar(value=30)
@@ -946,10 +959,12 @@ class DThienHaApp(tk.Tk):
         ttk.Checkbutton(tr, text="Tự đổi Phù hiệu khi đủ mốc", variable=self.var_bm_auto_claim, command=self._schedule_auto_save).pack(side="left", padx=4)
         tk.Label(tr, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
         ttk.Spinbox(tr, from_=2, to=600, textvariable=self.var_bm_interval, width=5, command=self._schedule_auto_save).pack(side="left")
+        self.lbl_bm_festival = tk.Label(tr, text="", bg=CARD, fg=INFO, font=("Segoe UI", 9))
+        self.lbl_bm_festival.pack(side="left", padx=(10, 4))
         self.btn_tgl_bm = ttk.Button(tr, text="▶️ Bắt đầu Bình Man", style="Success.TButton", command=lambda: self._toggle_task("binhman"))
         self.btn_tgl_bm.pack(side="right", padx=2)
         ttk.Button(tr, text="🏅 Đổi Phù hiệu", style="Action.TButton", command=self._on_bm_claim_emblems).pack(side="right", padx=4)
-        ttk.Button(tr, text="🔍 Quét Trại Man", style="Action.TButton", command=self._on_bm_scan).pack(side="right", padx=4)
+        ttk.Button(tr, text="🔍 Quét mục tiêu", style="Action.TButton", command=self._on_bm_scan).pack(side="right", padx=4)
         ttk.Button(tr, text="🔄 Đồng bộ Căn cứ", style="Primary.TButton", command=self._on_bm_sync).pack(side="right", padx=4)
 
         mid = tk.Frame(tab, bg=BG)
@@ -964,7 +979,7 @@ class DThienHaApp(tk.Tk):
         self.bm_bases_tree.heading("#0", text="Bật / Căn cứ")
         self.bm_bases_tree.heading("kind", text="Loại")
         self.bm_bases_tree.heading("radius", text="R")
-        self.bm_bases_tree.heading("tribes", text="Bộ tộc")
+        self.bm_bases_tree.heading("tribes", text="Mục tiêu")
         self.bm_bases_tree.column("#0", width=155)
         self.bm_bases_tree.column("kind", width=65, anchor="center")
         self.bm_bases_tree.column("radius", width=40, anchor="center")
@@ -988,12 +1003,11 @@ class DThienHaApp(tk.Tk):
         r_tr = tk.Frame(f_cfg, bg=CARD)
         r_tr.pack(fill="x", padx=6, pady=2)
         for idx, tid in enumerate(MAN_ORDER):
-            spec = MAN_CATALOG[tid]
             ttk.Checkbutton(
                 r_tr,
-                text=f"Lv.{spec['level']} {spec['title']}",
+                text=format_man_target_label(tid, include_troops=is_festival_man(tid)),
                 variable=self._bm_tribe_vars[tid],
-            ).grid(row=idx // 4, column=idx % 4, sticky="w", padx=4, pady=1)
+            ).grid(row=idx // 5, column=idx % 5, sticky="w", padx=4, pady=1)
 
         r2 = tk.Frame(f_cfg, bg=CARD)
         r2.pack(fill="x", padx=6, pady=2)
@@ -1045,10 +1059,10 @@ class DThienHaApp(tk.Tk):
         bot.columnconfigure(1, weight=1)
         bot.rowconfigure(0, weight=1)
 
-        f_scan = ttk.LabelFrame(bot, text="📍 Xem trước Trại Man", style="Card.TLabelframe")
+        f_scan = ttk.LabelFrame(bot, text="📍 Xem trước mục tiêu", style="Card.TLabelframe")
         f_scan.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
         self.bm_scan_tree = ttk.Treeview(f_scan, columns=("coords", "dist", "state"), show="tree headings", height=6)
-        self.bm_scan_tree.heading("#0", text="Bộ tộc")
+        self.bm_scan_tree.heading("#0", text="Mục tiêu")
         self.bm_scan_tree.heading("coords", text="Tọa độ")
         self.bm_scan_tree.heading("dist", text="Cách")
         self.bm_scan_tree.heading("state", text="Trạng thái")
@@ -1218,6 +1232,53 @@ class DThienHaApp(tk.Tk):
             return
         self._render_bm_army_checkboxes(self.cb_bm_from_city.get_key().strip(), [])
 
+    def _update_bm_festival_label(self, data: dict[str, Any]) -> None:
+        fest = (data or {}).get("festival") or {}
+        if not fest:
+            self.lbl_bm_festival.config(text="")
+            return
+        if fest.get("active") and fest.get("counters"):
+            cap = int(fest.get("cap") or 0)
+            parts = []
+            for c in fest["counters"].values():
+                if not isinstance(c, dict):
+                    continue
+                held = int(c.get("held") or 0)
+                held_txt = f" (giữ {held})" if held else ""
+                parts.append(f"{c.get('title')} {c.get('left', 0)}/{cap}{held_txt}")
+            self.lbl_bm_festival.config(text=f"Quân hội: {' · '.join(parts)}", fg=INFO)
+        elif fest.get("phase") == "before":
+            self.lbl_bm_festival.config(text="Quân hội: Chưa mở", fg=MUTED)
+        elif fest.get("error"):
+            self.lbl_bm_festival.config(text="Quân hội: Không tải được", fg=MUTED)
+        else:
+            self.lbl_bm_festival.config(text="Quân hội: Hết sự kiện", fg=MUTED)
+
+    def _refresh_bm_overview(self) -> None:
+        sess = self.current_session
+        if not sess or not sess.logged_in or self._bm_inspecting:
+            return
+        self._bm_inspecting = True
+        target_key = sess.key
+
+        def _work():
+            return sess.inspect_binh_man()
+
+        def _done(data, err):
+            self._bm_inspecting = False
+            if err or not self.current_session or self.current_session.key != target_key:
+                return
+            self._bm_data = data or {}
+            self._update_bm_festival_label(self._bm_data)
+            if self._bm_selected_base_id:
+                cfg = self.current_session.profile.binh_man.bases.get(self._bm_selected_base_id)
+                if cfg:
+                    owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
+                    selected_armies = [aid for aid, v in self._bm_army_vars.items() if v.get()] or list(cfg.army_ids)
+                    self._render_bm_army_checkboxes(owner_cid, selected_armies)
+
+        self._run_bg(_work, _done)
+
     def _on_bm_sync(self) -> None:
         sess = self.current_session
         if not sess or not sess.logged_in:
@@ -1229,6 +1290,7 @@ class DThienHaApp(tk.Tk):
                 messagebox.showerror("Đồng bộ Bình Man", str(err))
                 return
             self._bm_data = data or {}
+            self._update_bm_festival_label(self._bm_data)
             self._render_bm_bases_tree()
             if self._bm_selected_base_id:
                 self._load_bm_base_editor(self._bm_selected_base_id)
@@ -1250,7 +1312,9 @@ class DThienHaApp(tk.Tk):
             self.bm_scan_tree.delete(*self.bm_scan_tree.get_children())
             for s in (data or {}).get("sites") or []:
                 st_lbl = "Đang đánh" if s.get("fighting") else "Trống"
-                self.bm_scan_tree.insert("", "end", text=f"Lv.{s.get('level')} {s.get('title')}", values=(f"({s.get('x')}, {s.get('y')})", f"{s.get('distance')} ô", st_lbl))
+                camp = str(s.get("camp") or "")
+                lbl = format_man_target_label(camp) if camp in MAN_CATALOG else str(s.get("title") or camp)
+                self.bm_scan_tree.insert("", "end", text=lbl, values=(f"({s.get('x')}, {s.get('y')})", f"{s.get('distance')} ô", st_lbl))
         self._run_bg(_work, _done)
 
     def _on_bm_claim_emblems(self) -> None:
@@ -1881,6 +1945,7 @@ class DThienHaApp(tk.Tk):
             bm = prof.binh_man
             self._bm_data = {}
             self._bm_selected_base_id = ""
+            self._update_bm_festival_label({})
             self.bm_scan_tree.delete(*self.bm_scan_tree.get_children())
             self.var_bm_auto_claim.set(bool(bm.auto_claim_emblems))
             self.var_bm_interval.set(int(bm.interval_seconds))

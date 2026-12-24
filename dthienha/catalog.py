@@ -855,6 +855,7 @@ MAN_CATALOG: dict[str, dict[str, Any]] = {
     "uy-quoc": {
         "id": "uy-quoc",
         "title": "Uy Quốc",
+        "kind": "tribe",
         "level": 1,
         "code": 91,
         "troops_min": 3600,
@@ -865,6 +866,7 @@ MAN_CATALOG: dict[str, dict[str, Any]] = {
     "tien-ti": {
         "id": "tien-ti",
         "title": "Tiên Ti",
+        "kind": "tribe",
         "level": 2,
         "code": 92,
         "troops_min": 9000,
@@ -875,6 +877,7 @@ MAN_CATALOG: dict[str, dict[str, Any]] = {
     "o-hoan": {
         "id": "o-hoan",
         "title": "Ô Hoàn",
+        "kind": "tribe",
         "level": 3,
         "code": 93,
         "troops_min": 24300,
@@ -885,6 +888,7 @@ MAN_CATALOG: dict[str, dict[str, Any]] = {
     "son-viet": {
         "id": "son-viet",
         "title": "Sơn Việt",
+        "kind": "tribe",
         "level": 4,
         "code": 94,
         "troops_min": 49500,
@@ -895,6 +899,7 @@ MAN_CATALOG: dict[str, dict[str, Any]] = {
     "khuong-de": {
         "id": "khuong-de",
         "title": "Khương Để",
+        "kind": "tribe",
         "level": 5,
         "code": 95,
         "troops_min": 108000,
@@ -905,6 +910,7 @@ MAN_CATALOG: dict[str, dict[str, Any]] = {
     "nam-man": {
         "id": "nam-man",
         "title": "Nữ Chân",
+        "kind": "tribe",
         "level": 6,
         "code": 96,
         "troops_min": 198000,
@@ -915,6 +921,7 @@ MAN_CATALOG: dict[str, dict[str, Any]] = {
     "hung-no": {
         "id": "hung-no",
         "title": "Hung Nô",
+        "kind": "tribe",
         "level": 7,
         "code": 97,
         "troops_min": 405000,
@@ -922,12 +929,72 @@ MAN_CATALOG: dict[str, dict[str, Any]] = {
         "emblem_goal": 15,
         "token_tier": "advanced",
     },
+    "vd27-snow": {
+        "id": "vd27-snow",
+        "title": "Tuyết Khấu",
+        "kind": "festival",
+        "festival_index": 0,
+        "level": 8,
+        "code": 92,
+        "troops_min": 19600,
+        "troops_max": 19600,
+        "emblem_goal": 0,
+        "token_tier": "basic",
+        "seals": 2,
+    },
+    "vd27-wind": {
+        "id": "vd27-wind",
+        "title": "Hắc Phong Kỵ",
+        "kind": "festival",
+        "festival_index": 1,
+        "level": 9,
+        "code": 94,
+        "troops_min": 94600,
+        "troops_max": 94600,
+        "emblem_goal": 0,
+        "token_tier": "medium",
+        "seals": 3,
+    },
 }
 
 MAN_ORDER: tuple[str, ...] = tuple(MAN_CATALOG.keys())
 MAN_LABELS: dict[str, str] = {k: v["title"] for k, v in MAN_CATALOG.items()}
 MAN_LEVEL_TO_ID: dict[int, str] = {int(v["level"]): k for k, v in MAN_CATALOG.items()}
 MAN_ID_TO_LEVEL: dict[str, int] = {k: int(v["level"]) for k, v in MAN_CATALOG.items()}
+FESTIVAL_MAN_ORDER: tuple[str, ...] = tuple(
+    k for k, v in MAN_CATALOG.items() if v.get("kind") == "festival"
+)
+FESTIVAL_MAN_IDS: frozenset[str] = frozenset(FESTIVAL_MAN_ORDER)
+
+
+def is_festival_man(camp_id: str) -> bool:
+    """Trả True nếu `camp_id` thuộc nhóm Quân hội sự kiện."""
+    return str(camp_id or "") in FESTIVAL_MAN_IDS
+
+
+def _fmt_vi_int(num: int) -> str:
+    return f"{int(num):,}".replace(",", ".")
+
+
+def format_man_target_label(camp_id: str, *, include_troops: bool = False) -> str:
+    """Định dạng nhãn chuẩn cho Trại Man (`Lv.X Tên`) và Quân hội (`Hội · Tên`)."""
+    cid = str(camp_id or "").strip()
+    spec = MAN_CATALOG.get(cid)
+    if not spec:
+        return cid
+    title = str(spec.get("title") or cid)
+    if spec.get("kind") == "festival":
+        label = f"Hội · {title}"
+        if include_troops:
+            troops = int(spec.get("troops_min") or 0)
+            label = f"{label} ({_fmt_vi_int(troops)})"
+        return label
+    label = f"Lv.{int(spec.get('level') or 0)} {title}"
+    if include_troops:
+        t_min = int(spec.get("troops_min") or 0)
+        t_max = int(spec.get("troops_max") or 0)
+        label = f"{label} ({_fmt_vi_int(t_min)}–{_fmt_vi_int(t_max)})"
+    return label
 
 
 def calc_outpost_move_range(encampment_tech: int) -> int:
