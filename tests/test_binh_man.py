@@ -1759,3 +1759,89 @@ def test_review_fixes_hard_blocker_logging_missing_slot_and_drills_fallback():
     assert op_task.run_step() == "waiting_morale"
     assert not any(c[0] == "outpost_order" and c[1] in ("move", "train-hall") for c in op_gw.calls)
     assert any("trước khi dời trại" in m for m in op_logs)
+
+
+def test_binh_man_city_and_outpost_preserve_army_order_and_log_it():
+    city_state = {
+        "world": {"clock": {"now": 1000}},
+        "city": {"id": "c1", "title": "Hứa Xương", "x": 100, "y": 100},
+        "colonies": {"main": {"id": "c1", "title": "Hứa Xương", "x": 100, "y": 100}, "cities": []},
+        "outposts": {"items": []},
+        "garrisons": [],
+        "resources": {"grain": 50000},
+        "services": {
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {"id": "a1", "officerTitle": "Lưu Bị", "morale": 90, "units": 2000, "status": "idle", "stationed": True, "combatReady": True},
+                    {"id": "a2", "officerTitle": "Trương Phi", "morale": 90, "units": 2000, "status": "idle", "stationed": True, "combatReady": True, "wounded": True},
+                    {"id": "a3", "officerTitle": "Quan Vũ", "morale": 90, "units": 2000, "status": "idle", "stationed": True, "combatReady": True},
+                ],
+            }
+        },
+    }
+    gw = _FakeBinhManGateway(
+        states_by_city={"c1": city_state},
+        overview={"patrols": [[105, 100, 1]]},
+        sectors={(3, 3): {"settlements": [{"id": "s1", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 105, "y": 100, "fighting": False}]}},
+    )
+    prof = BinhManProfile(
+        bases={
+            "c1": BinhManBaseConfig(
+                base_id="c1",
+                base_kind="city",
+                name="Hứa Xương",
+                enabled=True,
+                radius=25,
+                man_types=["uy-quoc"],
+                army_ids=["a3", "a2", "a1"],
+                skip_wounded=True,
+            )
+        }
+    )
+    logs = []
+    task = BinhManTask(gw, prof, BattleTacticsConfig(), notify=logs.append)
+    assert task.run_step() == "launched"
+    launch = [c for c in gw.calls if c[0] == "district" and c[1] == "launch-campaign"]
+    assert len(launch) == 1
+    opt = json.loads(launch[0][3])
+    # a2 is wounded and skipped; relative order [a3, a1] must be preserved!
+    assert opt[0] == ["a3", "a1"]
+    assert any("thứ tự: #1 Quan Vũ → #2 Lưu Bị" in m for m in logs)
+
+    op_state = {
+        "world": {"clock": {"now": 1000}},
+        "city": {"id": "c1", "title": "Hứa Xương", "x": 100, "y": 100},
+        "colonies": {"main": {"id": "c1", "title": "Hứa Xương", "x": 100, "y": 100}, "cities": []},
+        "outposts": {"items": [{"id": "op1", "title": "Trại 1", "x": 110, "y": 100, "ready": True, "stock": {"grain": 10000}, "buildings": {"hall": 1}, "drills": []}]},
+        "garrisons": [
+            {"army": "a1", "city": "c1", "camp": "op1", "commander": "Lưu Bị", "units": 2000, "capacity": 5000, "morale": 90, "wounded": False, "fighting": False, "solo": False, "groups": [{"count": 2000, "speed": 60}]},
+            {"army": "a2", "city": "c1", "camp": "op1", "commander": "Trương Phi", "units": 2000, "capacity": 5000, "morale": 90, "wounded": False, "fighting": False, "solo": False, "groups": [{"count": 2000, "speed": 60}]},
+        ],
+    }
+    op_gw = _FakeBinhManGateway(
+        states_by_city={"c1": op_state},
+        overview={"patrols": [[112, 100, 1]]},
+        sectors={(3, 3): {"settlements": [{"id": "s2", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 112, "y": 100, "fighting": False}]}},
+    )
+    op_prof = BinhManProfile(
+        bases={
+            "op1": BinhManBaseConfig(
+                base_id="op1",
+                base_kind="outpost",
+                name="Trại 1",
+                enabled=True,
+                from_city_id="c1",
+                radius=25,
+                man_types=["uy-quoc"],
+                army_ids=["a2", "a1"],
+            )
+        }
+    )
+    op_logs = []
+    op_task = BinhManTask(op_gw, op_prof, BattleTacticsConfig(), notify=op_logs.append)
+    assert op_task.run_step() == "launched"
+    op_launch = [c for c in op_gw.calls if c[0] == "district" and c[1] == "launch-campaign"]
+    assert len(op_launch) == 1
+    assert json.loads(op_launch[0][3])[0] == ["a2", "a1"]
+    assert any("thứ tự: #1 Trương Phi → #2 Lưu Bị" in m for m in op_logs)

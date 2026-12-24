@@ -31,6 +31,7 @@ from ..battle import (
     determine_campaign_phase,
     execute_battle_orders,
     extract_capture_context,
+    format_launch_order,
     get_active_campaign_runs,
 )
 from ..catalog import (
@@ -1335,6 +1336,7 @@ class BinhManTask:
         label: str,
         site: ManSite,
         army_ids: list[str],
+        armies: Optional[list[dict[str, Any]]] = None,
         battle_cfg: BattleTacticsConfig,
         city_id: str,
         from_camp: str = "",
@@ -1370,6 +1372,9 @@ class BinhManTask:
                 extra += f", hành quân ~{format_duration_s(march_seconds)}"
             if train_remaining_s is not None and train_remaining_s > 0:
                 extra += f", luyện sĩ khí còn tối đa {format_duration_s(train_remaining_s)}"
+            order_txt = format_launch_order(armies or [], army_ids)
+            if order_txt:
+                extra += f", thứ tự: {order_txt}"
             self.notify(
                 f"🚀 [{label}] {prefix} đánh {site.title} ({site.x}, {site.y}, cách {site.distance:.1f} ô, {len(army_ids)} đội{extra})."
             )
@@ -1467,6 +1472,7 @@ class BinhManTask:
                 label=label,
                 site=site,
                 army_ids=army_ids,
+                armies=armies,
                 battle_cfg=battle_cfg,
                 city_id=city_id,
                 from_camp=from_camp,
@@ -1480,6 +1486,7 @@ class BinhManTask:
                 label=label,
                 site=site,
                 army_ids=army_ids,
+                armies=armies,
                 battle_cfg=battle_cfg,
                 city_id=city_id,
                 from_camp=from_camp,

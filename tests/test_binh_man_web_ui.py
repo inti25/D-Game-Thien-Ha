@@ -402,6 +402,50 @@ class CDP {{
     assert(srv6.binh_man.bases.c1.army_ids.includes("a1") && srv6.binh_man.bases.c1.army_ids.includes("a2"),
       "Edit 6 wiped army_ids when armies not rendered: " + JSON.stringify(srv6.binh_man.bases.c1.army_ids));
 
+    // 7. Reorder armies in Binh Man (a1, a2 -> move a2 up -> a2, a1; uncheck a2 -> a1; re-check a2 -> a1, a2)
+    await cdp.eval(`(() => {{
+      state.binhManData.armies_by_city.c1 = [
+        {{ id: "a1", officerTitle: "Quan Vũ", units: 5000, morale: 100, status: "idle", ready: true }},
+        {{ id: "a2", officerTitle: "Trương Phi", units: 4000, morale: 95, status: "idle", ready: true }},
+      ];
+      renderBinhManTab(document.getElementById("tab-content"));
+      document.querySelector('.bm-army-up[data-aid="a2"]').click();
+    }})()`);
+    await sleep(500);
+    const bmOrd1 = await cdp.eval(`Array.from(document.querySelectorAll('[data-bm-army]')).map(el => el.dataset.bmArmy)`);
+    assert(JSON.stringify(bmOrd1) === JSON.stringify(["a2", "a1"]), "Expected Binh Man DOM order [a2, a1], got " + JSON.stringify(bmOrd1));
+    const srv7 = await getSrv();
+    assert(JSON.stringify(srv7.binh_man.bases.c1.army_ids) === JSON.stringify(["a2", "a1"]),
+      "Expected Binh Man saved order [a2, a1], got " + JSON.stringify(srv7.binh_man.bases.c1.army_ids));
+
+    // Uncheck #1 (a2) -> [a1], then re-check a2 -> appended to end [a1, a2]
+    await cdp.eval(`document.querySelector('[data-bm-army="a2"]').click()`);
+    await sleep(450);
+    await cdp.eval(`document.querySelector('[data-bm-army="a2"]').click()`);
+    await sleep(500);
+    const srv7b = await getSrv();
+    assert(JSON.stringify(srv7b.binh_man.bases.c1.army_ids) === JSON.stringify(["a1", "a2"]),
+      "Expected re-checked a2 appended to end [a1, a2], got " + JSON.stringify(srv7b.binh_man.bases.c1.army_ids));
+
+    // 8. Reorder armies in Thao Phat tab (check a2 then a1 -> [a2, a1]; move a1 up -> [a1, a2])
+    await cdp.eval(`document.querySelector('.tab-btn[data-tab="thaophat"]').click()`);
+    await sleep(600);
+    await cdp.eval(`document.querySelector('.tp-army-chk[value="a2"]').click()`);
+    await sleep(450);
+    await cdp.eval(`document.querySelector('.tp-army-chk[value="a1"]').click()`);
+    await sleep(500);
+    const srv8 = await getSrv();
+    assert(JSON.stringify(srv8.thao_phat.army_ids) === JSON.stringify(["a2", "a1"]),
+      "Expected Thao Phat tick order [a2, a1], got " + JSON.stringify(srv8.thao_phat.army_ids));
+    const tpDom1 = await cdp.eval(`Array.from(document.querySelectorAll('.tp-army-chk')).map(el => el.value)`);
+    assert(JSON.stringify(tpDom1) === JSON.stringify(["a2", "a1"]),
+      "Expected Thao Phat DOM order [a2, a1], got " + JSON.stringify(tpDom1));
+    await cdp.eval(`document.querySelector('.tp-army-up[data-aid="a1"]').click()`);
+    await sleep(500);
+    const srv8b = await getSrv();
+    assert(JSON.stringify(srv8b.thao_phat.army_ids) === JSON.stringify(["a1", "a2"]),
+      "Expected Thao Phat reordered [a1, a2], got " + JSON.stringify(srv8b.thao_phat.army_ids));
+
     assert(cdp.errors.length === 0, "Unexpected JS exceptions: " + JSON.stringify(cdp.errors));
     console.log("ALL_BINH_MAN_E2E_PASSED");
   }} finally {{

@@ -1993,6 +1993,80 @@ function getMilitaryCityState(cityIdOverride = null) {
   return getTpCityState();
 }
 
+function dedupeArmyIds(ids) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of ids || []) {
+    const id = String(raw ?? "").trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function sortArmiesByOrder(armies, orderIds) {
+  const list = armies || [];
+  const byId = new Map(list.map((a) => [String(a.id), a]));
+  const ordered = [];
+  const used = new Set();
+  for (const rawId of dedupeArmyIds(orderIds)) {
+    const a = byId.get(rawId);
+    if (a) {
+      ordered.push(a);
+      used.add(rawId);
+    }
+  }
+  for (const a of list) {
+    const aid = String(a.id);
+    if (!used.has(aid)) ordered.push(a);
+  }
+  return ordered;
+}
+
+function toggleArmyIdInOrder(orderIds, armyId, checked) {
+  const aid = String(armyId ?? "").trim();
+  const clean = dedupeArmyIds(orderIds);
+  if (!aid) return clean;
+  if (checked) {
+    return clean.includes(aid) ? clean : [...clean, aid];
+  }
+  return clean.filter((x) => x !== aid);
+}
+
+function moveArmyIdInOrder(orderIds, armyId, delta) {
+  const aid = String(armyId ?? "").trim();
+  const clean = dedupeArmyIds(orderIds);
+  const idx = clean.indexOf(aid);
+  if (idx < 0) return clean;
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= clean.length) return clean;
+  [clean[idx], clean[nextIdx]] = [clean[nextIdx], clean[idx]];
+  return clean;
+}
+
+function filterOrderByPresentArmies(orderIds, presentIds) {
+  const present = new Set((presentIds || []).map((x) => String(x)));
+  if (present.size === 0) return dedupeArmyIds(orderIds);
+  return dedupeArmyIds(orderIds).filter((id) => present.has(id));
+}
+
+function renderOrderSlotCell(orderIndex, totalSelected, armyId, upCls, downCls) {
+  if (orderIndex < 0) {
+    return `<td class="center army-order-cell"><span class="hint" style="margin:0;">—</span></td>`;
+  }
+  const upDis = orderIndex === 0 ? "disabled" : "";
+  const dnDis = orderIndex >= totalSelected - 1 ? "disabled" : "";
+  return `<td class="center army-order-cell">
+    <div class="army-order-wrap">
+      <span class="army-slot-badge">#${orderIndex + 1}</span>
+      <button type="button" class="btn-sm army-ord-btn ${upCls}" data-aid="${esc(armyId)}" title="Đưa lên trước" ${upDis}>▲</button>
+      <button type="button" class="btn-sm army-ord-btn ${downCls}" data-aid="${esc(armyId)}" title="Đưa xuống sau" ${dnDis}>▼</button>
+    </div>
+  </td>`;
+}
+
 function formatTroopTarget(targetObj) {
   if (!targetObj) return "—";
   const kinds = state.catalogs.troop_kinds || { infantry: "Bộ binh", archery: "Cung thủ", cavalry: "Kỵ binh", siege: "Công thành xa" };
@@ -2641,6 +2715,7 @@ function openTransferModal(fromArmy, opts = {}) {
 }
 
 function renderThaoPhatTab(root) {
+  const prevArmyScroll = root.querySelector("#tp-army-table-wrap")?.scrollTop;
   const tp = state.profile?.thao_phat;
   if (!tp) return;
   const cs = getTpCityState();
@@ -2659,7 +2734,12 @@ function renderThaoPhatTab(root) {
     })
     .join("");
   const armies = cs?.armies || [];
-  const selectedIds = new Set((tp.army_ids || []).map(String));
+  const orderedIds = dedupeArmyIds(tp.army_ids);
+  const presentIds = armies.map((a) => String(a.id));
+  const activeOrderedIds = filterOrderByPresentArmies(orderedIds, presentIds);
+  const orderPos = new Map(activeOrderedIds.map((id, i) => [id, i]));
+  const sortedArmies = sortArmiesByOrder(armies, orderedIds);
+  const selectedIds = new Set(orderedIds);
   const targets = tp.squad_targets || {};
   const refillMode = tp.refill_mode === "shared" ? "shared" : "per_squad";
   const shared = tp.shared_targets || { infantry: 0, cavalry: 0, archery: 0 };
@@ -2730,10 +2810,11 @@ function renderThaoPhatTab(root) {
         <span>Dự bị: <strong>${esc(reserveText)}</strong></span>
         ${mil ? `<span>Dân rảnh: <strong>${fmtNum(mil.available_pop || 0)}</strong> · Vàng: <strong>${fmtNum(Math.floor(mil.gold || 0))}</strong></span>` : ""}
       </div>
-      <div class="table-wrap" style="max-height:310px;">
+      <div id="tp-army-table-wrap" class="table-wrap" style="max-height:310px;">
         <table>
           <thead>
             <tr>
+              <th class="center army-order-cell">#</th>
               <th class="center">Chọn</th>
               <th>Võ tướng / Mưu sĩ</th>
               <th class="num">Quân / Sức chứa</th>
@@ -2746,8 +2827,8 @@ function renderThaoPhatTab(root) {
           </thead>
           <tbody>
             ${
-              armies.length
-                ? armies
+              sortedArmies.length
+                ? sortedArmies
                     .map((a) => {
                       const advTxt = a.advisorTitle ? `<br><small class="hint" style="margin:0;">Mưu sĩ: ${esc(a.advisorTitle)}</small>` : "";
                       const stTxt = esc(formatArmyStatus(a));
@@ -2755,7 +2836,9 @@ function renderThaoPhatTab(root) {
                       const editDis = a.edit_locked ? "disabled" : "";
                       const eqDis = a.equip_locked ? "disabled" : "";
                       const trDis = !a.transfer_eligible ? "disabled" : "";
+                      const pos = orderPos.has(String(a.id)) ? orderPos.get(String(a.id)) : -1;
                       return `<tr>
+                        ${renderOrderSlotCell(pos, activeOrderedIds.length, a.id, "tp-army-up", "tp-army-down")}
                         <td class="center"><input type="checkbox" class="tp-army-chk" value="${esc(a.id)}" ${selectedIds.has(String(a.id)) ? "checked" : ""}></td>
                         <td><strong>${esc(a.officerTitle || a.id)}</strong>${advTxt}</td>
                         <td class="num">${fmtNum(a.units)}<br><small class="hint" style="margin:0;">${loadTxt} chỗ</small></td>
@@ -2774,7 +2857,7 @@ function renderThaoPhatTab(root) {
                       </tr>`;
                     })
                     .join("")
-                : `<tr><td colspan="8" class="hint" style="text-align:center;">Bấm "Tải quân" để nạp danh sách đội quân hiện có.</td></tr>`
+                : `<tr><td colspan="9" class="hint" style="text-align:center;">Bấm "Tải quân" để nạp danh sách đội quân hiện có.</td></tr>`
             }
           </tbody>
         </table>
@@ -2789,8 +2872,11 @@ function renderThaoPhatTab(root) {
       <pre id="log-thaophat" class="log-box">Đang tải nhật ký...</pre>
     </div>`;
 
+  const tpArmyWrap = root.querySelector("#tp-army-table-wrap");
+  if (tpArmyWrap && prevArmyScroll !== undefined) tpArmyWrap.scrollTop = prevArmyScroll;
+
   const getTp = () => state.profile?.thao_phat;
-  const syncTp = ({ includeArmies = true } = {}) => {
+  const syncTp = ({ includeArmies = true, save = true } = {}) => {
     const liveTp = getTp();
     if (!liveTp) return;
     liveTp.city_id = $("tp-city").value;
@@ -2816,11 +2902,12 @@ function renderThaoPhatTab(root) {
     };
     const chkNodes = root.querySelectorAll(".tp-army-chk");
     if (includeArmies && chkNodes.length > 0) {
-      liveTp.army_ids = Array.from(chkNodes)
-        .filter((c) => c.checked)
-        .map((c) => c.value);
+      liveTp.army_ids = filterOrderByPresentArmies(
+        liveTp.army_ids,
+        Array.from(chkNodes).map((c) => c.value),
+      );
     }
-    scheduleProfileSave();
+    if (save) scheduleProfileSave();
   };
   [
     "tp-camp", "tp-stage-mode", "tp-stage", "tp-max-runs", "tp-min-morale",
@@ -2882,8 +2969,22 @@ function renderThaoPhatTab(root) {
   };
   root.querySelectorAll(".tp-army-chk").forEach((c) => {
     c.onchange = () => {
+      const liveTp = getTp();
+      if (!liveTp) return;
+      liveTp.army_ids = toggleArmyIdInOrder(liveTp.army_ids, c.value, c.checked);
       syncTp();
-      if (getTp()?.refill_mode === "shared") renderActiveTab();
+      renderActiveTab();
+    };
+  });
+  root.querySelectorAll(".tp-army-up, .tp-army-down").forEach((btn) => {
+    btn.onclick = () => {
+      const liveTp = getTp();
+      if (!liveTp) return;
+      const delta = btn.classList.contains("tp-army-up") ? -1 : 1;
+      syncTp({ includeArmies: true, save: false });
+      liveTp.army_ids = moveArmyIdInOrder(liveTp.army_ids, btn.dataset.aid, delta);
+      scheduleProfileSave();
+      renderActiveTab();
     };
   });
   $("btn-go-battle-tab").onclick = () => {
@@ -3034,6 +3135,7 @@ async function refreshBinhManData(root) {
 
 function renderBinhManTab(root) {
   const prevBaseScroll = root.querySelector("#bm-base-table-wrap")?.scrollTop;
+  const prevArmyScroll = root.querySelector("#bm-army-table-wrap")?.scrollTop;
   const getBm = () => {
     if (!state.profile) return null;
     state.profile.binh_man = state.profile.binh_man || {
@@ -3227,13 +3329,18 @@ function renderBinhManTab(root) {
   const reserveText = bmMil
     ? (bmMil.recruits || []).map((r) => `${r.name}: ${fmtNum(r.count)}`).join(" · ") || "Kho dự bị trống"
     : "—";
-  const selectedIds = new Set((selCfg?.army_ids || []).map(String));
+  const bmOrderedIds = dedupeArmyIds(selCfg?.army_ids);
+  const bmPresentIds = mergedArmies.map((a) => String(a.id));
+  const bmActiveOrderedIds = filterOrderByPresentArmies(bmOrderedIds, bmPresentIds);
+  const bmOrderPos = new Map(bmActiveOrderedIds.map((id, i) => [id, i]));
+  const sortedMergedArmies = sortArmiesByOrder(mergedArmies, bmOrderedIds);
+  const selectedIds = new Set(bmOrderedIds);
   const armyRowsHtml = !selCfg
-    ? `<tr><td colspan="8" class="hint" style="text-align:center;">Chọn một Căn cứ ở panel bên trái để xem đội quân.</td></tr>`
+    ? `<tr><td colspan="9" class="hint" style="text-align:center;">Chọn một Căn cứ ở panel bên trái để xem đội quân.</td></tr>`
     : isOutpost && !ownerCityId
-      ? `<tr><td colspan="8" class="hint" style="text-align:center;">Chọn "Thành quản quân" cho Doanh trại để nạp danh sách đội quân.</td></tr>`
-      : mergedArmies.length
-        ? mergedArmies
+      ? `<tr><td colspan="9" class="hint" style="text-align:center;">Chọn "Thành quản quân" cho Doanh trại để nạp danh sách đội quân.</td></tr>`
+      : sortedMergedArmies.length
+        ? sortedMergedArmies
             .map((a) => {
               const advTxt = a.advisorTitle ? `<br><small class="hint" style="margin:0;">Mưu sĩ: ${esc(a.advisorTitle)}</small>` : "";
               const loadTxt = a.capacity ? `${fmtNum(a.load)}/${fmtNum(a.capacity)} chỗ` : "";
@@ -3243,7 +3350,9 @@ function renderBinhManTab(root) {
               const eqDis = !a._hasRich || a.equip_locked ? "disabled" : "";
               const trDis = !a._hasRich || !a.transfer_eligible ? "disabled" : "";
               const disTitle = !a._hasRich ? ` title="Bấm Tải quân để mở thao tác biên chế"` : "";
+              const pos = bmOrderPos.has(String(a.id)) ? bmOrderPos.get(String(a.id)) : -1;
               return `<tr>
+                ${renderOrderSlotCell(pos, bmActiveOrderedIds.length, a.id, "bm-army-up", "bm-army-down")}
                 <td class="center"><input type="checkbox" data-bm-army="${esc(a.id)}" ${selectedIds.has(String(a.id)) ? "checked" : ""}></td>
                 <td><strong>${esc(a.officerTitle || a.id)}</strong>${advTxt}</td>
                 <td class="num">${fmtNum(a.units)}${loadTxt ? `<br><small class="hint" style="margin:0;">${loadTxt}</small>` : ""}</td>
@@ -3262,7 +3371,7 @@ function renderBinhManTab(root) {
               </tr>`;
             })
             .join("")
-        : `<tr><td colspan="8" class="hint" style="text-align:center;">Không có đội quân nào ở thành này (hoặc bấm "Tải quân" / "Đồng bộ Căn cứ").</td></tr>`;
+        : `<tr><td colspan="9" class="hint" style="text-align:center;">Không có đội quân nào ở thành này (hoặc bấm "Tải quân" / "Đồng bộ Căn cứ").</td></tr>`;
 
   const scanSites = state.binhManScanSites || [];
   const scanRowsHtml = scanSites.length
@@ -3361,10 +3470,11 @@ function renderBinhManTab(root) {
             <span>Dự bị: <strong>${esc(reserveText)}</strong></span>
             ${bmMil ? `<span>Dân rảnh: <strong>${fmtNum(bmMil.available_pop || 0)}</strong> · Vàng: <strong>${fmtNum(Math.floor(bmMil.gold || 0))}</strong></span>` : `<span class="hint" style="margin:0;">Bấm "Tải quân" để xem kho dự bị và thao tác biên chế.</span>`}
           </div>
-          <div class="table-wrap" style="max-height:310px;">
+          <div id="bm-army-table-wrap" class="table-wrap" style="max-height:310px;">
             <table class="bm-army-table">
               <thead>
                 <tr>
+                  <th class="center army-order-cell">#</th>
                   <th class="center">Chọn</th>
                   <th>Võ tướng / Mưu sĩ</th>
                   <th class="num">Quân / Sức chứa</th>
@@ -3402,6 +3512,8 @@ function renderBinhManTab(root) {
 
   const baseWrap = root.querySelector("#bm-base-table-wrap");
   if (baseWrap && prevBaseScroll !== undefined) baseWrap.scrollTop = prevBaseScroll;
+  const bmArmyWrap = root.querySelector("#bm-army-table-wrap");
+  if (bmArmyWrap && prevArmyScroll !== undefined) bmArmyWrap.scrollTop = prevArmyScroll;
 
   if (!state.binhManData && !state._bmLoading) {
     state._bmLoading = true;
@@ -3496,8 +3608,12 @@ function renderBinhManTab(root) {
       liveCfg.army_threshold = isBlur ? Math.max(0, Math.min(95, nextThr)) : nextThr;
     }
     liveCfg.man_types = Array.from(root.querySelectorAll("[data-bm-tribe]:checked")).map((el) => el.dataset.bmTribe);
-    if (root.querySelectorAll("[data-bm-army]").length > 0) {
-      liveCfg.army_ids = Array.from(root.querySelectorAll("[data-bm-army]:checked")).map((el) => el.dataset.bmArmy);
+    const bmArmyChks = root.querySelectorAll("[data-bm-army]");
+    if (bmArmyChks.length > 0) {
+      liveCfg.army_ids = filterOrderByPresentArmies(
+        liveCfg.army_ids,
+        Array.from(bmArmyChks).map((el) => el.dataset.bmArmy),
+      );
     }
     updateBaseRowSummary(selId, liveCfg);
     updateArmyTargetCells();
@@ -3712,8 +3828,29 @@ function renderBinhManTab(root) {
         renderBinhManTab(root);
       };
     }
-    root.querySelectorAll("[data-bm-tribe], [data-bm-army]").forEach((cb) => {
+    root.querySelectorAll("[data-bm-tribe]").forEach((cb) => {
       cb.onchange = () => bindSel({ save: true, isBlur: true });
+    });
+    root.querySelectorAll("[data-bm-army]").forEach((cb) => {
+      cb.onchange = () => {
+        const liveCfg = getSelBase();
+        if (!liveCfg) return;
+        liveCfg.army_ids = toggleArmyIdInOrder(liveCfg.army_ids, cb.dataset.bmArmy, cb.checked);
+        bindSel({ save: true, isBlur: true });
+        renderBinhManTab(root);
+      };
+    });
+    root.querySelectorAll(".bm-army-up, .bm-army-down").forEach((btn) => {
+      btn.onclick = () => {
+        const liveCfg = getSelBase();
+        if (!liveCfg) return;
+        const delta = btn.classList.contains("bm-army-up") ? -1 : 1;
+        bindSel({ save: false, isBlur: true });
+        liveCfg.army_ids = moveArmyIdInOrder(liveCfg.army_ids, btn.dataset.aid, delta);
+        updateBaseRowSummary(selId, liveCfg);
+        scheduleProfileSave();
+        renderBinhManTab(root);
+      };
     });
   }
 

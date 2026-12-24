@@ -112,6 +112,10 @@ _Avoid_: Gear, item, equipment
 Một đơn vị tác chiến biên chế tại Binh Trường của **Thành trì**, gồm Võ tướng chỉ huy, Mưu sĩ (tùy chọn), quân số theo 4 binh chủng và **Quân giới** trang bị từ kho thành.
 _Avoid_: army, squad, đạo
 
+**Thứ tự Xuất quân**:
+Thứ tự sắp xếp tường minh các **Đội quân** đã chọn trong **Chiến dịch Thảo phạt** hoặc từng **Căn cứ** của **Bình Man**, quyết định đúng thứ tự danh sách đội gửi đi khi xuất quân.
+_Avoid_: army_order, slot quân, ưu tiên đội thô
+
 **Biên chế Quân đội**:
 Cấu hình và thao tác lập mới, chỉnh sửa, trang bị **Quân giới**, chuyển quân hoặc giải thể **Đội quân** tại Binh Trường (tách biệt với **Biên chế Lôi Đài**).
 _Avoid_: setup quân, build đội, lineup

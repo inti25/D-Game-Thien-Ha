@@ -39,6 +39,24 @@ from .catalog import (
 from .gateway import DThienHaGateway, GatewayError, SessionExpiredError
 
 
+def format_launch_order(armies: list[dict[str, Any]], army_ids: list[str]) -> str:
+    """Định dạng Thứ tự Xuất quân ngắn gọn dạng `#1 Quan Vũ → #2 Trương Phi`."""
+    by_id: dict[str, str] = {}
+    for a in armies or []:
+        if not isinstance(a, dict):
+            continue
+        aid = str(a.get("id") or a.get("army") or "").strip()
+        if not aid:
+            continue
+        raw_name = a.get("officerTitle") or a.get("commander")
+        if isinstance(raw_name, dict):
+            raw_name = raw_name.get("title") or raw_name.get("name") or raw_name.get("id")
+        name = str(raw_name or aid).strip() or aid
+        by_id[aid] = name
+    clean_ids = [str(aid).strip() for aid in (army_ids or []) if str(aid or "").strip()]
+    return " → ".join(f"#{idx} {by_id.get(aid, aid)}" for idx, aid in enumerate(clean_ids, start=1))
+
+
 def _now_ms_from_state(state: dict[str, Any]) -> int:
     world = state.get("world")
     if isinstance(world, dict):

@@ -26,6 +26,7 @@ from ..battle import (
     OrderGuard,
     determine_campaign_phase,
     execute_battle_orders,
+    format_launch_order,
     get_active_campaign_runs,
 )
 from ..catalog import (
@@ -626,8 +627,10 @@ class ThaoPhatTask:
                 option=option_json,
                 city_id=self.city_id or str(city.get("id") or ""),
             )
+            order_txt = format_launch_order(ready_armies, chosen_ids)
             self.notify(
                 f"Đã xuất quân Thảo phạt {camp_title} · Ải {stage} ({len(chosen_ids)} đội, "
+                f"thứ tự: {order_txt}, "
                 f"trận: {self.formation}, khắc chế: {self.auto_counter_formation}, mưu kế: {self.use_advisor_plan or 'tắt'})."
             )
             self._next_wait_s = 4.0

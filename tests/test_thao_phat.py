@@ -905,3 +905,67 @@ def test_thao_phat_shared_composition_mode_refills_proportionally():
     assert u1 == {"infantry": 1000, "cavalry": 500, "archery": 500}
     # a2 (cap 4000) filled to exact shared 2000/1000/1000
     assert u2 == {"infantry": 2000, "cavalry": 1000, "archery": 1000}
+
+
+def test_thao_phat_profile_dedupes_army_ids_preserving_order():
+    from dthienha.profile import ThaoPhatProfile
+
+    prof = ThaoPhatProfile(army_ids=["a3", "a1", "a3", " ", "a2", "a1"])
+    assert prof.army_ids == ["a3", "a1", "a2"]
+
+
+def test_thao_phat_launch_preserves_custom_army_order_and_logs_it():
+    state = {
+        "world": {"clock": {"now": 1000}},
+        "resources": {"grain": 10000},
+        "city": {"id": "c1", "buildings": []},
+        "services": {
+            "military": {
+                "jobs": [],
+                "armies": [
+                    {"id": "a1", "officerTitle": "Lưu Bị", "morale": 90, "units": 1000, "status": "idle", "stationed": True, "combatReady": True},
+                    {"id": "a2", "officerTitle": "Trương Phi", "morale": 90, "units": 1000, "status": "idle", "stationed": True, "combatReady": True},
+                    {"id": "a3", "officerTitle": "Quan Vũ", "morale": 90, "units": 1000, "status": "idle", "stationed": True, "combatReady": True},
+                ],
+            },
+            "missions": {"camps": {"grass-bandits": {"unlocked": True, "cleared": 0}}},
+        },
+    }
+    gw = _FakeGateway(state)
+    logs = []
+    task = ThaoPhatTask(gw, "c1", army_ids=["a3", "a1", "a2"], notify=logs.append)
+    assert task.run_step() == "launched"
+    launch = [c for c in gw.district_calls if c[0] == "launch-campaign"]
+    assert len(launch) == 1
+    option = json.loads(launch[0][2])
+    assert option[0] == ["a3", "a1", "a2"]
+    assert any("thứ tự: #1 Quan Vũ → #2 Lưu Bị → #3 Trương Phi" in m for m in logs)
+
+
+def test_army_order_helpers_and_launch_order_formatting():
+    from dthienha.battle import format_launch_order
+    from dthienha.profile import (
+        dedupe_army_ids,
+        filter_army_order_by_present,
+        move_army_id_order,
+        sort_armies_by_order,
+        toggle_army_id_order,
+    )
+
+    armies = [{"id": "a1", "officerTitle": "Lưu Bị"}, {"id": "a2", "commander": {"title": "Trương Phi"}}, {"id": "a3"}]
+    order = toggle_army_id_order([], "a2", True)
+    order = toggle_army_id_order(order, "a1", True)
+    order = toggle_army_id_order(order, "a3", True)
+    assert order == ["a2", "a1", "a3"]
+    order = move_army_id_order(order, "a3", -1)
+    assert order == ["a2", "a3", "a1"]
+    order = move_army_id_order(order, "a2", 1)
+    assert order == ["a3", "a2", "a1"]
+    order = toggle_army_id_order(order, "a2", False)
+    assert order == ["a3", "a1"]
+    assert [a["id"] for a in sort_armies_by_order(armies, order)] == ["a3", "a1", "a2"]
+    assert dedupe_army_ids(["a1", " a2 ", "a1", ""]) == ["a1", "a2"]
+    # Pruning keeps order when present list is empty; drops absent IDs when non-empty
+    assert filter_army_order_by_present(["gone", "a1", "a2"], []) == ["gone", "a1", "a2"]
+    assert filter_army_order_by_present(["gone", "a2", "a1"], ["a1", "a2"]) == ["a2", "a1"]
+    assert format_launch_order(armies, [" a2 ", "", "a1"]) == "#1 Trương Phi → #2 Lưu Bị"

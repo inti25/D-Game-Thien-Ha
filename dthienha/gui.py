@@ -67,10 +67,15 @@ from .profile import (
     CraftCityConfig,
     Profile,
     TechPlan,
+    dedupe_army_ids,
+    filter_army_order_by_present,
     group_building_plans_by_type,
     group_craft_plans_by_workshop,
     merge_city_craft_plans,
     merge_research_plans,
+    move_army_id_order,
+    sort_armies_by_order,
+    toggle_army_id_order,
 )
 from .runtime import AccountSession, WorkspaceManager
 from .tasks.base import format_duration_s
@@ -86,6 +91,18 @@ ACCENT = "#6c7bff"
 SUCCESS = "#28a745"
 DANGER = "#dc3545"
 INFO = "#38bdf8"
+
+
+def _format_army_status_label(a: dict[str, Any]) -> str:
+    """Định dạng trạng thái đội quân dùng chung giữa Thảo Phạt và Bình Man."""
+    if a.get("wounded"):
+        if a.get("healing") and a.get("healing_until"):
+            eta = time.strftime("%d/%m %H:%M", time.localtime(int(a["healing_until"]) / 1000.0))
+            return f"Đang chữa đến {eta}"
+        return "Trọng thương"
+    if a.get("missingCore"):
+        return "Thiếu Lõi xa"
+    return "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
 
 
 class LabelMapping:
@@ -189,7 +206,7 @@ class DThienHaApp(tk.Tk):
         self._selected_bld_city_id: str = ""
         self._selected_craft_city_id: str = ""
         self._craft_ws_commands: dict[str, str] = {}
-        self._selected_army_ids: set[str] = set()
+        self._selected_army_order: list[str] = []
         self._selected_battle_run_id: str = ""
         self._battle_run_labels: dict[str, str] = {}
         self._save_timer_id: Optional[str] = None
@@ -885,29 +902,33 @@ class DThienHaApp(tk.Tk):
         ttk.Button(mbar, text="🪖 Chiêu binh", style="Action.TButton", command=self._open_recruit_dialog).pack(side="left", padx=(10, 2))
         ttk.Button(mbar, text="📌 Lấy làm Định mức", style="Action.TButton", command=self._on_snapshot_tp_targets).pack(side="left", padx=2)
         ttk.Button(mbar, text="⚖️ San đều Quân", style="Action.TButton", command=self._on_balance_tp_squads).pack(side="left", padx=2)
+        ttk.Button(mbar, text="⬆️ Lên", style="Action.TButton", command=lambda: self._move_tp_selected_army(-1)).pack(side="left", padx=(10, 2))
+        ttk.Button(mbar, text="⬇️ Xuống", style="Action.TButton", command=lambda: self._move_tp_selected_army(1)).pack(side="left", padx=2)
         self.lbl_tp_mil_info = tk.Label(mbar, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9))
         self.lbl_tp_mil_info.pack(side="right")
 
         self.army_tree = ttk.Treeview(
             f_armies,
-            columns=("sel", "units", "target", "gear", "morale", "status"),
+            columns=("slot", "sel", "units", "target", "gear", "morale", "status"),
             show="tree headings",
             height=6,
         )
         self.army_tree.heading("#0", text="Võ tướng / Mưu sĩ")
+        self.army_tree.heading("slot", text="#")
         self.army_tree.heading("sel", text="Chọn")
         self.army_tree.heading("units", text="Quân / Sức chứa")
         self.army_tree.heading("target", text="Định mức Biên chế")
         self.army_tree.heading("gear", text="Quân giới")
         self.army_tree.heading("morale", text="Sĩ khí")
         self.army_tree.heading("status", text="Trạng thái")
-        self.army_tree.column("#0", width=210)
+        self.army_tree.column("#0", width=200)
+        self.army_tree.column("slot", width=42, anchor="center")
         self.army_tree.column("sel", width=46, anchor="center")
         self.army_tree.column("units", width=130, anchor="e")
-        self.army_tree.column("target", width=170)
-        self.army_tree.column("gear", width=200)
-        self.army_tree.column("morale", width=62, anchor="center")
-        self.army_tree.column("status", width=110)
+        self.army_tree.column("target", width=165)
+        self.army_tree.column("gear", width=190)
+        self.army_tree.column("morale", width=56, anchor="center")
+        self.army_tree.column("status", width=105)
         self.army_tree.pack(fill="x", padx=6, pady=(2, 6))
         self.army_tree.bind("<ButtonRelease-1>", self._on_army_tree_click)
 
@@ -952,7 +973,8 @@ class DThienHaApp(tk.Tk):
         self.var_bm_sh_cav = tk.IntVar(value=0)
         self.var_bm_sh_arc = tk.IntVar(value=0)
         self._bm_tribe_vars: dict[str, tk.BooleanVar] = {tid: tk.BooleanVar(value=False) for tid in MAN_ORDER}
-        self._bm_army_vars: dict[str, tk.BooleanVar] = {}
+        self._bm_army_order: list[str] = []
+        self._bm_armies_present_ids: list[str] = []
         for _v in (
             self.var_bm_radius,
             self.var_bm_max_runs,
@@ -1076,6 +1098,39 @@ class DThienHaApp(tk.Tk):
 
         self.bm_armies_frame = ttk.LabelFrame(f_cfg, text="Đội quân xuất kích", style="Card.TLabelframe")
         self.bm_armies_frame.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        bm_abar = tk.Frame(self.bm_armies_frame, bg=CARD)
+        bm_abar.pack(fill="x", padx=4, pady=(4, 2))
+        ttk.Button(bm_abar, text="⬆️ Lên", style="Action.TButton", command=lambda: self._move_bm_selected_army(-1)).pack(side="left", padx=(0, 3))
+        ttk.Button(bm_abar, text="⬇️ Xuống", style="Action.TButton", command=lambda: self._move_bm_selected_army(1)).pack(side="left", padx=2)
+        tk.Label(bm_abar, text="Nhấp cột Chọn để tick; Lên/Xuống xếp Thứ tự Xuất quân", bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=6)
+        self.bm_armies_tree = ttk.Treeview(
+            self.bm_armies_frame,
+            columns=("slot", "sel", "officer", "units", "morale", "status"),
+            show="headings",
+            height=5,
+        )
+        self.bm_armies_tree.heading("slot", text="#")
+        self.bm_armies_tree.heading("sel", text="Chọn")
+        self.bm_armies_tree.heading("officer", text="Võ tướng")
+        self.bm_armies_tree.heading("units", text="Quân")
+        self.bm_armies_tree.heading("morale", text="SK")
+        self.bm_armies_tree.heading("status", text="Trạng thái")
+        self.bm_armies_tree.column("slot", width=38, anchor="center")
+        self.bm_armies_tree.column("sel", width=44, anchor="center")
+        self.bm_armies_tree.column("officer", width=130)
+        self.bm_armies_tree.column("units", width=70, anchor="e")
+        self.bm_armies_tree.column("morale", width=42, anchor="center")
+        self.bm_armies_tree.column("status", width=105)
+        self.bm_armies_tree.pack(fill="both", expand=True, padx=4, pady=(0, 2))
+        self.lbl_bm_armies_empty = tk.Label(
+            self.bm_armies_frame,
+            text="Chưa có dữ liệu đội quân (bấm Đồng bộ Căn cứ).",
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 8),
+        )
+        self.lbl_bm_armies_empty.pack(anchor="w", padx=6, pady=(0, 4))
+        self.bm_armies_tree.bind("<ButtonRelease-1>", self._on_bm_army_tree_click)
 
         bot = tk.Frame(tab, bg=BG)
         bot.pack(fill="both", expand=True, padx=8, pady=(4, 8))
@@ -1119,24 +1174,64 @@ class DThienHaApp(tk.Tk):
         if self._bm_selected_base_id and self.bm_bases_tree.exists(self._bm_selected_base_id):
             self.bm_bases_tree.selection_set(self._bm_selected_base_id)
 
-    def _render_bm_army_checkboxes(self, owner_city_id: str, selected_ids: list[str]) -> None:
-        for w in self.bm_armies_frame.winfo_children():
-            w.destroy()
-        self._bm_army_vars = {}
+    def _render_bm_armies_tree(self, owner_city_id: str, selected_ids: list[str]) -> None:
+        self.bm_armies_tree.delete(*self.bm_armies_tree.get_children(""))
         armies = (self._bm_data.get("armies_by_city") or {}).get(owner_city_id) or []
+        present_ids = [str(a.get("id") or "") for a in armies if isinstance(a, dict) and a.get("id")]
+        self._bm_armies_present_ids = present_ids
+        clean_order = dedupe_army_ids(selected_ids)
+        self._bm_army_order = clean_order
         if not armies:
-            tk.Label(self.bm_armies_frame, text="Chưa có dữ liệu đội quân (bấm Đồng bộ Căn cứ).", bg=CARD, fg=MUTED).pack(anchor="w", padx=6, pady=4)
+            self.lbl_bm_armies_empty.pack(anchor="w", padx=6, pady=(0, 4))
             return
-        sel_set = set(selected_ids)
-        for idx, a in enumerate(armies):
+        self.lbl_bm_armies_empty.pack_forget()
+        active_order = filter_army_order_by_present(clean_order, present_ids)
+        order_pos = {aid: i for i, aid in enumerate(active_order)}
+        sel_set = set(clean_order)
+        for a in sort_armies_by_order(armies, clean_order):
             aid = str(a.get("id") or "")
-            var = tk.BooleanVar(value=(aid in sel_set))
-            var.trace_add("write", lambda *_a: self._on_bm_editor_changed())
-            self._bm_army_vars[aid] = var
-            lbl = f"{a.get('officerTitle')} · {a.get('units', 0):,} quân · SK {a.get('morale', 0)}"
-            if a.get("wounded"):
-                lbl += " [Trọng thương]"
-            ttk.Checkbutton(self.bm_armies_frame, text=lbl, variable=var).grid(row=idx // 2, column=idx % 2, sticky="w", padx=6, pady=1)
+            if not aid:
+                continue
+            slot_txt = f"#{order_pos[aid] + 1}" if aid in order_pos else "—"
+            mark = "☑" if aid in sel_set else "☐"
+            status = _format_army_status_label(a)
+            self.bm_armies_tree.insert(
+                "",
+                "end",
+                iid=aid,
+                values=(slot_txt, mark, str(a.get("officerTitle") or aid), f"{a.get('units', 0):,}", a.get("morale", 0), status),
+            )
+
+    def _apply_bm_army_order_change(self, new_order: list[str], focus_id: str) -> None:
+        self._bm_army_order = new_order
+        if self.current_session and self._bm_selected_base_id:
+            cfg = self.current_session.profile.binh_man.bases.get(self._bm_selected_base_id)
+            if cfg:
+                owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
+                self._render_bm_armies_tree(owner_cid, self._bm_army_order)
+                if self.bm_armies_tree.exists(focus_id):
+                    self.bm_armies_tree.selection_set(focus_id)
+        self._on_bm_editor_changed()
+
+    def _on_bm_army_tree_click(self, event) -> None:
+        iid = self.bm_armies_tree.identify_row(event.y)
+        col = self.bm_armies_tree.identify_column(event.x)
+        if not iid or col != "#2":
+            return
+        active = filter_army_order_by_present(self._bm_army_order, self._bm_armies_present_ids)
+        checked = iid not in active
+        self._apply_bm_army_order_change(toggle_army_id_order(active, iid, checked), iid)
+
+    def _move_bm_selected_army(self, delta: int) -> None:
+        sel = self.bm_armies_tree.selection()
+        if not sel:
+            return
+        aid = str(sel[0])
+        active = filter_army_order_by_present(self._bm_army_order, self._bm_armies_present_ids)
+        new_active = move_army_id_order(active, aid, delta)
+        if new_active == active and new_active == self._bm_army_order:
+            return
+        self._apply_bm_army_order_change(new_active, aid)
 
     def _load_bm_base_editor(self, bid: str) -> None:
         if not self.current_session or bid not in self.current_session.profile.binh_man.bases:
@@ -1175,7 +1270,7 @@ class DThienHaApp(tk.Tk):
             if not owner_cid and city_opts:
                 owner_cid = next(iter(city_opts))
             self.cb_bm_from_city.set_options(city_opts or {"": "--"}, selected_key=owner_cid)
-            self._render_bm_army_checkboxes(owner_cid, cfg.army_ids)
+            self._render_bm_armies_tree(owner_cid, cfg.army_ids)
         finally:
             self._bm_loading_base = False
 
@@ -1240,8 +1335,8 @@ class DThienHaApp(tk.Tk):
         if cfg.base_kind == "outpost":
             cfg.from_city_id = self.cb_bm_from_city.get_key().strip()
         cfg.man_types = [tid for tid, v in self._bm_tribe_vars.items() if v.get()]
-        if self._bm_army_vars:
-            cfg.army_ids = [aid for aid, v in self._bm_army_vars.items() if v.get()]
+        if self._bm_armies_present_ids:
+            cfg.army_ids = filter_army_order_by_present(self._bm_army_order, self._bm_armies_present_ids)
         return True
 
     def _on_bm_editor_changed(self) -> None:
@@ -1294,7 +1389,9 @@ class DThienHaApp(tk.Tk):
             return
         self._bm_loading_base = True
         try:
-            self._render_bm_army_checkboxes(self.cb_bm_from_city.get_key().strip(), [])
+            self._bm_army_order = []
+            self._bm_armies_present_ids = []
+            self._render_bm_armies_tree(self.cb_bm_from_city.get_key().strip(), [])
         finally:
             self._bm_loading_base = False
         if self.current_session and self._bm_selected_base_id:
@@ -1346,8 +1443,8 @@ class DThienHaApp(tk.Tk):
                 cfg = self.current_session.profile.binh_man.bases.get(self._bm_selected_base_id)
                 if cfg:
                     owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
-                    selected_armies = [aid for aid, v in self._bm_army_vars.items() if v.get()] or list(cfg.army_ids)
-                    self._render_bm_army_checkboxes(owner_cid, selected_armies)
+                    selected_armies = list(self._bm_army_order) if self._bm_armies_present_ids else list(cfg.army_ids)
+                    self._render_bm_armies_tree(owner_cid, selected_armies)
 
         self._run_bg(_work, _done)
 
@@ -1998,7 +2095,7 @@ class DThienHaApp(tk.Tk):
             self.var_tp_shared_inf.set(int((tp.shared_targets or {}).get("infantry") or 0))
             self.var_tp_shared_cav.set(int((tp.shared_targets or {}).get("cavalry") or 0))
             self.var_tp_shared_arc.set(int((tp.shared_targets or {}).get("archery") or 0))
-            self._selected_army_ids = set(tp.army_ids)
+            self._selected_army_order = dedupe_army_ids(tp.army_ids)
 
             wf = prof.welfare
             self.var_wf_stipend.set(bool(wf.auto_stipend))
@@ -2030,7 +2127,7 @@ class DThienHaApp(tk.Tk):
                 self._load_bm_base_editor(first_bid)
             else:
                 self.lbl_bm_cur.config(text="Chưa chọn căn cứ")
-                self._render_bm_army_checkboxes("", [])
+                self._render_bm_armies_tree("", [])
 
             ap = prof.arena
             self.cb_ar_city.set_options(city_opts, selected_key=ap.city_id)
@@ -2152,7 +2249,7 @@ class DThienHaApp(tk.Tk):
             "cavalry": _safe_int_var(self.var_tp_shared_cav),
             "archery": _safe_int_var(self.var_tp_shared_arc),
         }
-        tp.army_ids = sorted(self._selected_army_ids)
+        tp.army_ids = filter_army_order_by_present(self._selected_army_order, self._current_tp_present_ids())
 
         wf = prof.welfare
         wf.auto_stipend = bool(self.var_wf_stipend.get())
@@ -2331,7 +2428,18 @@ class DThienHaApp(tk.Tk):
         if sel and self.res_tree.exists(sel[0]):
             self.res_tree.selection_set(sel[0])
 
+    def _current_tp_state(self) -> Optional[dict[str, Any]]:
+        st = self._current_state
+        tp_city_id = self.current_session.profile.thao_phat.city_id if self.current_session else ""
+        tp_st = self._state_by_city.get(tp_city_id) if tp_city_id else st
+        return tp_st if tp_st is not None else st
+
+    def _current_tp_present_ids(self) -> list[str]:
+        tp_st = self._current_tp_state() or {}
+        return [str(a.get("id") or "") for a in (tp_st.get("armies") or []) if isinstance(a, dict) and a.get("id")]
+
     def _render_overview_and_armies(self) -> None:
+        prev_sel = self.army_tree.selection()
         self.army_tree.delete(*self.army_tree.get_children(""))
         self.ov_cities_tree.delete(*self.ov_cities_tree.get_children(""))
         self.ov_camps_tree.delete(*self.ov_camps_tree.get_children(""))
@@ -2353,10 +2461,7 @@ class DThienHaApp(tk.Tk):
             self.ov_cities_tree.insert("", "end", text=ci.get("title"), values=(ci.get("level"), "Thành chính" if ci.get("main") else "Thành phụ"))
         for cp in st.get("campaigns") or []:
             self.ov_camps_tree.insert("", "end", text=cp.get("title"), values=(cp.get("cleared"), "Đã mở" if cp.get("unlocked") else "Chưa mở"))
-        tp_city_id = self.current_session.profile.thao_phat.city_id if self.current_session else ""
-        tp_st = self._state_by_city.get(tp_city_id) if tp_city_id else st
-        if tp_st is None:
-            tp_st = st
+        tp_st = self._current_tp_state() or st
         mil = tp_st.get("military") or {}
         tp_armies = tp_st.get("armies") or []
         tp_prof = self.current_session.profile.thao_phat if self.current_session else None
@@ -2370,26 +2475,20 @@ class DThienHaApp(tk.Tk):
             )
         else:
             self.lbl_tp_mil_info.config(text="")
-        def _format_army_status(a: dict) -> str:
-            if a.get("wounded"):
-                if a.get("healing") and a.get("healing_until"):
-                    eta = time.strftime("%d/%m %H:%M", time.localtime(int(a["healing_until"]) / 1000.0))
-                    return f"Đang chữa đến {eta}"
-                return "Trọng thương"
-            if a.get("missingCore"):
-                return "Thiếu Lõi xa"
-            return "Sẵn sàng" if a.get("ready") else str(a.get("status") or "Bận")
-
         short_map = {"infantry": "Bộ", "archery": "Cung", "cavalry": "Kỵ", "siege": "Xa"}
-        for a in tp_armies:
+        present_tp_ids = [str(a.get("id") or "") for a in tp_armies if isinstance(a, dict) and a.get("id")]
+        active_tp_order = filter_army_order_by_present(self._selected_army_order, present_tp_ids)
+        tp_order_pos = {aid: i for i, aid in enumerate(active_tp_order)}
+        sel_tp_set = set(dedupe_army_ids(self._selected_army_order))
+        for a in sort_armies_by_order(tp_armies, self._selected_army_order):
             aid = str(a.get("id") or "")
-            status = _format_army_status(a)
+            status = _format_army_status_label(a)
             adv = a.get("advisorTitle")
             title_txt = f"{a.get('officerTitle') or aid}" + (f" / {adv}" if adv else "")
             cap = int(a.get("capacity") or 0)
             load = int(a.get("load") or a.get("units") or 0)
             unit_txt = f"{a.get('units', 0):,} ({load:,}/{cap:,})" if cap > 0 else f"{a.get('units', 0):,}"
-            if refill_mode == "shared" and aid in self._selected_army_ids and sum(int(v or 0) for v in shared_targets.values()) > 0:
+            if refill_mode == "shared" and aid in sel_tp_set and sum(int(v or 0) for v in shared_targets.values()) > 0:
                 sp = resolve_shared_squad_plan(a, shared_targets)
                 eff = sp["effective_target"]
                 tgt_txt = " · ".join(f"{short_map[k]} {eff[k]:,}" for k in ("infantry", "cavalry", "archery") if eff.get(k, 0) > 0) or "—"
@@ -2399,16 +2498,19 @@ class DThienHaApp(tk.Tk):
                 tgt = targets.get(aid) or {}
                 tgt_txt = " · ".join(f"{short_map[k]} {tgt[k]:,}" for k in TROOP_ORDER if int(tgt.get(k) or 0) > 0) or "—"
             gear_txt = str(a.get("gear_summary") or "—")
+            slot_txt = f"#{tp_order_pos[aid] + 1}" if aid in tp_order_pos else "—"
             self.army_tree.insert(
                 "",
                 "end",
                 iid=aid,
                 text=title_txt,
-                values=("☑" if aid in self._selected_army_ids else "☐", unit_txt, tgt_txt, gear_txt, a.get("morale", 0), status),
+                values=(slot_txt, "☑" if aid in sel_tp_set else "☐", unit_txt, tgt_txt, gear_txt, a.get("morale", 0), status),
             )
+        if prev_sel and self.army_tree.exists(prev_sel[0]):
+            self.army_tree.selection_set(prev_sel[0])
         for a in st.get("armies") or []:
             aid = str(a.get("id") or "")
-            status = _format_army_status(a)
+            status = _format_army_status_label(a)
             self.ov_armies_tree.insert(
                 "",
                 "end",
@@ -2484,17 +2586,32 @@ class DThienHaApp(tk.Tk):
         self._render_res_tree()
         self._schedule_auto_save()
 
+    def _apply_tp_army_order_change(self, new_order: list[str], focus_id: str) -> None:
+        self._selected_army_order = new_order
+        self._render_overview_and_armies()
+        if self.army_tree.exists(focus_id):
+            self.army_tree.selection_set(focus_id)
+        self._schedule_auto_save()
+
     def _on_army_tree_click(self, event) -> None:
         iid = self.army_tree.identify_row(event.y)
         col = self.army_tree.identify_column(event.x)
-        if not iid or col != "#1":
+        if not iid or col != "#2":
             return
-        if iid in self._selected_army_ids:
-            self._selected_army_ids.discard(iid)
-        else:
-            self._selected_army_ids.add(iid)
-        self._render_overview_and_armies()
-        self._schedule_auto_save()
+        active = filter_army_order_by_present(self._selected_army_order, self._current_tp_present_ids())
+        checked = iid not in active
+        self._apply_tp_army_order_change(toggle_army_id_order(active, iid, checked), iid)
+
+    def _move_tp_selected_army(self, delta: int) -> None:
+        sel = self.army_tree.selection()
+        if not sel:
+            return
+        aid = str(sel[0])
+        active = filter_army_order_by_present(self._selected_army_order, self._current_tp_present_ids())
+        new_active = move_army_id_order(active, aid, delta)
+        if new_active == active and new_active == self._selected_army_order:
+            return
+        self._apply_tp_army_order_change(new_active, aid)
 
     def _set_all_cities_enabled(self, enabled: bool) -> None:
         if not self.current_session:
@@ -2746,7 +2863,7 @@ class DThienHaApp(tk.Tk):
             if rcid:
                 self._state_by_city[rcid] = st
         if res.get("profile"):
-            self._selected_army_ids = set(sess.profile.thao_phat.army_ids)
+            self._selected_army_order = dedupe_army_ids(sess.profile.thao_phat.army_ids)
         self._render_overview_and_armies()
         self._render_logs_now()
 

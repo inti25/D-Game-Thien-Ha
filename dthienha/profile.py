@@ -38,6 +38,70 @@ from .paths import atomic_write_text, profile_path
 PROFILE_SCHEMA_VERSION = 1
 
 
+def dedupe_army_ids(values: Any) -> list[str]:
+    """Chuẩn hóa và khử trùng lặp danh sách ID đội quân, giữ nguyên Thứ tự Xuất quân."""
+    seen: set[str] = set()
+    clean: list[str] = []
+    for a in values or []:
+        as_ = str(a or "").strip()
+        if as_ and as_ not in seen:
+            seen.add(as_)
+            clean.append(as_)
+    return clean
+
+
+def filter_army_order_by_present(order_ids: Any, present_ids: Any) -> list[str]:
+    """Lọc bỏ ID vắng mặt khi danh sách đội hiện có không rỗng; nếu rỗng thì giữ nguyên."""
+    clean = dedupe_army_ids(order_ids)
+    present = {str(x or "").strip() for x in (present_ids or []) if str(x or "").strip()}
+    if not present:
+        return clean
+    return [aid for aid in clean if aid in present]
+
+
+def sort_armies_by_order(armies: list[dict[str, Any]], order_ids: Any) -> list[dict[str, Any]]:
+    """Sắp xếp đội quân: các đội đã chọn lên đầu theo đúng Thứ tự Xuất quân."""
+    by_id = {str(a.get("id") or ""): a for a in armies if isinstance(a, dict) and a.get("id")}
+    ordered: list[dict[str, Any]] = []
+    used: set[str] = set()
+    for aid in dedupe_army_ids(order_ids):
+        if aid in by_id:
+            ordered.append(by_id[aid])
+            used.add(aid)
+    for a in armies:
+        if not isinstance(a, dict):
+            continue
+        aid = str(a.get("id") or "")
+        if aid and aid not in used:
+            ordered.append(a)
+    return ordered
+
+
+def toggle_army_id_order(order_ids: Any, army_id: str, checked: bool) -> list[str]:
+    """Thêm vào cuối danh sách khi tick chọn, hoặc xóa giữ nguyên thứ tự tương đối khi bỏ tick."""
+    aid = str(army_id or "").strip()
+    clean = dedupe_army_ids(order_ids)
+    if not aid:
+        return clean
+    if checked:
+        return clean if aid in clean else [*clean, aid]
+    return [x for x in clean if x != aid]
+
+
+def move_army_id_order(order_ids: Any, army_id: str, delta: int) -> list[str]:
+    """Di chuyển đội quân lên (`delta=-1`) hoặc xuống (`delta=+1`) trong Thứ tự Xuất quân."""
+    aid = str(army_id or "").strip()
+    clean = dedupe_army_ids(order_ids)
+    if aid not in clean:
+        return clean
+    idx = clean.index(aid)
+    next_idx = idx + delta
+    if next_idx < 0 or next_idx >= len(clean):
+        return clean
+    clean[idx], clean[next_idx] = clean[next_idx], clean[idx]
+    return clean
+
+
 def _to_int(val: Any, default: int = 0, *, min_val: Optional[int] = None, max_val: Optional[int] = None) -> int:
     if isinstance(val, bool) or val is None:
         num = default
@@ -386,7 +450,7 @@ class ThaoPhatProfile:
         if self.stage_mode not in ("auto_next", "repeat_cleared", "fixed"):
             self.stage_mode = "auto_next"
         self.stage_level = _to_int(self.stage_level, 1, min_val=1, max_val=MAX_CAMPAIGN_STAGE)
-        self.army_ids = [str(a).strip() for a in (self.army_ids or []) if str(a).strip()]
+        self.army_ids = dedupe_army_ids(self.army_ids)
         if self.retreat_below is not None:
             self.retreat_below = _to_int(self.retreat_below, 0, min_val=0, max_val=90)
         if self.train_morale_goal not in (0, 60, 80, 100):
@@ -968,14 +1032,7 @@ class BinhManBaseConfig:
                 seen_t.add(ts)
                 clean_types.append(ts)
         self.man_types = clean_types
-        seen_a: set[str] = set()
-        clean_a: list[str] = []
-        for a in self.army_ids or []:
-            as_ = str(a or "").strip()
-            if as_ and as_ not in seen_a:
-                seen_a.add(as_)
-                clean_a.append(as_)
-        self.army_ids = clean_a
+        self.army_ids = dedupe_army_ids(self.army_ids)
         self.allow_reinforce = bool(self.allow_reinforce)
         self.auto_move_camp = bool(self.auto_move_camp)
         self.approach_distance = _to_int(self.approach_distance, 2, min_val=0, max_val=20)
