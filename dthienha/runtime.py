@@ -161,7 +161,7 @@ from .tasks.craft import (
 from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
 from .tasks.tutorial import TutorialTask, summarize_tutorial_state
-from .tasks.welfare import WelfareTask
+from .tasks.welfare import WelfareTask, summarize_festival_journey
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
 TASK_IDS = ("building", "research", "craft", "thaophat", "binhman", "goiman", "battle", "arena", "welfare", "tutorial")
@@ -266,6 +266,7 @@ class AccountSession:
         self._festival_tracker: Optional[FestivalQuotaTracker] = None
         self._tutorial_waiting_reason: str = ""
         self._tutorial_summary: Optional[dict[str, Any]] = None
+        self._festival_journey_summary: Optional[dict[str, Any]] = None
         self.engine = AutomationEngine(log_cb=self._on_task_log, status_cb=self._on_task_status)
 
     def _set_tutorial_waiting_reason(self, reason: str, *, force: bool = False) -> None:
@@ -286,6 +287,17 @@ class AccountSession:
             if clean == self._tutorial_summary:
                 return
             self._tutorial_summary = clean
+        if emit:
+            self._emit("status_changed", self.to_summary())
+
+    def _set_festival_journey(self, summary: Optional[dict[str, Any]], *, emit: bool = True) -> None:
+        if summary is not None and not isinstance(summary, dict):
+            return
+        clean = dict(summary) if summary is not None else None
+        with self._renew_lock:
+            if clean == self._festival_journey_summary:
+                return
+            self._festival_journey_summary = clean
         if emit:
             self._emit("status_changed", self.to_summary())
 
@@ -872,6 +884,7 @@ class AccountSession:
             self.session = None
             self.session_info = None
             self.last_state = None
+            self._festival_journey_summary = None
             if self.cookie_store is not None:
                 try:
                     self.cookie_store.delete_cookie(self.key)
@@ -907,6 +920,7 @@ class AccountSession:
             self.gateway,
             lambda: self.profile.welfare,
             notify=lambda m: self._append_log("welfare", m),
+            on_festival_update=lambda snap: self._set_festival_journey(snap, emit=True),
             async_close=True,
         )
         ok = self.engine.start(
@@ -1119,6 +1133,9 @@ class AccountSession:
 
         tut_snap = summarize_tutorial_state(state)
         self._set_tutorial_progress(tut_snap, emit=False)
+        fj_snap = summarize_festival_journey(self.gateway)
+        if fj_snap is not None:
+            self._set_festival_journey(fj_snap, emit=False)
 
         return {
             "city": {
@@ -1171,6 +1188,7 @@ class AccountSession:
                 **tut_snap,
                 "waiting_reason": self._tutorial_waiting_reason,
             },
+            "festival_journey": fj_snap if fj_snap is not None else self._festival_journey_summary,
         }
 
     def sync_city_buildings(self, city_id: Optional[str] = None) -> dict[str, Any]:
@@ -2511,6 +2529,11 @@ class AccountSession:
             "tutorial": (
                 {**self._tutorial_summary, "waiting_reason": self._tutorial_waiting_reason}
                 if self._tutorial_summary is not None
+                else None
+            ),
+            "festival_journey": (
+                dict(self._festival_journey_summary)
+                if self._festival_journey_summary is not None
                 else None
             ),
             "tasks": self.engine.snapshot_statuses(list(TASK_IDS)),

@@ -979,6 +979,17 @@ FESTIVAL_MAN_ORDER: tuple[str, ...] = tuple(
 )
 FESTIVAL_MAN_IDS: frozenset[str] = frozenset(FESTIVAL_MAN_ORDER)
 
+# Hành trình Đèn Sao (Vạn Đăng Khai Xuân — vd27)
+FESTIVAL_DICE_BOARD_SIZE: int = 36
+FESTIVAL_DICE_MAX_ROLLS: int = 10
+FESTIVAL_DICE_TILE_LABELS: dict[int, str] = {
+    0: "Đường tuyết",
+    1: "Chuông bạc",
+    2: "Quà thông",
+    3: "Đèn sao",
+    4: "Đỉnh sao",
+}
+
 # Man tộc lệnh (khớp `MAN_TOKENS` trong man-rules.js của play.dgamethienha.xyz)
 DEFAULT_GOI_MAN_NEAR_RADIUS = 6
 MIN_GOI_MAN_NEAR_RADIUS = 1

@@ -563,6 +563,32 @@ class DThienHaGateway:
         """Đọc trạng thái sự kiện & hạn mức lượt Quân hội (`GET /api/festival`)."""
         return self._request("festival", city_id=city_id)
 
+    def festival_action(
+        self,
+        action: str,
+        *,
+        revision: int,
+        day: int,
+        item_id: str = "",
+        confirm: bool = False,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Gửi thao tác sự kiện Vạn Đăng Khai Xuân (`POST /api/festival`: roll, chest, buy...)."""
+        body: dict[str, Any] = {
+            "action": str(action),
+            "id": str(item_id or ""),
+            "confirm": bool(confirm),
+            "command": command or str(uuid.uuid4()),
+            "revision": int(revision),
+            "day": int(day),
+        }
+        return self._request(
+            "festival",
+            payload=body,
+            city_id=city_id or self._default_city_id,
+        )
+
     def get_map_sector(self, cx: int, cy: int, *, city_id: Optional[str] = None) -> dict[str, Any]:
         """Đọc chi tiết 1 ô sector 32×32 trên Sơn Hà Đồ (`GET /api/map/settlements/{cx}/{cy}`)."""
         return self._request(f"map/settlements/{int(cx)}/{int(cy)}", city_id=city_id)

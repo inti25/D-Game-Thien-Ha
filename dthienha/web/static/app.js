@@ -593,6 +593,29 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
   return state.profileSavePromise;
 }
 
+function formatFestivalJourneyLine(fj) {
+  if (!fj || !fj.available || fj.phase === "closed") return "";
+  const seals = fmtNum(fj.seals || 0);
+  if (fj.phase === "before") return "🏮 Đèn Sao: Chưa mở sự kiện";
+  if (fj.phase === "shop") return `🏮 Đèn Sao: Đã kết thúc gieo · ${seals} Ấn`;
+  if (fj.phase !== "active") return "";
+  const lap = Math.max(1, Number(fj.lap || 1));
+  const tile = Number(fj.tile || 0);
+  const tileTxt = tile > 0 ? `Ô ${tile}/36` : "Khởi hành";
+  const rolls = Number(fj.rolls || 0);
+  const maxRolls = Number(fj.max_rolls || 10);
+  let nextTxt = "";
+  const nextRollMs = Number(fj.next_roll_ms || 0);
+  const nowMs = Date.now();
+  if (rolls < maxRolls && nextRollMs > nowMs) {
+    const mins = Math.max(1, Math.ceil((nextRollMs - nowMs) / 60000));
+    nextTxt = mins >= 60
+      ? ` · +1 sau ${Math.floor(mins / 60)}g${String(mins % 60).padStart(2, "0")}p`
+      : ` · +1 sau ${mins}p`;
+  }
+  return `🏮 Đèn Sao: Vòng ${lap} · ${tileTxt} · ${rolls}/${maxRolls} lượt · ${seals} Ấn${nextTxt}`;
+}
+
 function updateRunningButtonsOnly() {
   const acc = currentAccount();
   const tasks = acc?.tasks || {};
@@ -652,6 +675,16 @@ function updateRunningButtonsOnly() {
     const reason = acc?.tutorial_waiting_reason || tutState?.waiting_reason || "";
     tutWaitEl.textContent = reason ? `⏳ ${reason}` : "";
     tutWaitEl.classList.toggle("hidden", !reason);
+  }
+  const fjState = acc?.festival_journey || state.currentState?.festival_journey || null;
+  if (acc?.festival_journey && state.currentState) {
+    state.currentState.festival_journey = acc.festival_journey;
+  }
+  const fjEl = $("wf-festival-status");
+  if (fjEl) {
+    const fjText = formatFestivalJourneyLine(fjState);
+    fjEl.textContent = fjText;
+    fjEl.classList.toggle("hidden", !fjText);
   }
   renderTopbar();
   renderSidebar();
@@ -1112,10 +1145,16 @@ function renderInternalTab(root) {
           </div>
           <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
             <div class="hint" style="margin:0 0 6px;font-weight:600;color:var(--fg);">🎁 Phúc lợi</div>
-            <div class="form-row" style="margin:0;gap:12px;">
+            <div class="form-row" style="margin:0;flex-wrap:wrap;gap:10px;">
               <label><input id="wf-stipend" type="checkbox" ${(prof.welfare?.auto_stipend !== false) ? "checked" : ""}> Bổng lộc</label>
               <label><input id="wf-online" type="checkbox" ${(prof.welfare?.auto_online_gift !== false) ? "checked" : ""}> Quà Online</label>
+              <label><input id="wf-festival-dice" type="checkbox" ${(prof.welfare?.auto_festival_dice !== false) ? "checked" : ""}> Đèn Sao</label>
             </div>
+            ${(() => {
+              const fjState = currentAccount()?.festival_journey || state.currentState?.festival_journey || null;
+              const fjText = formatFestivalJourneyLine(fjState);
+              return `<div id="wf-festival-status" class="hint ${fjText ? "" : "hidden"}" style="margin:6px 0 0;font-size:12px;">${esc(fjText)}</div>`;
+            })()}
           </div>
         </div>
 
@@ -1248,7 +1287,12 @@ function renderInternalTab(root) {
   $("btn-sync-bld").onclick = () => syncBuildings(curCid);
   $("btn-sync-res").onclick = () => syncTechnologies();
   const ensureWelfare = () => {
-    state.profile.welfare = state.profile.welfare || { auto_stipend: true, auto_online_gift: true, interval_seconds: 15 };
+    state.profile.welfare = state.profile.welfare || {
+      auto_stipend: true,
+      auto_online_gift: true,
+      auto_festival_dice: true,
+      interval_seconds: 15,
+    };
     return state.profile.welfare;
   };
   if ($("wf-stipend")) {
@@ -1260,6 +1304,12 @@ function renderInternalTab(root) {
   if ($("wf-online")) {
     $("wf-online").onchange = (e) => {
       ensureWelfare().auto_online_gift = e.target.checked;
+      scheduleProfileSave();
+    };
+  }
+  if ($("wf-festival-dice")) {
+    $("wf-festival-dice").onchange = (e) => {
+      ensureWelfare().auto_festival_dice = e.target.checked;
       scheduleProfileSave();
     };
   }

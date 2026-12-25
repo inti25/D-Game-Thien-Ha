@@ -149,7 +149,7 @@ _Avoid_: Buffer, floor tài nguyên
 ## Phúc lợi
 
 **Phúc lợi**:
-Nhóm quyền lợi định kỳ cấp tài khoản cộng trực tiếp về **Thành trì** chính, gồm **Bổng lộc** hằng ngày và **Quà Online** theo thời lượng trực tuyến.
+Nhóm quyền lợi miễn phí định kỳ cấp tài khoản mà công cụ tự động thu thập trong nền, gồm **Bổng lộc** hằng ngày, **Quà Online** theo thời lượng trực tuyến và lượt gieo **Hành trình Đèn Sao** trong thời gian sự kiện.
 _Avoid_: Rewards, bonus, daily claim, nhận quà chung
 
 **Bổng lộc**:
@@ -159,6 +159,14 @@ _Avoid_: Stipend, lương ngày, tiền tước vị
 **Quà Online**:
 Chuỗi 7 mốc phần thưởng (1, 5, 10, 20, 30, 45, 60 phút) mở khóa dần theo thời lượng trực tuyến tích lũy trong ngày và cộng về **Thành trì** chính.
 _Avoid_: Online gift, quà trực tuyến, mốc phút
+
+**Hành trình Đèn Sao**:
+Tuyến bàn cờ 36 ô trong sự kiện mùa hội (*Vạn Đăng Khai Xuân*), nơi người chơi dùng lượt gieo xúc xắc miễn phí (hồi 1 lượt mỗi giờ, tích tối đa 10 lượt) để nhận **Ấn Hoa Đăng** và rương thưởng sự kiện.
+_Avoid_: dice, auto xúc xắc, bàn cờ sự kiện, monopoly
+
+**Ấn Hoa Đăng**:
+Tiền tệ sự kiện dùng chung toàn tài khoản, thu được từ **Hành trình Đèn Sao** và **Quân hội** để đổi phần thưởng tại Cửa hàng Hoa Đăng.
+_Avoid_: seals, điểm event, xu lễ hội
 
 ## Bình Man & Sơn Hà Đồ
 

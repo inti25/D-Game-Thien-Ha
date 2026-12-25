@@ -1138,10 +1138,12 @@ def _cmd_welfare(args: argparse.Namespace) -> int:
         wf.auto_stipend = False
     if args.no_online_gift:
         wf.auto_online_gift = False
+    if args.no_festival_dice:
+        wf.auto_festival_dice = False
     if args.interval is not None:
         wf.interval_seconds = max(10.0, float(args.interval))
     if not wf.enabled:
-        raise ValueError("Cả Bổng lộc và Quà Online đều đang tắt.")
+        raise ValueError("Cả Bổng lộc, Quà Online và Hành trình Đèn Sao đều đang tắt.")
     task = WelfareTask(
         gw,
         wf,
@@ -1449,10 +1451,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_ar.set_defaults(func=_cmd_arena)
 
-    p_wf = sub.add_parser("welfare", help="Chạy tự động nhận Phúc lợi (Bổng lộc & Quà Online)")
+    p_wf = sub.add_parser("welfare", help="Chạy tự động nhận Phúc lợi (Bổng lộc, Quà Online & Hành trình Đèn Sao)")
     _add_auth_args(p_wf)
     p_wf.add_argument("--no-stipend", action="store_true", help="Không tự nhận Bổng lộc")
     p_wf.add_argument("--no-online-gift", action="store_true", help="Không tự nhận Quà Online")
+    p_wf.add_argument("--no-festival-dice", action="store_true", help="Không tự gieo xúc xắc Hành trình Đèn Sao")
     p_wf.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_wf.set_defaults(func=_cmd_welfare)
 

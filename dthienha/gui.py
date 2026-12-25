@@ -1181,11 +1181,18 @@ class DThienHaApp(tk.Tk):
 
         self.var_wf_stipend = tk.BooleanVar(value=True)
         self.var_wf_online = tk.BooleanVar(value=True)
-        wf_row = tk.Frame(f_ctrl, bg=CARD)
-        wf_row.pack(fill="x", padx=6, pady=(2, 6))
-        tk.Label(wf_row, text="🎁 Phúc lợi:", bg=CARD, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self.var_wf_festival_dice = tk.BooleanVar(value=True)
+        wf_box = tk.Frame(f_ctrl, bg=CARD)
+        wf_box.pack(fill="x", padx=6, pady=(2, 6))
+        tk.Label(wf_box, text="🎁 Phúc lợi", bg=CARD, fg=MUTED, font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
+        wf_row = tk.Frame(wf_box, bg=CARD)
+        wf_row.pack(fill="x", pady=(2, 0))
         ttk.Checkbutton(wf_row, text="Bổng lộc", variable=self.var_wf_stipend, command=self._schedule_auto_save).pack(side="left", padx=(0, 6))
-        ttk.Checkbutton(wf_row, text="Quà Online", variable=self.var_wf_online, command=self._schedule_auto_save).pack(side="left")
+        ttk.Checkbutton(wf_row, text="Quà Online", variable=self.var_wf_online, command=self._schedule_auto_save).pack(side="left", padx=(0, 6))
+        wf_row2 = tk.Frame(wf_box, bg=CARD)
+        wf_row2.pack(fill="x", pady=(2, 0))
+        ttk.Checkbutton(wf_row2, text="Đèn Sao", variable=self.var_wf_festival_dice, command=self._schedule_auto_save).pack(side="left")
+        self.lbl_wf_festival = tk.Label(wf_box, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=215)
 
         f_tut = ttk.LabelFrame(col_l, text="🎓 Hành trình Tân thủ", style="Card.TLabelframe")
         f_tut.pack(fill="x", pady=(0, 6))
@@ -2298,6 +2305,7 @@ class DThienHaApp(tk.Tk):
             wf = prof.welfare
             self.var_wf_stipend.set(bool(wf.auto_stipend))
             self.var_wf_online.set(bool(wf.auto_online_gift))
+            self.var_wf_festival_dice.set(bool(wf.auto_festival_dice))
 
             tut_p = prof.tutorial
             self.var_tut_build_pass.set(bool(tut_p.auto_build_pass))
@@ -2445,6 +2453,7 @@ class DThienHaApp(tk.Tk):
         wf = prof.welfare
         wf.auto_stipend = bool(self.var_wf_stipend.get())
         wf.auto_online_gift = bool(self.var_wf_online.get())
+        wf.auto_festival_dice = bool(self.var_wf_festival_dice.get())
 
         tut_p = prof.tutorial
         tut_p.auto_build_pass = bool(self.var_tut_build_pass.get())
@@ -2646,6 +2655,37 @@ class DThienHaApp(tk.Tk):
             self.lbl_tut_progress.config(text="Tiến độ: - / 61 (bấm Làm mới)")
         reason = str(summ.get("tutorial_waiting_reason") or tut.get("waiting_reason") or "")
         self.lbl_tut_waiting.config(text=f"⏳ {reason}" if reason else "")
+        self._render_festival_journey_status()
+
+    def _render_festival_journey_status(self) -> None:
+        if not self.current_session or not hasattr(self, "lbl_wf_festival"):
+            return
+        summ = self.current_session.to_summary()
+        fj = summ.get("festival_journey") or (self._current_state or {}).get("festival_journey")
+        if not isinstance(fj, dict) or not fj.get("available") or fj.get("phase") == "closed":
+            if self.lbl_wf_festival.winfo_ismapped():
+                self.lbl_wf_festival.pack_forget()
+            return
+        phase = str(fj.get("phase") or "")
+        seals = f"{int(fj.get('seals') or 0):,}".replace(",", ".")
+        if phase == "before":
+            txt = "🏮 Đèn Sao: Chưa mở sự kiện"
+        elif phase == "shop":
+            txt = f"🏮 Đèn Sao: Đã kết thúc gieo · {seals} Ấn"
+        elif phase == "active":
+            lap = max(1, int(fj.get("lap") or 1))
+            tile = int(fj.get("tile") or 0)
+            tile_txt = f"Ô {tile}/36" if tile > 0 else "Khởi hành"
+            rolls = int(fj.get("rolls") or 0)
+            max_rolls = int(fj.get("max_rolls") or 10)
+            txt = f"🏮 Đèn Sao: Vòng {lap} · {tile_txt} · {rolls}/{max_rolls} lượt · {seals} Ấn"
+        else:
+            if self.lbl_wf_festival.winfo_ismapped():
+                self.lbl_wf_festival.pack_forget()
+            return
+        self.lbl_wf_festival.config(text=txt)
+        if not self.lbl_wf_festival.winfo_ismapped():
+            self.lbl_wf_festival.pack(fill="x", pady=(3, 0))
 
     def _current_tp_state(self) -> Optional[dict[str, Any]]:
         st = self._current_state

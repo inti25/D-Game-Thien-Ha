@@ -964,16 +964,18 @@ class CraftProfile:
 class WelfareProfile:
     auto_stipend: bool = True
     auto_online_gift: bool = True
+    auto_festival_dice: bool = True
     interval_seconds: float = 15.0
 
     def __post_init__(self) -> None:
         self.auto_stipend = bool(self.auto_stipend)
         self.auto_online_gift = bool(self.auto_online_gift)
+        self.auto_festival_dice = bool(self.auto_festival_dice)
         self.interval_seconds = _to_float(self.interval_seconds, 15.0, min_val=10.0, max_val=300.0)
 
     @property
     def enabled(self) -> bool:
-        return bool(self.auto_stipend or self.auto_online_gift)
+        return bool(self.auto_stipend or self.auto_online_gift or self.auto_festival_dice)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -985,6 +987,7 @@ class WelfareProfile:
         return cls(
             auto_stipend=bool(data.get("auto_stipend", True)),
             auto_online_gift=bool(data.get("auto_online_gift", True)),
+            auto_festival_dice=bool(data.get("auto_festival_dice", True)),
             interval_seconds=_to_float(data.get("interval_seconds"), 15.0, min_val=10.0, max_val=300.0),
         )
 
