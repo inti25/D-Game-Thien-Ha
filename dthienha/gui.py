@@ -1187,6 +1187,28 @@ class DThienHaApp(tk.Tk):
         ttk.Checkbutton(wf_row, text="Bổng lộc", variable=self.var_wf_stipend, command=self._schedule_auto_save).pack(side="left", padx=(0, 6))
         ttk.Checkbutton(wf_row, text="Quà Online", variable=self.var_wf_online, command=self._schedule_auto_save).pack(side="left")
 
+        f_tut = ttk.LabelFrame(col_l, text="🎓 Hành trình Tân thủ", style="Card.TLabelframe")
+        f_tut.pack(fill="x", pady=(0, 6))
+        self.lbl_tut_progress = tk.Label(f_tut, text="Tiến độ: - / 61", bg=CARD, fg=FG, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=215)
+        self.lbl_tut_progress.pack(fill="x", padx=6, pady=(4, 2))
+        self.lbl_tut_waiting = tk.Label(f_tut, text="", bg=CARD, fg="#fbbf24", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=215)
+        self.lbl_tut_waiting.pack(fill="x", padx=6, pady=(0, 2))
+        self._tut_body = tk.Frame(f_tut, bg=CARD)
+        self._tut_body.pack(fill="x", padx=6, pady=(0, 4))
+        self.btn_tgl_tutorial = ttk.Button(
+            self._tut_body,
+            text="▶️ Bắt đầu Tân thủ",
+            style="Success.TButton",
+            command=lambda: self._toggle_task("tutorial"),
+        )
+        self.btn_tgl_tutorial.pack(fill="x", pady=(2, 4))
+        self.var_tut_build_pass = tk.BooleanVar(value=True)
+        self.var_tut_expand = tk.BooleanVar(value=True)
+        self.var_tut_economy = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self._tut_body, text="Tự mua 3 suất xây (01A · 50 Coin)", variable=self.var_tut_build_pass, command=self._schedule_auto_save).pack(anchor="w")
+        ttk.Checkbutton(self._tut_body, text="Tự mở Thành cấp 2/3 (30/60)", variable=self.var_tut_expand, command=self._schedule_auto_save).pack(anchor="w")
+        ttk.Checkbutton(self._tut_body, text="Tự điều phối mỏ & thuế", variable=self.var_tut_economy, command=self._schedule_auto_save).pack(anchor="w")
+
         f_cities = ttk.LabelFrame(col_l, text="🏰 Danh sách Thành trì", style="Card.TLabelframe")
         f_cities.pack(fill="both", expand=True)
         self.bld_bases_tree = ttk.Treeview(
@@ -2277,6 +2299,11 @@ class DThienHaApp(tk.Tk):
             self.var_wf_stipend.set(bool(wf.auto_stipend))
             self.var_wf_online.set(bool(wf.auto_online_gift))
 
+            tut_p = prof.tutorial
+            self.var_tut_build_pass.set(bool(tut_p.auto_build_pass))
+            self.var_tut_expand.set(bool(tut_p.auto_expand))
+            self.var_tut_economy.set(bool(tut_p.auto_economy))
+
             bt = prof.battle
             self.cb_bt_target_mode.set_key(bt.target_mode)
             self.var_bt_counter.set(bt.auto_counter_formation)
@@ -2418,6 +2445,11 @@ class DThienHaApp(tk.Tk):
         wf = prof.welfare
         wf.auto_stipend = bool(self.var_wf_stipend.get())
         wf.auto_online_gift = bool(self.var_wf_online.get())
+
+        tut_p = prof.tutorial
+        tut_p.auto_build_pass = bool(self.var_tut_build_pass.get())
+        tut_p.auto_expand = bool(self.var_tut_expand.get())
+        tut_p.auto_economy = bool(self.var_tut_economy.get())
 
         bt = prof.battle
         bt.target_mode = self.cb_bt_target_mode.get_key() or "spread"
@@ -2588,6 +2620,32 @@ class DThienHaApp(tk.Tk):
             )
         if sel and self.res_tree.exists(sel[0]):
             self.res_tree.selection_set(sel[0])
+        self._render_tutorial_card()
+
+    def _render_tutorial_card(self) -> None:
+        if not self.current_session:
+            return
+        tut = (self._current_state or {}).get("tutorial") or {}
+        if tut.get("available") and tut.get("done"):
+            completed = int(tut.get("completed") or 0)
+            total = int(tut.get("total") or 61)
+            self.lbl_tut_progress.config(text=f"✅ Đã hoàn tất ({completed}/{total})")
+            self.lbl_tut_waiting.config(text="")
+            if self._tut_body.winfo_ismapped():
+                self._tut_body.pack_forget()
+            return
+        if not self._tut_body.winfo_ismapped():
+            self._tut_body.pack(fill="x", padx=6, pady=(0, 4))
+        if tut.get("available") and tut.get("current"):
+            ch = tut.get("chapter_label") or "?"
+            self.lbl_tut_progress.config(
+                text=f"Chương {ch} · {tut.get('completed', 0)}/{tut.get('total', 61)} — #{tut['current']} {tut.get('current_title', '')}"
+            )
+        else:
+            self.lbl_tut_progress.config(text="Tiến độ: - / 61 (bấm Làm mới)")
+        summ = self.current_session.to_summary()
+        reason = str(summ.get("tutorial_waiting_reason") or tut.get("waiting_reason") or "")
+        self.lbl_tut_waiting.config(text=f"⏳ {reason}" if reason else "")
 
     def _current_tp_state(self) -> Optional[dict[str, Any]]:
         st = self._current_state
@@ -4030,7 +4088,7 @@ class DThienHaApp(tk.Tk):
         if not self.current_session:
             return
         tasks = self.current_session.engine.snapshot_statuses(
-            ["building", "research", "craft", "thaophat", "binhman", "goiman", "battle", "arena"]
+            ["building", "research", "craft", "thaophat", "binhman", "goiman", "battle", "arena", "tutorial"]
         )
         mapping = (
             ("building", self.btn_tgl_bld, "Xây dựng"),
@@ -4041,6 +4099,7 @@ class DThienHaApp(tk.Tk):
             ("goiman", self.btn_tgl_gm, "Gọi Man"),
             ("battle", self.btn_tgl_battle, "Giám sát"),
             ("arena", self.btn_tgl_arena, "Lôi đài"),
+            ("tutorial", self.btn_tgl_tutorial, "Tân thủ"),
         )
         for tid, btn, lbl in mapping:
             running = bool(tasks.get(tid, {}).get("running"))
@@ -4048,6 +4107,7 @@ class DThienHaApp(tk.Tk):
                 text=f"⏹️ Dừng {lbl}" if running else f"▶️ Bắt đầu {lbl}",
                 style="Danger.TButton" if running else "Success.TButton",
             )
+        self._render_tutorial_card()
         if self.current_session.session_expired:
             self.lbl_ws_status.config(text="🟠 Hết hạn phiên", fg="#f59e0b")
             if self.dashboard_view.winfo_ismapped() and not self.btn_relogin.winfo_ismapped():
@@ -4106,13 +4166,39 @@ class DThienHaApp(tk.Tk):
     def _toggle_task(self, task_id: str) -> None:
         if not self.current_session:
             return
-        running = bool(self.current_session.engine.snapshot_statuses([task_id]).get(task_id, {}).get("running"))
+        sess = self.current_session
+        running = bool(sess.engine.snapshot_statuses([task_id]).get(task_id, {}).get("running"))
+        if task_id == "tutorial" and not running:
+            self._save_ui_to_profile()
+            self.btn_tgl_tutorial.configure(state="disabled", text="⏳ Đang kiểm tra...")
+
+            def _start_tut() -> None:
+                err_msg = ""
+                try:
+                    sess.start_task("tutorial")
+                except (ValueError, GatewayError) as exc:
+                    err_msg = str(exc)
+
+                def _done() -> None:
+                    self.btn_tgl_tutorial.configure(state="normal")
+                    self._update_toggle_buttons()
+                    self._refresh_sidebar()
+                    if err_msg:
+                        messagebox.showerror(f"Không thao tác được {TASK_LABELS.get('tutorial', 'tutorial')}", err_msg)
+
+                try:
+                    self.after(0, _done)
+                except tk.TclError:
+                    pass
+
+            threading.Thread(target=_start_tut, name="dth-gui-start-tutorial", daemon=True).start()
+            return
         try:
             if running:
-                self.current_session.stop_task(task_id)
+                sess.stop_task(task_id)
             else:
                 self._save_ui_to_profile()
-                self.current_session.start_task(task_id)
+                sess.start_task(task_id)
             self._update_toggle_buttons()
             self._refresh_sidebar()
         except (ValueError, GatewayError) as exc:

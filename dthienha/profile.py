@@ -989,6 +989,34 @@ class WelfareProfile:
         )
 
 
+@dataclass
+class TutorialProfile:
+    auto_build_pass: bool = True
+    auto_expand: bool = True
+    auto_economy: bool = True
+    interval_seconds: float = 15.0
+
+    def __post_init__(self) -> None:
+        self.auto_build_pass = bool(self.auto_build_pass)
+        self.auto_expand = bool(self.auto_expand)
+        self.auto_economy = bool(self.auto_economy)
+        self.interval_seconds = _to_float(self.interval_seconds, 15.0, min_val=3.0, max_val=300.0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "TutorialProfile":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            auto_build_pass=bool(data.get("auto_build_pass", True)),
+            auto_expand=bool(data.get("auto_expand", True)),
+            auto_economy=bool(data.get("auto_economy", True)),
+            interval_seconds=_to_float(data.get("interval_seconds"), 15.0, min_val=3.0, max_val=300.0),
+        )
+
+
 _TManBase = TypeVar("_TManBase", bound="ManBaseConfig")
 
 
@@ -1330,6 +1358,7 @@ class Profile:
     battle: BattleProfile = field(default_factory=BattleProfile)
     arena: ArenaProfile = field(default_factory=ArenaProfile)
     welfare: WelfareProfile = field(default_factory=WelfareProfile)
+    tutorial: TutorialProfile = field(default_factory=TutorialProfile)
     session: SessionProfile = field(default_factory=SessionProfile)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1346,6 +1375,7 @@ class Profile:
             "battle": self.battle.to_dict(),
             "arena": self.arena.to_dict(),
             "welfare": self.welfare.to_dict(),
+            "tutorial": self.tutorial.to_dict(),
             "session": self.session.to_dict(),
         }
 
@@ -1367,6 +1397,7 @@ class Profile:
             battle=BattleProfile.from_dict(data.get("battle"), fallback_thao_phat=tp_raw if isinstance(tp_raw, dict) else None),
             arena=ArenaProfile.from_dict(data.get("arena")),
             welfare=WelfareProfile.from_dict(data.get("welfare")),
+            tutorial=TutorialProfile.from_dict(data.get("tutorial")),
             session=SessionProfile.from_dict(data.get("session")),
         )
 

@@ -85,6 +85,7 @@ from .tasks.craft import (
 )
 from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
+from .tasks.tutorial import TutorialTask
 from .tasks.welfare import WelfareTask
 
 
@@ -1157,6 +1158,33 @@ def _cmd_welfare(args: argparse.Namespace) -> int:
     return _run_loop(engine, "Phúc lợi")
 
 
+def _cmd_tutorial(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    tut = profile.tutorial
+    if args.no_build_pass:
+        tut.auto_build_pass = False
+    if args.no_expand:
+        tut.auto_expand = False
+    if args.no_economy:
+        tut.auto_economy = False
+    if args.interval is not None:
+        tut.interval_seconds = max(3.0, min(300.0, float(args.interval)))
+    task = TutorialTask(
+        gw,
+        tut,
+        battle_config=BattleTacticsConfig.from_profile(profile.battle),
+        notify=lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True),
+    )
+    if args.once:
+        print("Kết quả:", task.run_step(), flush=True)
+        return 0
+    engine = AutomationEngine(log_cb=lambda _t, m: print(m, flush=True))
+    engine.start("tutorial", task, interval=tut.interval_seconds)
+    return _run_loop(engine, "Hành trình Tân thủ")
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     cfg = _load_json_config(args.config)
     gw, username, server_id = _authenticate(args, cfg)
@@ -1427,6 +1455,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf.add_argument("--no-online-gift", action="store_true", help="Không tự nhận Quà Online")
     p_wf.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_wf.set_defaults(func=_cmd_welfare)
+
+    p_tut = sub.add_parser("tutorial", help="Chạy tự động Hành trình Tân thủ (01 → 60 & 4 mốc Phồn vinh)")
+    _add_auth_args(p_tut)
+    p_tut.add_argument("--no-build-pass", action="store_true", help="Không tự mua gói 3 suất xây (01A, 50 Coin)")
+    p_tut.add_argument("--no-expand", action="store_true", help="Không tự khởi công mở Thành cấp 2/3 (30/60)")
+    p_tut.add_argument("--no-economy", action="store_true", help="Tắt tự điều phối Đoàn khai thác & thuế suất")
+    p_tut.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_tut.set_defaults(func=_cmd_tutorial)
 
     p_run = sub.add_parser("run", help="Chạy đồng thời Xây dựng + Nghiên cứu + Thảo phạt")
     _add_auth_args(p_run)

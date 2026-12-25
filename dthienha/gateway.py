@@ -401,6 +401,7 @@ class DThienHaGateway:
         *,
         city_id: Optional[str] = None,
         order: Optional[str] = None,
+        origin: Optional[int] = None,
         instance: Optional[str] = None,
         version: Optional[int] = None,
         command: Optional[str] = None,
@@ -414,6 +415,8 @@ class DThienHaGateway:
         }
         if order is not None:
             body["order"] = order
+        if origin is not None:
+            body["origin"] = int(origin)
         if int(copy_num) >= 101:
             if not city_id or instance is None or version is None:
                 raise ValueError("Công trình ô đất phụ (copy >= 101) cần city_id, instance và version.")
@@ -670,5 +673,122 @@ class DThienHaGateway:
             "officer-heal",
             target=str(officer_id),
             option=str(mode),
+            city_id=city_id,
+        )
+
+    def tutorial_welcome(
+        self,
+        action: str = "finish",
+        *,
+        city_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Đóng hoặc hoàn tất hướng dẫn nhập thành (`POST /api/missions/welcome`)."""
+        return self._request(
+            "missions/welcome",
+            payload={"action": str(action)},
+            city_id=city_id,
+        )
+
+    def tutorial_action(
+        self,
+        mission_id: str,
+        action: str,
+        *,
+        answer: Optional[str] = None,
+        target: Any = None,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Thực thi thao tác **Hành trình Tân thủ** (`POST /api/missions/tutorial`)."""
+        body: dict[str, Any] = {
+            "id": str(mission_id),
+            "action": str(action),
+            "command": command or str(uuid.uuid4()),
+        }
+        if answer is not None:
+            body["answer"] = str(answer)
+        if target is not None:
+            body["target"] = target
+        return self._request("missions/tutorial", payload=body, city_id=city_id)
+
+    def get_mail(
+        self,
+        folder: str = "inbox",
+        *,
+        kind: str = "",
+        before: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Đọc danh sách thư (`GET /api/mail?folder=...`)."""
+        path = f"mail?folder={quote(str(folder), safe='')}"
+        if kind:
+            path += f"&kind={quote(str(kind), safe='')}"
+        if before is not None:
+            path += f"&before={int(before)}"
+        return self._request(path)
+
+    def claim_mail(self, mail_id: int) -> dict[str, Any]:
+        """Nhận quà một bức thư (`POST /api/mail/claim`)."""
+        return self._request("mail/claim", payload={"id": int(mail_id)})
+
+    def use_inventory(
+        self,
+        item: str,
+        *,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Sử dụng vật phẩm trong Túi đồ (`POST /api/inventory/use`)."""
+        body: dict[str, Any] = {
+            "item": str(item),
+            "command": command or str(uuid.uuid4()),
+        }
+        if city_id:
+            body["cityId"] = str(city_id)
+        return self._request("inventory/use", payload=body, city_id=city_id)
+
+    def get_mine_info(
+        self,
+        node_id: int,
+        *,
+        city_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Kiểm tra mật độ đoàn khai thác tại mỏ (`GET /api/map/mines/{node_id}`)."""
+        return self._request(f"map/mines/{int(node_id)}", city_id=city_id)
+
+    def start_harvest(
+        self,
+        node_id: int,
+        people: int,
+        *,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Cử **Đoàn khai thác** tới mỏ tài nguyên (`POST /api/harvest?view=receipt`)."""
+        return self._request(
+            "harvest?view=receipt",
+            payload={
+                "node": int(node_id),
+                "people": int(people),
+                "command": command or str(uuid.uuid4()),
+            },
+            city_id=city_id,
+        )
+
+    def adjust_harvest(
+        self,
+        expedition: str,
+        people: int,
+        *,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Điều chỉnh quân số **Đoàn khai thác** (`POST /api/harvest/adjust`)."""
+        return self._request(
+            "harvest/adjust",
+            payload={
+                "expedition": str(expedition),
+                "people": int(people),
+                "command": command or str(uuid.uuid4()),
+            },
             city_id=city_id,
         )

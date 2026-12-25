@@ -392,6 +392,7 @@ TASK_LABELS: dict[str, str] = {
     "battle": "Chiến trường",
     "arena": "Lôi đài",
     "welfare": "Phúc lợi",
+    "tutorial": "Tân thủ",
 }
 
 ONLINE_GIFT_STEPS: tuple[int, ...] = (1, 5, 10, 20, 30, 45, 60)
@@ -415,6 +416,7 @@ LOG_CHANNEL_LABELS: dict[str, str] = {
     "battle": "Chiến trường",
     "arena": "Lôi đài",
     "welfare": "Phúc lợi",
+    "tutorial": "Tân thủ",
     "system": "Hệ thống",
 }
 
@@ -1130,3 +1132,142 @@ def calc_route_march_seconds(
     """Tính khoảng cách (ô) và Thời gian Hành quân một chiều (giây) (hàm Zi trong play-UDOGVGUW.js)."""
     cells = math.hypot(target_x - origin_x, target_y - origin_y)
     return cells, calc_march_seconds(cells, speed)
+
+
+# ---------------------------------------------------------------------------
+# Hành trình Tân thủ (61 bước tuần tự & 4 Mốc Phồn vinh Tân thủ)
+# ---------------------------------------------------------------------------
+
+TUTORIAL_CONFLICT_TASKS: tuple[str, ...] = ("building", "research", "craft", "thaophat")
+TUTORIAL_CHAPTER_LABELS: tuple[str, ...] = ("I", "II", "III", "IV", "V", "VI")
+MINE_RESOURCE_TYPES: tuple[str, ...] = ("grain", "wood", "stone", "iron")
+
+BEGINNER_MILESTONES: tuple[dict[str, Any], ...] = (
+    {"id": "beginner-court", "building": "court", "level": 10, "label": "Quan Phủ", "prosperity": 400},
+    {"id": "beginner-homes", "building": "homes", "level": 7, "label": "Nhà Dân", "prosperity": 400},
+    {"id": "beginner-depot", "building": "depot", "level": 7, "label": "Vật Tư Khố", "prosperity": 400},
+    {"id": "beginner-transport", "building": "transport", "level": 7, "label": "Trạm Vận Tải", "prosperity": 400},
+)
+
+_TUTORIAL_STEPS_RAW: tuple[tuple[str, int, str, str], ...] = (
+    ("01", 1, "Hai thư đầu triều", "Xây thành"),
+    ("01A", 1, "Mua gói 3 suất xây dựng", "Thực hành"),
+    ("02", 1, "Dựng mái nhà đầu tiên", "Xây thành"),
+    ("03", 1, "Nâng Vật Tư Khố", "Xây thành"),
+    ("04", 1, "Chọn rừng gần thành", "Xây thành"),
+    ("05", 1, "Có lương nuôi dân", "Xây thành"),
+    ("06", 1, "Điều lại dân công", "Thực hành"),
+    ("07", 1, "Đặt thuế suất cho Thành Chính", "Xây thành"),
+    ("08", 1, "Điều chỉnh thuế suất", "Xây thành"),
+    ("09", 1, "Đón thêm dân", "Xây thành"),
+    ("10", 1, "Giữ vững nội thành", "Xây thành"),
+    ("11", 2, "Mời Quan văn", "Thực hành"),
+    ("12", 2, "Trao ấn Thái thú", "Thực hành"),
+    ("13", 2, "Tìm người cầm quân", "Thực hành"),
+    ("14", 2, "Lần theo tin tức", "Thực hành"),
+    ("15", 2, "Cử đúng người đi mời", "Thực hành"),
+    ("16", 2, "Khai thác đủ bốn loại", "Xây thành"),
+    ("17", 2, "Lập hộ tịch", "Xây thành"),
+    ("18", 2, "Mở đường vận tải", "Xây thành"),
+    ("19", 2, "Kho chứa vạn vật", "Xây thành"),
+    ("20", 2, "Củng cố Quan Phủ", "Xây thành"),
+    ("21", 3, "Kho đủ dùng", "Xây thành"),
+    ("22", 3, "Đường thông bốn phía", "Xây thành"),
+    ("23", 3, "Đất ở cho muôn dân", "Xây thành"),
+    ("24", 3, "Hoàn thiện kho và trạm", "Xây thành"),
+    ("25", 3, "Quan Phủ đứng đầu", "Xây thành"),
+    ("26", 3, "Đủ quyền mở đất", "Xây thành"),
+    ("27", 3, "Đủ 1.250 dân", "Xây thành"),
+    ("28", 3, "Chọn hướng mở thành", "Xây thành"),
+    ("29", 3, "Chừa sáu giờ lương", "Xây thành"),
+    ("30", 3, "Khởi công thành cấp 2", "Xây thành"),
+    ("31", 4, "Đón ngày thành rộng", "Xây thành"),
+    ("32", 4, "Hai suất xây song song", "Thực hành"),
+    ("33", 4, "Mở khoa Đốn gỗ", "Thực hành"),
+    ("34", 4, "Chọn hướng phát triển", "Thực hành"),
+    ("35", 4, "Tính trước khi giao dịch", "Thực hành"),
+    ("36", 4, "Kho đón vật tư", "Xây thành"),
+    ("37", 4, "Dân đông, mỏ đủ người", "Xây thành"),
+    ("38", 4, "Tăng sức chuyển", "Xây thành"),
+    ("39", 4, "Mở rộng học cung", "Xây thành"),
+    ("40", 4, "Vượt trần cũ", "Xây thành"),
+    ("41", 5, "Ba xưởng quân giới", "Thực hành"),
+    ("42", 5, "Mẻ giáp đầu tiên", "Thực hành"),
+    ("43", 5, "Chiêu binh", "Thực hành"),
+    ("44", 5, "Giao quân cho tướng", "Thực hành"),
+    ("45", 5, "Cấp đúng quân giới", "Thực hành"),
+    ("46", 5, "Luyện sĩ khí", "Thực hành"),
+    ("47", 5, "Xuất quân lần đầu", "Thực hành"),
+    ("48", 5, "Đọc chiến báo", "Thực hành"),
+    ("49", 5, "Nhận mặt Man tộc", "Thực hành"),
+    ("50", 5, "Kho đủ cho đại công trình", "Xây thành"),
+    ("51", 6, "An dân, thông vận", "Xây thành"),
+    ("52", 6, "Học cung đủ cấp", "Xây thành"),
+    ("53", 6, "Dựng nền đại thành", "Xây thành"),
+    ("54", 6, "Ba trụ cột cấp 17", "Xây thành"),
+    ("55", 6, "Quan Phủ cấp 17", "Xây thành"),
+    ("56", 6, "Hoàn tất ba trụ cột", "Xây thành"),
+    ("57", 6, "Tích gỗ cho cấp 19", "Xây thành"),
+    ("58", 6, "Đại tu Quan Phủ", "Xây thành"),
+    ("59", 6, "Sẵn sàng mở đại thành", "Xây thành"),
+    ("60", 6, "Đại thành đầu tiên", "Xây thành"),
+)
+
+TUTORIAL_STEP_ORDER: tuple[str, ...] = tuple(item[0] for item in _TUTORIAL_STEPS_RAW)
+TUTORIAL_STEPS: dict[str, dict[str, Any]] = {
+    sid: {"id": sid, "chapter": ch, "title": title, "group": grp}
+    for sid, ch, title, grp in _TUTORIAL_STEPS_RAW
+}
+
+TUTORIAL_QUIZ_ANSWERS: dict[str, tuple[str, ...]] = {
+    "15": ("civil",),
+    "32": ("2",),
+    "35": ("200",),
+    "41": ("armor,weapon,mount",),
+    "48": ("foe",),
+    "49": ("independent", "first", "all"),
+}
+
+TUTORIAL_BUILDING_ROADMAP: tuple[tuple[str, str, int], ...] = (
+    # Chương I
+    ("02", "homes", 2),
+    ("03", "depot", 2),
+    ("09", "homes", 5),
+    ("10", "court", 3),
+    ("10", "depot", 3),
+    # Chương II
+    ("17", "homes", 7),
+    ("18", "transport", 3),
+    ("19", "depot", 5),
+    ("20", "court", 6),
+    # Chương III
+    ("21", "depot", 7),
+    ("22", "transport", 7),
+    ("23", "homes", 10),
+    ("24", "depot", 8),
+    ("24", "transport", 8),
+    ("25", "court", 10),
+    # Chương IV
+    ("36", "depot", 12),
+    ("37", "homes", 12),
+    ("38", "transport", 12),
+    ("39", "academy", 6),
+    ("40", "court", 12),
+    # Chương V
+    ("50", "depot", 15),
+    # Chương VI
+    ("51", "homes", 15),
+    ("51", "transport", 15),
+    ("52", "academy", 12),
+    ("53", "court", 15),
+    ("54", "depot", 17),
+    ("54", "homes", 17),
+    ("54", "transport", 17),
+    ("55", "court", 17),
+    ("56", "homes", 18),
+    ("56", "depot", 18),
+    ("56", "transport", 18),
+    ("57", "court", 18),
+    ("58", "court", 19),
+    ("59", "court", 20),
+)

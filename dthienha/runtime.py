@@ -101,6 +101,7 @@ from .catalog import (
     TROOP_LOAD_WEIGHT,
     TROOP_MAIN_GEAR_TYPE,
     TROOP_ORDER,
+    TUTORIAL_CONFLICT_TASKS,
     WORKSHOP_LABELS,
     calc_craft_max_affordable,
     calc_craft_quote,
@@ -159,10 +160,11 @@ from .tasks.craft import (
 )
 from .tasks.research import ResearchTask
 from .tasks.thao_phat import ThaoPhatTask
+from .tasks.tutorial import TutorialTask, summarize_tutorial_state
 from .tasks.welfare import WelfareTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
-TASK_IDS = ("building", "research", "craft", "thaophat", "binhman", "goiman", "battle", "arena", "welfare")
+TASK_IDS = ("building", "research", "craft", "thaophat", "binhman", "goiman", "battle", "arena", "welfare", "tutorial")
 RESUMABLE_TASK_IDS = tuple(tid for tid in TASK_IDS if tid != "welfare")
 _VN_TZ = timezone(timedelta(hours=7))
 _PROACTIVE_RENEW_COOLDOWN_S = 600.0
@@ -262,7 +264,18 @@ class AccountSession:
         self.man_locks = TargetLockRegistry()
         self._man_scanner: Optional[ManMapScanner] = None
         self._festival_tracker: Optional[FestivalQuotaTracker] = None
+        self._tutorial_waiting_reason: str = ""
         self.engine = AutomationEngine(log_cb=self._on_task_log, status_cb=self._on_task_status)
+
+    def _set_tutorial_waiting_reason(self, reason: str, *, force: bool = False) -> None:
+        clean = str(reason or "").strip()
+        with self._renew_lock:
+            if not force and clean and not self.engine.is_running("tutorial"):
+                return
+            if clean == self._tutorial_waiting_reason:
+                return
+            self._tutorial_waiting_reason = clean
+        self._emit("status_changed", self.to_summary())
 
     def _shared_man_helpers(self) -> tuple[ManMapScanner, FestivalQuotaTracker]:
         """Trả cặp (ManMapScanner, FestivalQuotaTracker) dùng chung giữa Bình Man và Gọi Man."""
@@ -306,6 +319,9 @@ class AccountSession:
             return
         if status == TaskStatus.COMPLETED and task_id in RESUMABLE_TASK_IDS:
             self._remove_persisted_task(task_id)
+        if task_id == "tutorial" and status in (TaskStatus.COMPLETED, TaskStatus.STOPPED):
+            with self._renew_lock:
+                self._tutorial_waiting_reason = ""
         if task_id == "welfare":
             return
         self._append_log("system", f"Trạng thái {task_id}: {status}")
@@ -426,7 +442,11 @@ class AccountSession:
             return
         resumed_ids: list[str] = []
         resumed: list[str] = []
-        for tid in to_resume:
+        # Ưu tiên khởi chạy tutorial trước để tránh bật rồi tắt ngay các tác vụ xung đột
+        ordered = (["tutorial"] + [t for t in to_resume if t != "tutorial"]) if "tutorial" in to_resume else to_resume
+        for tid in ordered:
+            if tid in TUTORIAL_CONFLICT_TASKS and self.engine.is_running("tutorial"):
+                continue
             try:
                 if self.start_task(tid):
                     resumed_ids.append(tid)
@@ -1132,6 +1152,10 @@ class AccountSession:
             "gear_stock": gear_info["stock_by_gear"],
             "gear_crafting": gear_info["crafting_by_gear"],
             "gear_status": gear_status,
+            "tutorial": {
+                **summarize_tutorial_state(state),
+                "waiting_reason": self._tutorial_waiting_reason,
+            },
         }
 
     def sync_city_buildings(self, city_id: Optional[str] = None) -> dict[str, Any]:
@@ -1324,6 +1348,44 @@ class AccountSession:
         if task_id not in TASK_IDS:
             raise ValueError(f"Tác vụ không hợp lệ: {task_id}")
         self._shutting_down = False
+
+        if task_id in TUTORIAL_CONFLICT_TASKS and self.engine.is_running("tutorial"):
+            raise ValueError(
+                "Hành trình Tân thủ đang chạy — vui lòng dừng Tân thủ trước khi bật tác vụ này "
+                "để tránh xung đột trên Thành Chính."
+            )
+
+        if task_id == "tutorial":
+            state = self.gateway.get_state()
+            tut_info = summarize_tutorial_state(state)
+            if tut_info["available"] and tut_info["done"]:
+                self._append_log(
+                    "tutorial",
+                    f"🎓 Tài khoản đã hoàn tất Hành trình Tân thủ ({tut_info['completed']}/{tut_info['total']}) — không cần chạy lại.",
+                )
+                self._remove_persisted_task("tutorial")
+                self._set_tutorial_waiting_reason("", force=True)
+                return False
+            stopped_conflicts: list[str] = []
+            for cid in TUTORIAL_CONFLICT_TASKS:
+                if self.engine.is_running(cid):
+                    self.stop_task(cid)
+                    stopped_conflicts.append(TASK_LABELS.get(cid, cid))
+            if stopped_conflicts:
+                self._append_log(
+                    "tutorial",
+                    f"⏸️ Đã tạm dừng tác vụ xung đột trên Thành Chính: {', '.join(stopped_conflicts)}.",
+                )
+            task_tut = TutorialTask(
+                self.gateway,
+                lambda: self.profile.tutorial,
+                battle_config=lambda: BattleTacticsConfig.from_profile(self.profile.battle),
+                order_guard=self.order_guard,
+                notify=lambda m: self._append_log("tutorial", m),
+                status_cb=self._set_tutorial_waiting_reason,
+            )
+            ok = self.engine.start("tutorial", task_tut, interval=self.profile.tutorial.interval_seconds)
+            return self._finish_start_task("tutorial", ok)
 
         if task_id == "building":
             bp = self.profile.building
@@ -2400,6 +2462,9 @@ class AccountSession:
                 self._resume_tasks.remove(task_id)
         self._remove_persisted_task(task_id)
         ok = self.engine.stop(task_id)
+        if task_id == "tutorial":
+            with self._renew_lock:
+                self._tutorial_waiting_reason = ""
         self._emit("status_changed", self.to_summary())
         return ok
 
@@ -2424,6 +2489,7 @@ class AccountSession:
             "user_id": self.session_info.user_id if self.session_info else "",
             "last_error": self.last_error,
             "profile_filename": self.profile_store.path.name,
+            "tutorial_waiting_reason": self._tutorial_waiting_reason,
             "tasks": self.engine.snapshot_statuses(list(TASK_IDS)),
         }
 

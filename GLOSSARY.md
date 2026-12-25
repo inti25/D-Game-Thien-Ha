@@ -217,3 +217,17 @@ _Avoid_: Lệnh bài, token, bùa gọi, man-token
 **Tài khoản Gọi hộ**:
 Một **Hồ sơ Tài khoản** khác cùng máy chủ đã có phiên đăng nhập sẵn được chọn để tiêu hao **Man tộc lệnh** kéo mục tiêu về sát **Căn cứ** của tài khoản chính mà không fallback về túi đồ tài khoản chính.
 _Avoid_: Acc phụ, clone, helper bot
+
+## Hành trình Tân thủ
+
+**Hành trình Tân thủ**:
+Chuỗi 61 nhiệm vụ hướng dẫn tuần tự (6 chương, từ bước `01` đến `60`) cùng hướng dẫn nhập thành gắn với **Thành trì** chính, đưa người chơi từ lúc khai thành tới khi khởi công mở đại thành cấp 3.
+_Avoid_: tutorial, quest tân thủ, auto newbie, nhiệm vụ chính tuyến
+
+**Mốc Phồn vinh Tân thủ**:
+Bốn mốc thưởng Phồn vinh một lần gắn với **Hành trình Tân thủ** (*Quan Phủ* cấp 10, *Nhà Dân* cấp 7, *Vật Tư Khố* cấp 7, *Trạm Vận Tải* cấp 7), mỗi mốc cộng 400 Phồn vinh để mở điều kiện nâng cấp **Thành trì** chính.
+_Avoid_: beginner milestone, thành tựu tân thủ, mốc 400 điểm
+
+**Đoàn khai thác**:
+Nhóm dân công cử từ một **Thành trì** ra mỏ tài nguyên trên Sơn Hà Đồ để thu hoạch Lương, Gỗ, Đá hoặc Kim loại, có thể điều chỉnh quân số dân hoặc triệu hồi về thành.
+_Avoid_: harvest crew, nhóm đào mỏ, đội đi mỏ

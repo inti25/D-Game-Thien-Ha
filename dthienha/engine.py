@@ -30,6 +30,7 @@ _COMPLETED_CODES = frozenset(
         "all_craft_completed",
         "max_runs_reached",
         "arena_eliminated",
+        "tutorial_completed",
     }
 )
 

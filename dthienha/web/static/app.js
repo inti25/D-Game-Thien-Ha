@@ -610,6 +610,33 @@ function updateRunningButtonsOnly() {
   setToggle("btn-tgl-gm", !!tasks.goiman?.running, "Gọi Man");
   setToggle("btn-tgl-battle", !!tasks.battle?.running, "Giám sát");
   setToggle("btn-tgl-arena", !!tasks.arena?.running, "Lôi đài");
+  setToggle("btn-tgl-tutorial", !!tasks.tutorial?.running, "Tân thủ");
+  const tutCard = $("tut-card");
+  if (tutCard && tasks.tutorial?.status === "Hoàn tất quy hoạch") {
+    const tutState = state.currentState?.tutorial;
+    const completed = Number(tutState?.total || tutState?.completed || 60);
+    const total = Number(tutState?.total || completed);
+    const details = document.createElement("details");
+    details.className = "card";
+    details.id = "tut-card";
+    const summary = document.createElement("summary");
+    summary.className = "card-title";
+    summary.style.cssText = "cursor:pointer;margin:0;";
+    summary.textContent = `🎓 Hành trình Tân thủ · ✅ Đã hoàn tất (${completed}/${total})`;
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.style.cssText = "margin:8px 0 0;";
+    p.textContent = "Tài khoản đã hoàn thành toàn bộ Hành trình Tân thủ trên Thành Chính.";
+    details.appendChild(summary);
+    details.appendChild(p);
+    tutCard.replaceWith(details);
+  }
+  const tutWaitEl = $("tut-waiting-reason");
+  if (tutWaitEl) {
+    const reason = acc?.tutorial_waiting_reason || "";
+    tutWaitEl.textContent = reason ? `⏳ ${reason}` : "";
+    tutWaitEl.classList.toggle("hidden", !reason);
+  }
   renderTopbar();
   renderSidebar();
 }
@@ -1076,6 +1103,41 @@ function renderInternalTab(root) {
           </div>
         </div>
 
+        ${(() => {
+          const tutState = state.currentState?.tutorial || null;
+          const tutProf = prof.tutorial || { auto_build_pass: true, auto_expand: true, auto_economy: true, interval_seconds: 15 };
+          const tutDone = !!(tutState && tutState.available && tutState.done);
+          const tutCompleted = Number(tutState?.completed || 0);
+          const tutTotal = Number(tutState?.total || 61);
+          const tutWait = currentAccount()?.tutorial_waiting_reason || tutState?.waiting_reason || "";
+          const tutPct = tutTotal > 0 ? Math.min(100, Math.round((tutCompleted / tutTotal) * 100)) : 0;
+          if (tutDone) {
+            return `<details id="tut-card" class="card">
+              <summary class="card-title" style="cursor:pointer;margin:0;">🎓 Hành trình Tân thủ · ✅ Đã hoàn tất (${tutCompleted}/${tutTotal})</summary>
+              <p class="hint" style="margin:8px 0 0;">Tài khoản đã hoàn thành toàn bộ Hành trình Tân thủ trên Thành Chính.</p>
+            </details>`;
+          }
+          const tutStepTxt = tutState?.available && tutState?.current
+            ? `Chương ${esc(tutState.chapter_label || "?")} · ${tutCompleted}/${tutTotal} — #${esc(tutState.current)} ${esc(tutState.current_title || "")}`
+            : `Tiến độ: ${tutCompleted}/${tutTotal} (bấm Làm mới để nạp)`;
+          return `<div id="tut-card" class="card">
+            <div class="card-title">🎓 Hành trình Tân thủ</div>
+            <div class="hint" style="margin:0 0 6px;color:var(--fg);">${tutStepTxt}</div>
+            <div style="height:6px;background:var(--border);border-radius:4px;overflow:hidden;margin-bottom:6px;">
+              <div style="width:${tutPct}%;height:100%;background:var(--success,#22c55e);"></div>
+            </div>
+            <div id="tut-waiting-reason" class="hint ${tutWait ? "" : "hidden"}" style="margin:0 0 8px;color:#fbbf24;">${tutWait ? `⏳ ${esc(tutWait)}` : ""}</div>
+            <div class="ctrl-stack" style="margin-bottom:8px;">
+              <button id="btn-tgl-tutorial" type="button" class="btn-success btn-sm">▶️ Bắt đầu Tân thủ</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;">
+              <label><input id="tut-build-pass" type="checkbox" ${tutProf.auto_build_pass !== false ? "checked" : ""}> Tự mua gói 3 suất xây (01A · 50 Coin)</label>
+              <label><input id="tut-expand" type="checkbox" ${tutProf.auto_expand !== false ? "checked" : ""}> Tự mở Thành cấp 2/3 (30/60)</label>
+              <label><input id="tut-economy" type="checkbox" ${tutProf.auto_economy !== false ? "checked" : ""}> Tự điều phối mỏ &amp; thuế</label>
+            </div>
+          </div>`;
+        })()}
+
         <div class="card">
           <div class="card-title">🏰 Danh sách Thành trì</div>
           <div id="city-table-wrap" class="table-wrap" style="max-height:380px;">
@@ -1182,6 +1244,36 @@ function renderInternalTab(root) {
   if ($("wf-online")) {
     $("wf-online").onchange = (e) => {
       ensureWelfare().auto_online_gift = e.target.checked;
+      scheduleProfileSave();
+    };
+  }
+  const ensureTutorial = () => {
+    state.profile.tutorial = state.profile.tutorial || {
+      auto_build_pass: true,
+      auto_expand: true,
+      auto_economy: true,
+      interval_seconds: 15,
+    };
+    return state.profile.tutorial;
+  };
+  if ($("btn-tgl-tutorial")) {
+    $("btn-tgl-tutorial").onclick = () => toggleTask("tutorial");
+  }
+  if ($("tut-build-pass")) {
+    $("tut-build-pass").onchange = (e) => {
+      ensureTutorial().auto_build_pass = e.target.checked;
+      scheduleProfileSave();
+    };
+  }
+  if ($("tut-expand")) {
+    $("tut-expand").onchange = (e) => {
+      ensureTutorial().auto_expand = e.target.checked;
+      scheduleProfileSave();
+    };
+  }
+  if ($("tut-economy")) {
+    $("tut-economy").onchange = (e) => {
+      ensureTutorial().auto_economy = e.target.checked;
       scheduleProfileSave();
     };
   }
