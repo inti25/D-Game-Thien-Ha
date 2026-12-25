@@ -100,6 +100,8 @@ class _FakeTutorialGateway:
 
     def use_inventory(self, item, *, city_id=None, command=None):
         self.calls.append(("use_inventory", item, city_id))
+        if str(item).startswith("hero-card-") and city_id is not None:
+            raise GatewayError("Yêu cầu không hợp lệ", status=400)
         return {"ok": True}
 
     def get_mine_info(self, node_id, *, city_id=None):
@@ -417,11 +419,27 @@ def test_mining_steps_and_capacity_check_and_tax():
 
 
 def test_officer_steps_card_fallback_and_hall_full_guard():
-    # Step 11 uses card first
+    # Step 11 uses card first (without city_id)
     state_card = _make_state("11", services_overrides={"bagStock": {"hero-card-officer-5": 1}})
     gw_card = _FakeTutorialGateway(state_card)
     assert TutorialTask(gw_card, TutorialProfile()).run_step() == "tutorial_officer_card_used"
-    assert ("use_inventory", "hero-card-officer-5", "city-main") in gw_card.calls
+    assert ("use_inventory", "hero-card-officer-5", None) in gw_card.calls
+
+    # Step 11 waits instead of buying ordinary officer when card fails
+    state_card_err = _make_state(
+        "11",
+        services_overrides={
+            "bagStock": {"hero-card-officer-5": 1},
+            "offers": [{"id": "off-van", "kind": "Văn", "master": False, "sold": False, "price": 35}],
+        },
+    )
+    gw_card_err = _FakeTutorialGateway(state_card_err)
+    def _fail_use(item, *, city_id=None, command=None):
+        gw_card_err.calls.append(("use_inventory", item, city_id))
+        raise GatewayError("Lỗi mở thẻ", status=400)
+    gw_card_err.use_inventory = _fail_use
+    assert TutorialTask(gw_card_err, TutorialProfile(auto_economy=False)).run_step() == "tutorial_waiting"
+    assert not any(c[0] == "district_action" and c[1] == "recruit" for c in gw_card_err.calls)
 
     # Step 13 falls back to ordinary recruit when no card
     state_rec = _make_state(
@@ -435,11 +453,17 @@ def test_officer_steps_card_fallback_and_hall_full_guard():
     assert TutorialTask(gw_rec, TutorialProfile()).run_step() == "tutorial_officer_recruited"
     assert ("district_action", "recruit", "off-1", "", "city-main") in gw_rec.calls
 
-    # Step 12 appoints idle civil officer
-    state_gov = _make_state("12", officers=[{"id": "civ-1", "name": "Trần Cung", "kind": "Văn", "idle": True, "politics": 80}])
+    # Step 12 appoints idle civil officer (including live integer idle=1 & a/b/c stats)
+    state_gov = _make_state(
+        "12",
+        officers=[
+            {"id": "civ-low", "title": "Châu Vinh Thiệu", "kind": "Văn", "idle": 1, "a": 17, "b": 13, "c": 16, "quality": None},
+            {"id": "civ-best", "title": "Ngô Giang Nghi", "kind": "Văn", "idle": 1, "a": 21, "b": 12, "c": 21, "quality": None},
+        ],
+    )
     gw_gov = _FakeTutorialGateway(state_gov)
     assert TutorialTask(gw_gov, TutorialProfile()).run_step() == "tutorial_governor_set"
-    assert ("district_action", "govern", "civ-1", "", "city-main") in gw_gov.calls
+    assert ("district_action", "govern", "civ-best", "", "city-main") in gw_gov.calls
 
     # Step 14 pauses when hall full (does not dismiss/cancel)
     state_full = _make_state(

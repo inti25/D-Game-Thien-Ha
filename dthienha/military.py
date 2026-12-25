@@ -86,9 +86,15 @@ def resolve_officer_status(
         return ("inviting", "Đang chiêu hiền")
     if assigned_role == "officer":
         return ("commander", "Chỉ huy đội quân")
+    if oid:
+        armies = ((services.get("military") or {}).get("armies")) or []
+        if any(isinstance(a, dict) and str(a.get("officer") or "") == oid for a in armies):
+            return ("commander", "Chỉ huy đội quân")
     if officer.get("assignedAdvisor") or assigned_role == "advisor":
         return ("advisor", "Mưu sĩ của đội quân")
-    if officer.get("idle") is True or ("idle" not in officer and not officer.get("unavailable")):
+    if "idle" in officer:
+        return ("idle", "Nhàn rỗi") if officer.get("idle") else ("busy", "Đang làm nhiệm vụ")
+    if not officer.get("unavailable"):
         return ("idle", "Nhàn rỗi")
     return ("busy", "Đang làm nhiệm vụ")
 

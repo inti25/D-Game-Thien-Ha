@@ -223,6 +223,8 @@ def _primary_officer_score(officer: dict[str, Any], kind: str) -> tuple[int, int
         key_val = int(stats.get("politics") or officer.get("politics") or stats.get("intel") or 0)
     else:
         key_val = int(stats.get("command") or stats.get("lead") or officer.get("command") or stats.get("might") or 0)
+    if key_val == 0 and any(officer.get(k) is not None for k in ("a", "b", "c")):
+        key_val = int(officer.get("a") or 0) + int(officer.get("b") or 0) + int(officer.get("c") or 0)
     lv = int(officer.get("level") or 1)
     quality = int(officer.get("quality") or 0)
     return (key_val, quality, lv)
@@ -784,7 +786,7 @@ class TutorialTask:
 
         if int(bag.get(card_id) or 0) > 0:
             try:
-                self.gateway.use_inventory(card_id, city_id=main_id or None)
+                self.gateway.use_inventory(card_id)
                 self._set_waiting("")
                 self.notify(f"🎓 Bước {cur_id}: đã mở thẻ Danh tướng {role_label} ({card_id}).")
                 self._next_wait_s = 2.0
@@ -792,7 +794,10 @@ class TutorialTask:
             except SessionExpiredError:
                 raise
             except GatewayError as exc:
-                self._notify_once(f"card_{card_id}", f"🎓 Bước {cur_id}: chưa dùng được thẻ {card_id}: {exc}")
+                reason = f"Bước {cur_id}: chưa dùng được thẻ {card_id} ({exc})."
+                self._set_waiting(reason)
+                self._notify_once(f"card_{card_id}", f"🎓 {reason}")
+                return "tutorial_waiting"
 
         halls = services.get("officerHalls") if isinstance(services.get("officerHalls"), dict) else {}
         if (halls.get(kind) or {}).get("full"):
@@ -853,7 +858,7 @@ class TutorialTask:
             try:
                 self.gateway.district_action("govern", target=str(chosen["id"]), option="", city_id=main_id or None)
                 self._set_waiting("")
-                self.notify(f"🎓 Bước 12: đã bổ nhiệm Thái thú {chosen.get('name') or chosen['id']}.")
+                self.notify(f"🎓 Bước 12: đã bổ nhiệm Thái thú {chosen.get('title') or chosen.get('name') or chosen['id']}.")
                 self._next_wait_s = 2.0
                 return "tutorial_governor_set"
             except SessionExpiredError:
@@ -1086,7 +1091,7 @@ class TutorialTask:
                     default_tactic="balanced",
                 )
                 self._set_waiting("")
-                self.notify(f"🎓 Bước 44: đã biên chế Đội quân với Võ tướng {off.get('name') or off['id']}.")
+                self.notify(f"🎓 Bước 44: đã biên chế Đội quân với Võ tướng {off.get('title') or off.get('name') or off['id']}.")
                 self._next_wait_s = 2.0
                 return "tutorial_army_saved"
             except SessionExpiredError:

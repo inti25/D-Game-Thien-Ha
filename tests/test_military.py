@@ -1009,3 +1009,14 @@ def test_summarize_military_state_reads_wounded_and_healing_from_state_officers(
     assert army_by_id["a3"]["wounded"] is False
     assert army_by_id["a3"]["healing"] is False
     assert army_by_id["a3"]["ready"] is True
+
+
+def test_resolve_officer_status_handles_integer_idle_and_army_commander():
+    from dthienha.military import resolve_officer_status
+
+    assert resolve_officer_status({"id": "o1", "idle": 1}, {}) == ("idle", "Nhàn rỗi")
+    assert resolve_officer_status({"id": "o2", "idle": 0}, {}) == ("busy", "Đang làm nhiệm vụ")
+    assert resolve_officer_status(
+        {"id": "o3", "idle": 1},
+        {"military": {"armies": [{"id": "a1", "officer": "o3"}]}},
+    ) == ("commander", "Chỉ huy đội quân")
