@@ -201,7 +201,7 @@ TERRAIN_RLE_B64: str = (
     "TBo4+amA+fn5aRj6ekg="
 )
 
-_CACHE_LOCK = threading.Lock()
+_CACHE_LOCK = threading.RLock()
 _TERRAIN_CACHE: Optional[bytes] = None
 _MINES_CACHE: Optional[dict[str, Any]] = None
 
@@ -399,9 +399,9 @@ def get_world_mines() -> dict[str, Any]:
     global _MINES_CACHE
     if _MINES_CACHE is not None:
         return _MINES_CACHE
+    terrain = get_terrain_map()
     with _CACHE_LOCK:
         if _MINES_CACHE is None:
-            terrain = get_terrain_map()
             land_by_sector = [
                 _generate_sector_land_mines(idx % _SECTORS_PER_AXIS, idx // _SECTORS_PER_AXIS, terrain)
                 for idx in range(_SECTORS_PER_AXIS * _SECTORS_PER_AXIS)

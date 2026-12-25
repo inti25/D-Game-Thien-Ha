@@ -124,6 +124,8 @@ class _FakeTutorialGateway:
 
     def district_action(self, action, target="", option="", *, city_id=None, command=None):
         self.calls.append(("district_action", action, target, option, city_id))
+        if action == "build-pass" and target != "week":
+            raise GatewayError("Gói xây dựng không hợp lệ.", status=400)
         if action in self.fail_district:
             raise self.fail_district[action]
         return {"ok": True}
@@ -341,11 +343,21 @@ def test_step_01_mail_and_defer_and_01a_coin_guard():
     task_off = TutorialTask(gw_low, TutorialProfile(auto_build_pass=False))
     assert task_off.run_step() == "tutorial_waiting_01a_disabled"
 
-    # 01A enough Coin -> buys build-pass
+    # 01A enough Coin -> buys build-pass with target="week" and option=str(buildUntil)
     state_ok = _make_state("01A", coin=50)
     gw_ok = _FakeTutorialGateway(state_ok)
     assert TutorialTask(gw_ok, TutorialProfile(auto_build_pass=True)).run_step() == "tutorial_build_pass_bought"
-    assert ("district_action", "build-pass", "", "", "city-main") in gw_ok.calls
+    assert ("district_action", "build-pass", "week", "0", "city-main") in gw_ok.calls
+
+    # 01A renewal sends current buildUntil as option
+    state_renew = _make_state(
+        "01A",
+        coin=50,
+        services_overrides={"governance": {"tax": 10, "slots": 3, "buildUntil": 1799000000000}},
+    )
+    gw_renew = _FakeTutorialGateway(state_renew)
+    assert TutorialTask(gw_renew, TutorialProfile(auto_build_pass=True)).run_step() == "tutorial_build_pass_bought"
+    assert ("district_action", "build-pass", "week", "1799000000000", "city-main") in gw_renew.calls
 
 
 def test_gold_room_shortage_upgrades_depot_or_waits():
@@ -736,3 +748,47 @@ def test_review_regression_fixes(tmp_path: Path):
     assert sess.engine.is_running("tutorial")
     assert not sess.engine.is_running("building")
     sess.stop_all()
+
+
+def test_live_contract_regression_fixes():
+    from dthienha import world_mines
+    from dthienha.tasks.tutorial import _build_slots_for_city, _extract_coin
+
+    # 1. _extract_coin prefers lord.coin (total Coin + DCoin) over funds.coin
+    assert _extract_coin({"lord": {"coin": 50, "funds": {"coin": 0, "dcoin": 50}}}) == 50
+    assert _extract_coin({"lord": {"funds": {"coin": 20, "dcoin": 30}}}) == 50
+
+    # 2. _build_slots_for_city reads services.governance.slots
+    assert _build_slots_for_city({"level": 1}, {"governance": {"slots": 3}}) == 3
+    assert _build_slots_for_city({"level": 2}, {"governance": {"slots": 2}}) == 2
+    assert _build_slots_for_city({"level": 1}, {"governance": {"slots": 1}}) == 1
+
+    # 3. _pick_economy_resource handles dict resourceFlow.grain = {"rate": -12, ...}
+    state_flow = _make_state("09", resource_flow={"grain": {"rate": -12, "hours": 100}})
+    task_flow = TutorialTask(_FakeTutorialGateway(state_flow), TutorialProfile(auto_economy=True))
+    assert task_flow._pick_economy_resource(state_flow, "09") == "grain"
+
+    # 4. Step 14 reads services.freeRumor (not only services.rumor)
+    state_fr = _make_state(
+        "14",
+        services_overrides={"freeRumor": {"remaining": 2, "cap": 3}, "bagStock": {"bamboo": 5}},
+    )
+    gw_fr = _FakeTutorialGateway(state_fr)
+    assert TutorialTask(gw_fr, TutorialProfile()).run_step() == "tutorial_seek_done"
+    assert ("district_action", "seek", "rumor", "", "city-main") in gw_fr.calls
+
+    # 5. Cold-start world_mines.find_nearby_mines must not deadlock on _CACHE_LOCK
+    world_mines._TERRAIN_CACHE = None
+    world_mines._MINES_CACHE = None
+    import threading
+    done = threading.Event()
+    result_box: list[Any] = []
+
+    def _run():
+        result_box.append(world_mines.find_nearby_mines(370, 411, "wood", sector_radius=1))
+        done.set()
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    assert done.wait(timeout=5.0), "world_mines.find_nearby_mines deadlocked on cold start!"
+    assert result_box and result_box[0]

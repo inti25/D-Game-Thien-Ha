@@ -129,15 +129,22 @@ def _format_cost_shortfall(resources: dict[str, Any], cost: dict[str, Any], *, g
 
 def _extract_coin(state: dict[str, Any]) -> int:
     lord = state.get("lord") if isinstance(state.get("lord"), dict) else {}
+    if lord.get("coin") is not None:
+        val = _safe_int(lord.get("coin"))
+        if val is not None:
+            return val
     funds = lord.get("funds") if isinstance(lord.get("funds"), dict) else {}
-    raw = funds.get("coin") if funds.get("coin") is not None else lord.get("coin")
-    try:
-        return int(raw or 0)
-    except (TypeError, ValueError):
-        return 0
+    coin_val = _safe_int(funds.get("coin")) or 0
+    dcoin_val = _safe_int(funds.get("dcoin")) or 0
+    return coin_val + dcoin_val
 
 
-def _build_slots_for_city(city: dict[str, Any]) -> int:
+def _build_slots_for_city(city: dict[str, Any], services: Optional[dict[str, Any]] = None) -> int:
+    gov = (services or {}).get("governance") if isinstance(services, dict) else None
+    if isinstance(gov, dict) and gov.get("slots") is not None:
+        slots = _safe_int(gov.get("slots"))
+        if slots is not None and slots >= 1:
+            return slots
     if city.get("buildPassActive"):
         return 3
     level = int(city.get("level") or 1)
@@ -578,8 +585,15 @@ class TutorialTask:
             self._notify_once("01a_coin", f"🎓 {reason}")
             return "tutorial_waiting_coin"
 
+        gov = (state.get("services") or {}).get("governance") or {}
+        build_until = _safe_int(gov.get("buildUntil")) or 0
         try:
-            self.gateway.district_action("build-pass", target="", option="", city_id=main_id or None)
+            self.gateway.district_action(
+                "build-pass",
+                target="week",
+                option=str(build_until),
+                city_id=main_id or None,
+            )
             self._set_waiting("")
             self._clear_notice("01a_coin")
             self.notify("🎓 Bước 01A: đã kích hoạt gói 3 suất xây (50 Coin, sẽ nhận hoàn 50 Coin).")
@@ -863,7 +877,8 @@ class TutorialTask:
             self._notify_once("14_candidate", f"🎓 {reason}")
             return "tutorial_waiting_candidate"
 
-        rumor = services.get("rumor") if isinstance(services.get("rumor"), dict) else {}
+        free_rumor = services.get("freeRumor")
+        rumor = free_rumor if isinstance(free_rumor, dict) else (services.get("rumor") if isinstance(services.get("rumor"), dict) else {})
         bag = services.get("bagStock") if isinstance(services.get("bagStock"), dict) else {}
         if int(rumor.get("remaining") or 0) > 0:
             target = "rumor"
@@ -1377,7 +1392,7 @@ class TutorialTask:
     ) -> Optional[str]:
         city = state.get("city") or {}
         resources = state.get("resources") or {}
-        build_slots = _build_slots_for_city(city)
+        build_slots = _build_slots_for_city(city, state.get("services"))
         cur_chapter = int((TUTORIAL_STEPS.get(cur_id) or {}).get("chapter") or 0)
         cur_idx = _STEP_ORDER_INDEX.get(cur_id, -1)
 
@@ -1442,8 +1457,9 @@ class TutorialTask:
     def _pick_economy_resource(self, state: dict[str, Any], cur_id: str) -> str:
         cur_chapter = int((TUTORIAL_STEPS.get(cur_id) or {}).get("chapter") or 1)
         flow = state.get("resourceFlow") if isinstance(state.get("resourceFlow"), dict) else {}
-        grain_net = flow.get("grain")
-        if grain_net is not None and float(grain_net or 0) < 0:
+        grain_raw = flow.get("grain")
+        grain_rate = _safe_float(grain_raw.get("rate") if isinstance(grain_raw, dict) else grain_raw)
+        if grain_rate is not None and grain_rate < 0:
             return "grain"
         if cur_id in ("29", "30", "59", "60"):
             city = state.get("city") or {}

@@ -174,14 +174,23 @@ class BuildingTask:
         if not self.auto_build_pass or self._build_pass_tried:
             return False
         city = state.get("city") or {}
-        if city.get("buildPassActive"):
+        gov = (state.get("services") or {}).get("governance") or {}
+        try:
+            slots = int(gov.get("slots") or 0)
+        except (TypeError, ValueError):
+            slots = 0
+        if slots >= 3 or city.get("buildPassActive"):
             return False
+        try:
+            build_until = int(gov.get("buildUntil") or 0)
+        except (TypeError, ValueError):
+            build_until = 0
         self._build_pass_tried = True
         try:
             self.gateway.district_action(
                 "build-pass",
-                target="",
-                option="",
+                target="week",
+                option=str(build_until),
                 city_id=self.city_id or None,
             )
             self.notify("Đã kích hoạt gói 3 suất xây dựng (build-pass).")

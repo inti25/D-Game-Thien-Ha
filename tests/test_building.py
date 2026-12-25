@@ -141,3 +141,19 @@ def test_building_prefers_city_buildings_entry_for_quarter_plot():
     assert kwargs["instance"] == "ins-b"
     assert kwargs["version"] == 4
 
+
+def test_building_build_pass_uses_week_target_and_respects_governance_slots():
+    state = _base_state(coin=100)
+    state["services"] = {"governance": {"slots": 1, "buildUntil": 1799000000000}}
+    gw = _FakeGateway(state)
+    task = BuildingTask(gw, "c1", [], auto_build_pass=True, notify=lambda _: None)
+    assert task._maybe_build_pass(state) is True
+    assert gw.district_calls[0][:3] == ("build-pass", "week", "1799000000000")
+
+    state_active = _base_state(coin=100)
+    state_active["services"] = {"governance": {"slots": 3, "buildUntil": 1799000000000}}
+    gw2 = _FakeGateway(state_active)
+    task2 = BuildingTask(gw2, "c1", [], auto_build_pass=True, notify=lambda _: None)
+    assert task2._maybe_build_pass(state_active) is False
+    assert gw2.district_calls == []
+
