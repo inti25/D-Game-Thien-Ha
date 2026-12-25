@@ -452,28 +452,30 @@ function showDashboardView() {
   renderActiveTab();
 }
 
-function setBinhManSaveStatus(status) {
-  const el = $("bm-save-status");
-  if (!el) return;
-  if (status === "saving") {
-    el.textContent = "⏳ Đang tự động lưu...";
-    el.style.color = "#fbbf24";
-  } else if (status === "saved") {
-    el.textContent = "✅ Đã tự động lưu";
-    el.style.color = "#34d399";
-  } else if (status === "error") {
-    el.textContent = "⚠️ Lỗi lưu";
-    el.style.color = "#f87171";
-  } else {
-    el.textContent = "Tự động lưu khi thay đổi";
-    el.style.color = "";
-  }
+function setManSaveStatus(status) {
+  ["bm-save-status", "gm-save-status"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    if (status === "saving") {
+      el.textContent = "⏳ Đang tự động lưu...";
+      el.style.color = "#fbbf24";
+    } else if (status === "saved") {
+      el.textContent = "✅ Đã tự động lưu";
+      el.style.color = "#34d399";
+    } else if (status === "error") {
+      el.textContent = "⚠️ Lỗi lưu";
+      el.style.color = "#f87171";
+    } else {
+      el.textContent = "Tự động lưu khi thay đổi";
+      el.style.color = "";
+    }
+  });
 }
 
 function scheduleProfileSave() {
   if (!state.currentKey || !state.profile) return;
   state.profileRevision += 1;
-  setBinhManSaveStatus("saving");
+  setManSaveStatus("saving");
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => {
     state.saveTimer = null;
@@ -491,7 +493,7 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
     if (isCurrent) {
       clearTimeout(state.saveTimer);
       state.saveTimer = null;
-      setBinhManSaveStatus("saving");
+      setManSaveStatus("saving");
     }
     const payload = profileSnapshot || (isCurrent ? state.profile : null);
     if (!key || !payload) return;
@@ -510,13 +512,13 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
           state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
           state.profileRevision += 1;
         }
-        setBinhManSaveStatus("saved");
+        setManSaveStatus("saved");
       }
       if (!silent) showToast("Đã lưu cấu hình.", "success");
     } catch (err) {
       if (isCurrent) {
         unmarkSelfProfileEcho();
-        setBinhManSaveStatus("error");
+        setManSaveStatus("error");
       }
       throw err;
     }
@@ -534,7 +536,7 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
   }
 
   state.profileSaveInFlight = true;
-  setBinhManSaveStatus("saving");
+  setManSaveStatus("saving");
   state.profileSavePromise = (async () => {
     let firstPass = true;
     try {
@@ -570,12 +572,12 @@ async function saveProfileNow({ silent = false, targetKey = null, profileSnapsho
             state.profile.research.plans = ensureAll21TechPlans(state.profile.research.plans);
           }
           if (!state.saveTimer && !state.profileSaveQueued) {
-            setBinhManSaveStatus("saved");
+            setManSaveStatus("saved");
           }
           if (!runSilent) showToast("Đã lưu cấu hình.", "success");
         } catch (err) {
           unmarkSelfProfileEcho();
-          setBinhManSaveStatus("error");
+          setManSaveStatus("error");
           throw err;
         }
 
@@ -605,6 +607,7 @@ function updateRunningButtonsOnly() {
   setToggle("btn-tgl-craft", !!tasks.craft?.running, "Quân giới");
   setToggle("btn-tgl-tp", !!tasks.thaophat?.running, "Thảo phạt");
   setToggle("btn-tgl-bm", !!tasks.binhman?.running, "Bình Man");
+  setToggle("btn-tgl-gm", !!tasks.goiman?.running, "Gọi Man");
   setToggle("btn-tgl-battle", !!tasks.battle?.running, "Giám sát");
   setToggle("btn-tgl-arena", !!tasks.arena?.running, "Lôi đài");
   renderTopbar();
@@ -693,6 +696,9 @@ async function selectAccount(key) {
   state.binhManData = null;
   state.binhManScanSites = [];
   state.selectedBinhManBaseId = "";
+  state.goiManData = null;
+  state.goiManScanResult = null;
+  state.selectedGoiManBaseId = "";
   state.expandedBldGroups.clear();
   state.selectedBldKey = "";
   renderSidebar();
@@ -2184,7 +2190,7 @@ async function loadMilitaryCityState(cityId, { render = true } = {}) {
 }
 
 function openSaveArmyModal(existingArmy = null, opts = {}) {
-  const isBm = opts.source === "binhman";
+  const isBm = opts.source === "binhman" || opts.source === "goiman";
   const cs = getMilitaryCityState(opts.cityId || null);
   const mil = cs?.military;
   if (!mil) {
@@ -3621,7 +3627,7 @@ function renderBinhManTab(root) {
   };
 
   if (state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued) {
-    setBinhManSaveStatus("saving");
+    setManSaveStatus("saving");
   }
 
   $("btn-tgl-bm").onclick = () => {
@@ -3856,6 +3862,751 @@ function renderBinhManTab(root) {
 
   updateRunningButtonsOnly();
   loadLogsInto("log-binhman", "binhman");
+}
+
+// ---------------------------------------------------------------------------
+// TAB 2A++: GỌI MAN ĐA CĂN CỨ (THÀNH TRÌ & DOANH TRẠI)
+// ---------------------------------------------------------------------------
+async function refreshGoiManData(root) {
+  if (!state.currentKey) return;
+  const targetRoot = root || $("tab-content");
+  try {
+    const data = await api(`/api/accounts/${encKey(state.currentKey)}/goiman`);
+    state.goiManData = data;
+    const hasPendingSave = !!(state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued);
+    const editing = isEditingInTabContent();
+    if (data.goi_man && !hasPendingSave && !editing) {
+      state.profile.goi_man = data.goi_man;
+    }
+    if (state.activeTab === "goiman" && targetRoot && !editing) renderGoiManTab(targetRoot);
+  } catch (err) {
+    showToast(`Không tải được dữ liệu Gọi Man: ${err.message}`, "error");
+  }
+}
+
+function renderGoiManTab(root) {
+  const prevBaseScroll = root.querySelector("#gm-base-table-wrap")?.scrollTop;
+  const prevArmyScroll = root.querySelector("#gm-army-table-wrap")?.scrollTop;
+  const getGm = () => {
+    if (!state.profile) return null;
+    state.profile.goi_man = state.profile.goi_man || {
+      auto_claim_emblems: false,
+      caller_enabled: false,
+      caller_account_key: "",
+      interval_seconds: 10,
+      bases: {},
+    };
+    state.profile.goi_man.bases = state.profile.goi_man.bases || {};
+    return state.profile.goi_man;
+  };
+  const gm = getGm();
+  if (!gm) return;
+  const data = state.goiManData || {};
+  const cities = data.cities || [];
+  const outposts = data.outposts || [];
+  const armiesByCity = data.armies_by_city || {};
+  const manTribes = state.catalogs.man_tribes || {};
+  const manOrder = state.catalogs.man_order || Object.keys(manTribes);
+  const manTokens = state.catalogs.man_tokens || {
+    basic: { short_label: "Sơ cấp", label: "Man tộc lệnh sơ cấp" },
+    medium: { short_label: "Trung cấp", label: "Man tộc lệnh trung cấp" },
+    advanced: { short_label: "Cao cấp", label: "Man tộc lệnh cao cấp" },
+  };
+  const manTokenOrder = state.catalogs.man_token_order || ["basic", "medium", "advanced"];
+  const minNearR = Number(state.catalogs.goi_man_min_near_radius ?? 1);
+  const maxNearR = Number(state.catalogs.goi_man_max_near_radius ?? 20);
+  const defaultNearR = Number(state.catalogs.goi_man_default_near_radius ?? 6);
+  const refillModesCat = state.catalogs.refill_modes || { per_squad: "Theo từng đội", shared: "Biên chế chung" };
+  const bt = state.profile?.battle || {};
+  const btModeLbl = state.catalogs.target_modes?.[bt.target_mode || "spread"] || "Phân bổ đồng đều";
+  const btCounterLbl = bt.auto_counter_formation !== false ? "Tự khắc chế đội hình" : "Giữ trận mặc định";
+  const baseKeys = Object.keys(gm.bases);
+  if (!state.selectedGoiManBaseId || !gm.bases[state.selectedGoiManBaseId]) {
+    state.selectedGoiManBaseId = baseKeys[0] || "";
+  }
+  const selId = state.selectedGoiManBaseId;
+  const getSelBase = () => {
+    const liveGm = getGm();
+    return liveGm && selId ? liveGm.bases[selId] || null : null;
+  };
+  const selCfg = getSelBase();
+  const isOutpost = selCfg?.base_kind === "outpost";
+  const ownerCityId = selCfg ? (isOutpost ? (selCfg.from_city_id || "") : selCfg.base_id) : "";
+  const gmCityState = ownerCityId ? getMilitaryCityState(ownerCityId) : null;
+  const gmMil = gmCityState?.military || null;
+  const gmRichArmies = gmCityState?.armies || [];
+  const gmRichMap = Object.fromEntries(gmRichArmies.map((a) => [String(a.id), a]));
+
+  const coordMap = {};
+  cities.forEach((c) => (coordMap[c.id] = `(${c.x}, ${c.y})`));
+  outposts.forEach((o) => (coordMap[o.id] = `(${o.x}, ${o.y})`));
+
+  const formatTypesSummary = (cfg) =>
+    (cfg.man_types || []).map((t) => manTribes[t]?.title || t).join(", ") || "Chưa chọn";
+
+  const formatManTargetName = (campId, fallbackTitle, fallbackLevel) => {
+    const spec = manTribes[campId];
+    if (spec?.kind === "festival") return `Hội · ${esc(spec.title || fallbackTitle || campId)}`;
+    if (spec) return `Lv.${spec.level ?? fallbackLevel ?? 0} ${esc(spec.title || fallbackTitle || campId)}`;
+    return `Lv.${fallbackLevel ?? 0} ${esc(fallbackTitle || campId)}`;
+  };
+
+  const baseRowsHtml = baseKeys.length
+    ? baseKeys
+        .map((bid) => {
+          const cfg = gm.bases[bid];
+          const icon = cfg.base_kind === "outpost" ? "⛺" : "🏰";
+          const activeCls = bid === selId ? " selected" : "";
+          const typesTxt = formatTypesSummary(cfg);
+          const coordTxt = coordMap[bid] || "";
+          return `<tr class="row-clickable${activeCls}" data-gm-select="${esc(bid)}">
+            <td class="center bm-col-tight"><input type="checkbox" data-gm-enable="${esc(bid)}" ${cfg.enabled ? "checked" : ""}></td>
+            <td class="bm-wrap">${icon} <strong>${esc(cfg.name || bid)}</strong>${coordTxt ? `<br><small class="hint" style="margin:0;">${esc(coordTxt)}</small>` : ""}</td>
+            <td class="center bm-col-tight" data-gm-cell="near_radius">${cfg.near_radius ?? 6}</td>
+            <td class="bm-wrap" data-gm-cell="types"><small>${esc(typesTxt)}</small></td>
+            <td class="center bm-col-tight" data-gm-cell="armies">${(cfg.army_ids || []).length} đội</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="hint" style="text-align:center;">Chưa có căn cứ nào. Bấm "Đồng bộ Căn cứ" để tải Thành trì &amp; Doanh trại.</td></tr>`;
+
+  const availArmies = ownerCityId ? (armiesByCity[ownerCityId] || []) : [];
+  const mergedArmies = availArmies.map((a) => {
+    const rich = gmRichMap[String(a.id)] || null;
+    if (!rich) return { ...a, _hasRich: false };
+    return {
+      ...rich,
+      ...a,
+      advisorTitle: rich.advisorTitle || a.advisorTitle || "",
+      capacity: rich.capacity,
+      load: rich.load,
+      gear_summary: rich.gear_summary,
+      groups: rich.groups,
+      counts: rich.counts,
+      edit_locked: rich.edit_locked,
+      equip_locked: rich.equip_locked,
+      transfer_eligible: rich.transfer_eligible,
+      _hasRich: true,
+    };
+  });
+
+  const formatGmTargetCell = (army) => {
+    if (!selCfg) return "—";
+    const isSel = (selCfg.army_ids || []).includes(army.id);
+    if (selCfg.refill_mode === "shared" && isSel) {
+      return formatSharedTargetPreview(army, selCfg.shared_targets || {});
+    }
+    return formatTroopTarget(selCfg.squad_targets?.[army.id]);
+  };
+
+  let baseCfgHtml = `<div class="bm-base-divider"><p class="hint" style="margin:0;">Chọn một Căn cứ ở panel bên trái để cấu hình chi tiết.</p></div>`;
+  if (selCfg) {
+    const cityOpts = [
+      ...(isOutpost ? [`<option value="" ${ownerCityId === "" ? "selected" : ""}>-- Chọn thành quản quân --</option>`] : []),
+      ...cities.map((c) => `<option value="${esc(c.id)}" ${c.id === ownerCityId ? "selected" : ""}>${esc(c.title)} (${c.x}, ${c.y})</option>`),
+    ].join("");
+    const tribeChecks = manOrder
+      .map((tid) => {
+        const spec = manTribes[tid] || { title: tid, level: 0, troops_min: 0, troops_max: 0, token_tier: "" };
+        const checked = (selCfg.man_types || []).includes(tid) ? "checked" : "";
+        const nameTxt = formatManTargetName(tid, spec.title, spec.level);
+        const tierLbl = manTokens[spec.token_tier]?.short_label || "";
+        const extra = spec.kind === "festival"
+          ? `${fmtNum(spec.troops_min)}${tierLbl ? ` · ${tierLbl}` : ""}`
+          : `${fmtNum(spec.troops_min)}–${fmtNum(spec.troops_max)}${tierLbl ? ` · ${tierLbl}` : ""}`;
+        return `<label>
+          <input type="checkbox" data-gm-tribe="${esc(tid)}" ${checked}>
+          ${nameTxt} <small class="hint" style="margin:0;">(${extra})</small>
+        </label>`;
+      })
+      .join("");
+    const selCoord = coordMap[selCfg.base_id] || "";
+    const curShared = selCfg.shared_targets || { infantry: 0, cavalry: 0, archery: 0 };
+
+    baseCfgHtml = `
+      <div class="bm-base-divider">
+        <div class="bm-base-header">
+          <span>
+            <strong>${isOutpost ? "⛺ Doanh trại" : "🏰 Thành trì"}: ${esc(selCfg.name || selCfg.base_id)}</strong>
+            ${selCoord ? `<small class="hint" style="margin:0 0 0 4px;">${esc(selCoord)}</small>` : ""}
+          </span>
+          <div class="form-row" style="margin:0;gap:8px;">
+            <span id="gm-save-status" class="hint" style="margin:0;font-size:12px;">Tự động lưu khi thay đổi</span>
+            <button id="btn-gm-save" type="button" class="btn-primary btn-sm">💾 Lưu cấu hình</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label title="Bán kính đánh bãi sẵn có không tốn lệnh & giới hạn vòng ô đích kéo về">Bán kính gần <input id="gm-near-radius" class="num-sm" type="number" min="${minNearR}" max="${maxNearR}" value="${selCfg.near_radius ?? defaultNearR}"> ô</label>
+          <label>Số lượt tối đa <input id="gm-max-runs" class="num-sm" type="number" min="0" value="${selCfg.max_runs ?? 0}" title="0 = không giới hạn"></label>
+          <label>Sĩ khí tối thiểu <input id="gm-min-morale" class="num-sm" type="number" min="20" max="100" value="${selCfg.min_morale ?? 20}"></label>
+          <label><input id="gm-auto-train" type="checkbox" ${selCfg.auto_train_morale ? "checked" : ""}> Tự luyện sĩ khí</label>
+          <label>Mục tiêu sĩ khí <select id="gm-train-goal">${optsHtml(state.catalogs.train_morale_goals, String(selCfg.train_morale_goal ?? 60))}</select></label>
+          <label><input id="gm-skip-wounded" type="checkbox" ${selCfg.skip_wounded ? "checked" : ""}> Bỏ qua trọng thương</label>
+        </div>
+        ${
+          isOutpost
+            ? `<div class="bm-outpost-box">
+                <div class="form-row" style="margin:0;">
+                  <label>Thành quản quân <select id="gm-from-city">${cityOpts || `<option value="">--</option>`}</select></label>
+                  <label>Ngưỡng hồi Thành <input id="gm-army-thr" class="num-sm" type="number" min="0" max="95" value="${selCfg.army_threshold ?? 30}">%</label>
+                </div>
+              </div>`
+            : ""
+        }
+        <div class="form-row" style="margin-top:2px;">
+          <label><input id="gm-auto-balance" type="checkbox" ${selCfg.auto_balance ? "checked" : ""}> 1. San đều quân</label>
+          <label><input id="gm-auto-refill" type="checkbox" ${selCfg.auto_refill ? "checked" : ""}> 2. Tự bù quân</label>
+          <label><input id="gm-partial-refill" type="checkbox" ${selCfg.allow_partial_refill ? "checked" : ""}> Xuất thiếu</label>
+          <label><input id="gm-auto-recruit" type="checkbox" ${selCfg.auto_recruit ? "checked" : ""}> Tự chiêu binh</label>
+          <label>Dự trữ Dân <input id="gm-res-pop" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_pop ?? 0}"></label>
+          <label>Dự trữ Vàng <input id="gm-res-gold" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_gold ?? 0}"></label>
+        </div>
+        <div class="form-row" style="margin-top:2px;">
+          <label>Chế độ định mức <select id="gm-refill-mode">${optsHtml(refillModesCat, selCfg.refill_mode || "per_squad")}</select></label>
+          <span id="gm-shared-row" class="form-row" style="margin:0;">
+            <label>Bộ <input id="gm-sh-inf" class="num-sm" type="number" min="0" value="${curShared.infantry ?? 0}"></label>
+            <label>Kỵ <input id="gm-sh-cav" class="num-sm" type="number" min="0" value="${curShared.cavalry ?? 0}"></label>
+            <label>Cung <input id="gm-sh-arc" class="num-sm" type="number" min="0" value="${curShared.archery ?? 0}"></label>
+          </span>
+        </div>
+        <div class="field" style="margin-top:6px;margin-bottom:6px;">
+          <label>Mục tiêu gọi (xoay vòng &amp; fallback theo tồn kho Man tộc lệnh; không tự mua bằng DCoin)</label>
+          <div class="bm-tribes-grid">${tribeChecks}</div>
+        </div>
+        <div class="hint" style="margin:4px 0 0;">
+          💡 Thứ tự chuẩn bị quân: <b>San đều quân → Bù lính → Luyện sĩ khí</b>. Chiến thuật dùng chung từ <b>Chiến Trường</b>:
+          <strong>${esc(btModeLbl)}</strong> · <strong>${esc(btCounterLbl)}</strong>.
+          <button id="btn-gm-go-battle-tab" type="button" class="btn-sm" style="margin-left:6px;">🎯 Chỉnh chiến thuật</button>
+        </div>
+      </div>`;
+  }
+
+  const reserveText = gmMil
+    ? (gmMil.recruits || []).map((r) => `${r.name}: ${fmtNum(r.count)}`).join(" · ") || "Kho dự bị trống"
+    : "—";
+  const gmOrderedIds = dedupeArmyIds(selCfg?.army_ids);
+  const gmPresentIds = mergedArmies.map((a) => String(a.id));
+  const gmActiveOrderedIds = filterOrderByPresentArmies(gmOrderedIds, gmPresentIds);
+  const gmOrderPos = new Map(gmActiveOrderedIds.map((id, i) => [id, i]));
+  const sortedMergedArmies = sortArmiesByOrder(mergedArmies, gmOrderedIds);
+  const selectedIds = new Set(gmOrderedIds);
+  const armyRowsHtml = !selCfg
+    ? `<tr><td colspan="9" class="hint" style="text-align:center;">Chọn một Căn cứ ở panel bên trái để xem đội quân.</td></tr>`
+    : isOutpost && !ownerCityId
+      ? `<tr><td colspan="9" class="hint" style="text-align:center;">Chọn "Thành quản quân" cho Doanh trại để nạp danh sách đội quân.</td></tr>`
+      : sortedMergedArmies.length
+        ? sortedMergedArmies
+            .map((a) => {
+              const advTxt = a.advisorTitle ? `<br><small class="hint" style="margin:0;">Mưu sĩ: ${esc(a.advisorTitle)}</small>` : "";
+              const loadTxt = a.capacity ? `${fmtNum(a.load)}/${fmtNum(a.capacity)} chỗ` : "";
+              const gearTxt = a._hasRich ? (a.gear_summary || "—") : "—";
+              const stTxt = esc(formatArmyStatus(a));
+              const editDis = !a._hasRich || a.edit_locked ? "disabled" : "";
+              const eqDis = !a._hasRich || a.equip_locked ? "disabled" : "";
+              const trDis = !a._hasRich || !a.transfer_eligible ? "disabled" : "";
+              const disTitle = !a._hasRich ? ` title="Bấm Tải quân để mở thao tác biên chế"` : "";
+              const pos = gmOrderPos.has(String(a.id)) ? gmOrderPos.get(String(a.id)) : -1;
+              return `<tr>
+                ${renderOrderSlotCell(pos, gmActiveOrderedIds.length, a.id, "gm-army-up", "gm-army-down")}
+                <td class="center"><input type="checkbox" data-gm-army="${esc(a.id)}" ${selectedIds.has(String(a.id)) ? "checked" : ""}></td>
+                <td><strong>${esc(a.officerTitle || a.id)}</strong>${advTxt}</td>
+                <td class="num">${fmtNum(a.units)}${loadTxt ? `<br><small class="hint" style="margin:0;">${loadTxt}</small>` : ""}</td>
+                <td data-gm-target="${esc(a.id)}">${esc(formatGmTargetCell(a))}</td>
+                <td title="${esc(gearTxt)}">${esc(gearTxt.slice(0, 32))}${gearTxt.length > 32 ? "…" : ""}</td>
+                <td class="center">${a.morale}</td>
+                <td>${stTxt}</td>
+                <td class="center">
+                  <div class="mil-row-actions">
+                    <button type="button" class="btn-sm btn-gm-mil-edit" data-aid="${esc(a.id)}" ${editDis}${disTitle}>Sửa</button>
+                    <button type="button" class="btn-sm btn-gm-mil-equip" data-aid="${esc(a.id)}" ${eqDis}${disTitle}>Quân giới</button>
+                    <button type="button" class="btn-sm btn-gm-mil-transfer" data-aid="${esc(a.id)}" ${trDis}${disTitle}>Chuyển</button>
+                    <button type="button" class="btn-sm btn-danger btn-gm-mil-release" data-aid="${esc(a.id)}" ${editDis}${disTitle}>Giải</button>
+                  </div>
+                </td>
+              </tr>`;
+            })
+            .join("")
+        : `<tr><td colspan="9" class="hint" style="text-align:center;">Không có đội quân nào ở thành này (hoặc bấm "Tải quân" / "Đồng bộ Căn cứ").</td></tr>`;
+
+  const tokenStock = state.goiManScanResult?.token_stock || data.token_stock || {};
+  const callerStock = state.goiManScanResult?.caller_token_stock || data.caller_token_stock || null;
+  const renderStockPills = (stock, prefix) =>
+    manTokenOrder
+      .map((tier) => {
+        const cnt = stock?.[tier] ?? 0;
+        const lbl = manTokens[tier]?.short_label || tier;
+        return `<span class="pill ${cnt > 0 ? "ok" : ""}">${esc(prefix)}${esc(lbl)}: ${fmtNum(cnt)}</span>`;
+      })
+      .join("");
+  const stockPillsHtml = `${renderStockPills(tokenStock, "Lệnh ")}${callerStock ? ` ${renderStockPills(callerStock, "Gọi hộ · ")}` : ""}`;
+
+  const helperCandidates = data.helper_candidates || [];
+  const helperOpts = [
+    `<option value="" ${!gm.caller_account_key ? "selected" : ""}>-- Chọn tài khoản gọi hộ cùng máy chủ --</option>`,
+    ...helperCandidates.map((c) => {
+      const st = c.logged_in ? "🟢 Đã đăng nhập" : c.session_expired ? "🔴 Hết phiên" : "⚪ Chưa đăng nhập";
+      return `<option value="${esc(c.key)}" ${c.key === gm.caller_account_key ? "selected" : ""}>${esc(c.key)} (${st})</option>`;
+    }),
+  ].join("");
+
+  const scanRes = state.goiManScanResult || null;
+  const scanSites = scanRes?.sites || [];
+  const scanCounts = scanRes?.map_counts || null;
+  const scanCountsHtml = scanCounts
+    ? Object.entries(scanCounts)
+        .map(([tid, cnt]) => `<span class="pill ${cnt > 0 ? "ok" : ""}">${formatManTargetName(tid, tid, 0)}: ${fmtNum(cnt)} bãi</span>`)
+        .join(" ")
+    : "";
+  const scanRowsHtml = scanSites.length
+    ? scanSites
+        .map((s) => {
+          const nameTxt = s.kind === "festival"
+            ? `Hội · ${esc(s.title)}`
+            : formatManTargetName(s.camp, s.title, s.level);
+          const marchTxt = s.march_seconds != null ? formatDurationShort(s.march_seconds) : "—";
+          return `<tr>
+            <td>${nameTxt}</td>
+            <td class="center">(${s.x}, ${s.y})</td>
+            <td class="num">${s.distance} ô</td>
+            <td class="num">${marchTxt}</td>
+            <td class="center">${s.fighting ? "⚔️ Đang đánh" : "🟢 Trống"}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="hint" style="text-align:center;">Bấm "Quét thử" để xem mục tiêu sẵn có trong bán kính gần &amp; thống kê toàn bản đồ.</td></tr>`;
+
+  root.innerHTML = `
+    <div class="grid-binhman">
+      <div class="card bm-base-panel">
+        <div class="card-title">
+          <span>🗺️ Danh sách Căn cứ</span>
+        </div>
+        <div id="gm-base-table-wrap" class="table-wrap" style="max-height:calc(100vh - 210px);">
+          <table class="bm-base-table">
+            <thead><tr><th class="center bm-col-tight">Bật</th><th>Căn cứ</th><th class="center bm-col-tight">R<sub>gần</sub></th><th>Mục tiêu</th><th class="center bm-col-tight">Đội</th></tr></thead>
+            <tbody>${baseRowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="bm-main-panel">
+        <div class="card">
+          <div class="card-title">
+            <span>📣 Cấu hình Gọi Man</span>
+            <div class="form-row" style="margin:0;">
+              <button id="btn-gm-sync" type="button" class="btn-primary btn-sm">🔄 Đồng bộ Căn cứ</button>
+              <button id="btn-gm-scan" type="button" class="btn-sm">🔍 Quét thử</button>
+              <button id="btn-tgl-gm" type="button" class="btn-success btn-sm">▶️ Bắt đầu Gọi Man</button>
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom:4px;">
+            <label><input id="gm-auto-claim" type="checkbox" ${gm.auto_claim_emblems ? "checked" : ""}> Tự đổi Phù hiệu khi đủ mốc</label>
+            <label>Chu kỳ <input id="gm-interval" class="num-sm" type="number" min="2" max="600" value="${gm.interval_seconds ?? 10}">s</label>
+            <span class="bm-status-row">${stockPillsHtml}</span>
+          </div>
+          <div class="form-row" style="margin-bottom:2px;">
+            <label><input id="gm-caller-enabled" type="checkbox" ${gm.caller_enabled ? "checked" : ""}> Dùng Tài khoản Gọi hộ</label>
+            <select id="gm-caller-key" ${gm.caller_enabled ? "" : "disabled"}>${helperOpts}</select>
+            ${data.caller_status ? `<small class="hint" style="margin:0;">${esc(data.caller_status)}</small>` : `<small class="hint" style="margin:0;">Dừng cứng khi hết lệnh / hết phiên (không fallback).</small>`}
+          </div>
+          ${baseCfgHtml}
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>🛡️ Đội quân xuất kích &amp; Biên chế Quân đội${isOutpost ? ` <small class="hint" style="margin:0;font-weight:400;">(cùng 1 Thành quản quân)</small>` : ""}</span>
+            <div class="form-row" style="margin:0;">
+              <button id="btn-gm-load-armies" type="button" class="btn-primary btn-sm" ${!ownerCityId ? "disabled" : ""}>🔄 Tải quân</button>
+              <button id="btn-gm-new-army" type="button" class="btn-sm" ${!gmMil ? "disabled" : ""}>➕ Lập đội mới</button>
+              <button id="btn-gm-recruit" type="button" class="btn-sm" ${!gmMil ? "disabled" : ""}>🪖 Chiêu binh</button>
+            </div>
+          </div>
+          <div class="mil-summary-bar">
+            <span>Giới hạn đội: <strong>${mergedArmies.length}/${gmMil?.army_limit || "?"}</strong></span>
+            <span>Dự bị: <strong>${esc(reserveText)}</strong></span>
+            ${gmMil ? `<span>Dân rảnh: <strong>${fmtNum(gmMil.available_pop || 0)}</strong> · Vàng: <strong>${fmtNum(Math.floor(gmMil.gold || 0))}</strong></span>` : `<span class="hint" style="margin:0;">Bấm "Tải quân" để xem kho dự bị và thao tác biên chế.</span>`}
+          </div>
+          <div id="gm-army-table-wrap" class="table-wrap" style="max-height:310px;">
+            <table class="bm-army-table">
+              <thead>
+                <tr>
+                  <th class="center army-order-cell">#</th>
+                  <th class="center">Chọn</th>
+                  <th>Võ tướng / Mưu sĩ</th>
+                  <th class="num">Quân / Sức chứa</th>
+                  <th>Định mức Biên chế</th>
+                  <th>Quân giới</th>
+                  <th class="center">Sĩ khí</th>
+                  <th>Trạng thái</th>
+                  <th class="center">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody>${armyRowsHtml}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>📍 Mục tiêu sẵn có trong bán kính gần &amp; Nguồn toàn bản đồ</span>
+            <span class="bm-status-row">${scanCountsHtml}</span>
+          </div>
+          <div class="table-wrap" style="max-height:240px;">
+            <table>
+              <thead><tr><th>Mục tiêu</th><th class="center">Tọa độ</th><th class="num">Khoảng cách</th><th class="num">Hành quân</th><th class="center">Trạng thái</th></tr></thead>
+              <tbody>${scanRowsHtml}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>📜 Nhật ký Gọi Man</span>
+            <button id="btn-clr-gm" type="button" class="btn-sm">🗑️ Xóa</button>
+          </div>
+          <pre id="log-goiman" class="log-box">Đang tải nhật ký...</pre>
+        </div>
+      </div>
+    </div>`;
+
+  const baseWrap = root.querySelector("#gm-base-table-wrap");
+  if (baseWrap && prevBaseScroll !== undefined) baseWrap.scrollTop = prevBaseScroll;
+  const gmArmyWrap = root.querySelector("#gm-army-table-wrap");
+  if (gmArmyWrap && prevArmyScroll !== undefined) gmArmyWrap.scrollTop = prevArmyScroll;
+
+  if (!state.goiManData && !state._gmLoading) {
+    state._gmLoading = true;
+    refreshGoiManData(root).finally(() => {
+      state._gmLoading = false;
+    });
+  }
+
+  const flushGmIfPending = async () => {
+    bindGlobal({ save: false, isBlur: true });
+    if (getSelBase()) bindSel({ save: false, isBlur: true });
+    if (state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued) {
+      await saveProfileNow({ silent: true });
+    }
+  };
+
+  const updateBaseRowSummary = (bid, cfg) => {
+    if (!bid || !cfg) return;
+    const tr = Array.from(root.querySelectorAll("[data-gm-select]")).find(
+      (el) => el.dataset.gmSelect === bid,
+    );
+    if (!tr) return;
+    const rCell = tr.querySelector('[data-gm-cell="near_radius"]');
+    if (rCell) rCell.textContent = String(cfg.near_radius ?? 6);
+    const tCell = tr.querySelector('[data-gm-cell="types"]');
+    if (tCell) tCell.innerHTML = `<small>${esc(formatTypesSummary(cfg))}</small>`;
+    const aCell = tr.querySelector('[data-gm-cell="armies"]');
+    if (aCell) aCell.textContent = `${(cfg.army_ids || []).length} đội`;
+  };
+
+  const updateArmyTargetCells = () => {
+    mergedArmies.forEach((a) => {
+      const td = root.querySelector(`[data-gm-target="${CSS.escape ? CSS.escape(a.id) : a.id}"]`);
+      if (td) td.textContent = formatGmTargetCell(a);
+    });
+  };
+
+  const parseNumField = (id, currentVal, fallback, isBlur) => {
+    const raw = $(id)?.value?.trim();
+    if (raw === "" || raw === undefined) {
+      return isBlur ? fallback : (Number.isFinite(Number(currentVal)) ? Number(currentVal) : fallback);
+    }
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : (isBlur ? fallback : currentVal);
+  };
+
+  const bindGlobal = ({ save = true, isBlur = true } = {}) => {
+    const liveGm = getGm();
+    if (!liveGm) return;
+    if ($("gm-auto-claim")) liveGm.auto_claim_emblems = $("gm-auto-claim").checked;
+    if ($("gm-caller-enabled")) liveGm.caller_enabled = $("gm-caller-enabled").checked;
+    if ($("gm-caller-key")) liveGm.caller_account_key = $("gm-caller-key").value;
+    if ($("gm-interval")) {
+      const nextInt = parseNumField("gm-interval", liveGm.interval_seconds ?? 10, 10, isBlur);
+      liveGm.interval_seconds = isBlur ? Math.max(2, Math.min(600, nextInt)) : Math.max(1, Math.min(600, nextInt));
+    }
+    if (save) scheduleProfileSave();
+  };
+
+  const bindSel = ({ save = true, isBlur = true } = {}) => {
+    const liveCfg = getSelBase();
+    if (!liveCfg) return;
+    const nextNear = parseNumField("gm-near-radius", liveCfg.near_radius ?? defaultNearR, defaultNearR, isBlur);
+    liveCfg.near_radius = isBlur ? Math.max(minNearR, Math.min(maxNearR, nextNear)) : nextNear;
+    const nextMaxRuns = parseNumField("gm-max-runs", liveCfg.max_runs ?? 0, 0, isBlur);
+    liveCfg.max_runs = Math.max(0, nextMaxRuns);
+    liveCfg.skip_wounded = $("gm-skip-wounded").checked;
+    const nextMinMorale = parseNumField("gm-min-morale", liveCfg.min_morale ?? 20, 20, isBlur);
+    liveCfg.min_morale = isBlur ? Math.max(20, Math.min(100, nextMinMorale)) : nextMinMorale;
+    liveCfg.auto_train_morale = $("gm-auto-train").checked;
+    liveCfg.train_morale_goal = Number($("gm-train-goal").value || 60);
+    liveCfg.auto_balance = $("gm-auto-balance").checked;
+    liveCfg.auto_refill = $("gm-auto-refill").checked;
+    liveCfg.refill_mode = $("gm-refill-mode").value;
+    const curSh = liveCfg.shared_targets || {};
+    liveCfg.shared_targets = {
+      infantry: Math.max(0, parseNumField("gm-sh-inf", curSh.infantry ?? 0, 0, isBlur)),
+      cavalry: Math.max(0, parseNumField("gm-sh-cav", curSh.cavalry ?? 0, 0, isBlur)),
+      archery: Math.max(0, parseNumField("gm-sh-arc", curSh.archery ?? 0, 0, isBlur)),
+    };
+    liveCfg.allow_partial_refill = $("gm-partial-refill").checked;
+    liveCfg.auto_recruit = $("gm-auto-recruit").checked;
+    liveCfg.recruit_reserve_pop = Math.max(0, parseNumField("gm-res-pop", liveCfg.recruit_reserve_pop ?? 0, 0, isBlur));
+    liveCfg.recruit_reserve_gold = Math.max(0, parseNumField("gm-res-gold", liveCfg.recruit_reserve_gold ?? 0, 0, isBlur));
+    if ($("gm-from-city")) liveCfg.from_city_id = $("gm-from-city").value;
+    if ($("gm-army-thr")) {
+      const nextThr = parseNumField("gm-army-thr", liveCfg.army_threshold ?? 30, 30, isBlur);
+      liveCfg.army_threshold = isBlur ? Math.max(0, Math.min(95, nextThr)) : nextThr;
+    }
+    liveCfg.man_types = Array.from(root.querySelectorAll("[data-gm-tribe]:checked")).map((el) => el.dataset.gmTribe);
+    const gmArmyChks = root.querySelectorAll("[data-gm-army]");
+    if (gmArmyChks.length > 0) {
+      liveCfg.army_ids = filterOrderByPresentArmies(
+        liveCfg.army_ids,
+        Array.from(gmArmyChks).map((el) => el.dataset.gmArmy),
+      );
+    }
+    updateBaseRowSummary(selId, liveCfg);
+    updateArmyTargetCells();
+    if (save) scheduleProfileSave();
+  };
+
+  if (state.saveTimer || state.profileSaveInFlight || state.profileSaveQueued) {
+    setManSaveStatus("saving");
+  }
+
+  $("btn-tgl-gm").onclick = () => {
+    bindGlobal({ save: false, isBlur: true });
+    if (getSelBase()) bindSel({ save: false, isBlur: true });
+    toggleTask("goiman");
+  };
+  if ($("btn-gm-save")) {
+    $("btn-gm-save").onclick = async () => {
+      bindGlobal({ save: false, isBlur: true });
+      if (getSelBase()) bindSel({ save: false, isBlur: true });
+      try {
+        await saveProfileNow({ silent: false });
+      } catch (err) {
+        showToast(`Lỗi lưu cấu hình: ${err.message}`, "error");
+      }
+    };
+  }
+  if ($("btn-gm-go-battle-tab")) {
+    $("btn-gm-go-battle-tab").onclick = () => {
+      state.activeTab = "battle";
+      renderActiveTab();
+    };
+  }
+  $("btn-gm-sync").onclick = async () => {
+    try {
+      await flushGmIfPending();
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/sync/goiman`, { method: "POST" });
+      state.goiManData = res;
+      if (res.goi_man) state.profile.goi_man = res.goi_man;
+      showToast("Đã đồng bộ danh sách Căn cứ Gọi Man.", "success");
+      renderGoiManTab(root);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  $("btn-gm-scan").onclick = async () => {
+    if (!selId) return showToast("Chưa chọn Căn cứ để quét.", "error");
+    try {
+      bindGlobal({ save: false, isBlur: true });
+      if (getSelBase()) bindSel({ save: false, isBlur: true });
+      await saveProfileNow({ silent: true });
+      const res = await api(`/api/accounts/${encKey(state.currentKey)}/goiman/scan`, {
+        method: "POST",
+        body: JSON.stringify({ base_id: selId }),
+      });
+      state.goiManScanResult = res;
+      const msg = res.caller_error
+        ? `Quét xong (${(res.sites || []).length} bãi gần). ⚠️ ${res.caller_error}`
+        : `Tìm thấy ${(res.sites || []).length} mục tiêu sẵn có trong bán kính gần.`;
+      showToast(msg, res.caller_error ? "error" : "success");
+      renderGoiManTab(root);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  $("btn-gm-load-armies").onclick = async () => {
+    if (!ownerCityId) return;
+    try {
+      await flushGmIfPending();
+      await loadMilitaryCityState(ownerCityId, { render: false });
+      await refreshGoiManData(root);
+    } catch (err) {
+      showToast(`Không tải được quân đội: ${err.message}`, "error");
+    }
+  };
+  const gmMilOpts = {
+    cityId: ownerCityId,
+    source: "goiman",
+    onAfter: () => refreshGoiManData(root),
+  };
+  $("btn-gm-new-army").onclick = async () => {
+    await flushGmIfPending();
+    openSaveArmyModal(null, gmMilOpts);
+  };
+  $("btn-gm-recruit").onclick = async () => {
+    await flushGmIfPending();
+    openRecruitModal(gmMilOpts);
+  };
+  root.querySelectorAll(".btn-gm-mil-edit").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = mergedArmies.find((x) => x.id === btn.dataset.aid);
+      if (a && a._hasRich) {
+        await flushGmIfPending();
+        openSaveArmyModal(a, gmMilOpts);
+      }
+    };
+  });
+  root.querySelectorAll(".btn-gm-mil-equip").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = mergedArmies.find((x) => x.id === btn.dataset.aid);
+      if (a && a._hasRich) {
+        await flushGmIfPending();
+        openEquipArmyModal(a, gmMilOpts);
+      }
+    };
+  });
+  root.querySelectorAll(".btn-gm-mil-transfer").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = mergedArmies.find((x) => x.id === btn.dataset.aid);
+      if (a && a._hasRich) {
+        await flushGmIfPending();
+        openTransferModal(a, gmMilOpts);
+      }
+    };
+  });
+  root.querySelectorAll(".btn-gm-mil-release").forEach((btn) => {
+    btn.onclick = async () => {
+      const a = mergedArmies.find((x) => x.id === btn.dataset.aid);
+      if (!a || !a._hasRich) return;
+      if (!confirm(`Giải thể đội quân của ${a.officerTitle || a.id}? Quân sẽ trở về kho dự bị.`)) return;
+      try {
+        await flushGmIfPending();
+        const res = await api(`/api/accounts/${encKey(state.currentKey)}/military/release-army`, {
+          method: "POST",
+          body: JSON.stringify({ city_id: ownerCityId, army_id: a.id }),
+        });
+        applyMilitaryResponseState(res);
+        showToast("Đã giải thể đội quân.", "success");
+        await refreshGoiManData(root);
+      } catch (err) {
+        showToast(`Không giải đội được: ${err.message}`, "error");
+      }
+    };
+  });
+  $("gm-auto-claim").onchange = () => bindGlobal({ save: true, isBlur: true });
+  $("gm-caller-enabled").onchange = () => {
+    bindGlobal({ save: true, isBlur: true });
+    renderGoiManTab(root);
+  };
+  $("gm-caller-key").onchange = () => bindGlobal({ save: true, isBlur: true });
+  $("gm-interval").oninput = () => bindGlobal({ save: true, isBlur: false });
+  $("gm-interval").onchange = () => bindGlobal({ save: true, isBlur: true });
+  $("btn-clr-gm").onclick = async () => {
+    await api(`/api/accounts/${encKey(state.currentKey)}/logs/clear`, {
+      method: "POST",
+      body: JSON.stringify({ channel: "goiman" }),
+    });
+    loadLogsInto("log-goiman", "goiman");
+  };
+
+  root.querySelectorAll("[data-gm-enable]").forEach((cb) => {
+    cb.onchange = (e) => {
+      e.stopPropagation();
+      const bid = cb.dataset.gmEnable;
+      const liveGm = getGm();
+      if (liveGm && liveGm.bases[bid]) {
+        liveGm.bases[bid].enabled = cb.checked;
+        scheduleProfileSave();
+      }
+    };
+  });
+  root.querySelectorAll("[data-gm-select]").forEach((tr) => {
+    tr.onclick = (e) => {
+      if (e.target.tagName === "INPUT") return;
+      if (getSelBase()) bindSel({ save: false, isBlur: true });
+      state.selectedGoiManBaseId = tr.dataset.gmSelect;
+      renderGoiManTab(root);
+    };
+  });
+
+  if (selCfg) {
+    [
+      "gm-near-radius",
+      "gm-max-runs",
+      "gm-min-morale",
+      "gm-sh-inf",
+      "gm-sh-cav",
+      "gm-sh-arc",
+      "gm-res-pop",
+      "gm-res-gold",
+      "gm-army-thr",
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) {
+        el.oninput = () => bindSel({ save: true, isBlur: false });
+        el.onchange = () => bindSel({ save: true, isBlur: true });
+      }
+    });
+    [
+      "gm-skip-wounded",
+      "gm-auto-train",
+      "gm-train-goal",
+      "gm-auto-balance",
+      "gm-auto-refill",
+      "gm-refill-mode",
+      "gm-partial-refill",
+      "gm-auto-recruit",
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) el.onchange = () => bindSel({ save: true, isBlur: true });
+    });
+    if ($("gm-from-city")) {
+      $("gm-from-city").onchange = () => {
+        const liveCfg = getSelBase();
+        if (!liveCfg) return;
+        liveCfg.from_city_id = $("gm-from-city").value;
+        liveCfg.army_ids = [];
+        scheduleProfileSave();
+        renderGoiManTab(root);
+      };
+    }
+    root.querySelectorAll("[data-gm-tribe]").forEach((cb) => {
+      cb.onchange = () => bindSel({ save: true, isBlur: true });
+    });
+    root.querySelectorAll("[data-gm-army]").forEach((cb) => {
+      cb.onchange = () => {
+        const liveCfg = getSelBase();
+        if (!liveCfg) return;
+        liveCfg.army_ids = toggleArmyIdInOrder(liveCfg.army_ids, cb.dataset.gmArmy, cb.checked);
+        bindSel({ save: true, isBlur: true });
+        renderGoiManTab(root);
+      };
+    });
+    root.querySelectorAll(".gm-army-up, .gm-army-down").forEach((btn) => {
+      btn.onclick = () => {
+        const liveCfg = getSelBase();
+        if (!liveCfg) return;
+        const delta = btn.classList.contains("gm-army-up") ? -1 : 1;
+        bindSel({ save: false, isBlur: true });
+        liveCfg.army_ids = moveArmyIdInOrder(liveCfg.army_ids, btn.dataset.aid, delta);
+        updateBaseRowSummary(selId, liveCfg);
+        scheduleProfileSave();
+        renderGoiManTab(root);
+      };
+    });
+  }
+
+  updateRunningButtonsOnly();
+  loadLogsInto("log-goiman", "goiman");
 }
 
 // ---------------------------------------------------------------------------
@@ -4594,6 +5345,7 @@ function applyLogEvent(entry) {
   }
   if (ch === "thaophat" && $("log-thaophat")) appendLogEntryToBox("log-thaophat", entry);
   if (ch === "binhman" && $("log-binhman")) appendLogEntryToBox("log-binhman", entry);
+  if (ch === "goiman" && $("log-goiman")) appendLogEntryToBox("log-goiman", entry);
   if (ch === "battle" && $("log-battle")) appendLogEntryToBox("log-battle", entry);
   if (ch === "arena" && $("log-arena")) appendLogEntryToBox("log-arena", entry);
 }
@@ -4614,6 +5366,7 @@ function applyLogsClearedEvent(channel = "") {
   }
   if (!channel || channel === "thaophat") clearBox("log-thaophat");
   if (!channel || channel === "binhman") clearBox("log-binhman");
+  if (!channel || channel === "goiman") clearBox("log-goiman");
   if (!channel || channel === "battle") clearBox("log-battle");
   if (!channel || channel === "arena") clearBox("log-arena");
 }
@@ -4623,6 +5376,7 @@ function reloadVisibleLogs() {
   if ($("log-box-main")) loadLogsInto("log-box-main", state.logChannel);
   if ($("log-thaophat")) loadLogsInto("log-thaophat", "thaophat");
   if ($("log-binhman")) loadLogsInto("log-binhman", "binhman");
+  if ($("log-goiman")) loadLogsInto("log-goiman", "goiman");
   if ($("log-battle")) loadLogsInto("log-battle", "battle");
   if ($("log-arena")) loadLogsInto("log-arena", "arena");
 }
@@ -4652,6 +5406,7 @@ function renderActiveTab() {
   else if (state.activeTab === "craft") renderCraftTab(root);
   else if (state.activeTab === "thaophat") renderThaoPhatTab(root);
   else if (state.activeTab === "binhman") renderBinhManTab(root);
+  else if (state.activeTab === "goiman") renderGoiManTab(root);
   else if (state.activeTab === "battle") renderBattleTab(root);
   else if (state.activeTab === "arena") renderArenaTab(root);
   else renderLogsTab(root);
@@ -5019,6 +5774,17 @@ function bindEvents() {
           state._bmLoading = false;
         });
       }
+      if (
+        state.activeTab === "goiman" &&
+        currentAccount()?.logged_in &&
+        !currentAccount()?.session_expired &&
+        !state._gmLoading
+      ) {
+        state._gmLoading = true;
+        refreshGoiManData($("tab-content")).finally(() => {
+          state._gmLoading = false;
+        });
+      }
     };
   });
 }
@@ -5118,7 +5884,7 @@ async function handleWsEvent(msg) {
       state.pendingSelfProfileUpdates = 0;
       state.pendingSelfProfileExpiresAt = 0;
       const incomingProfile =
-        payload && typeof payload.profile === "object" && !payload.building && !payload.binh_man
+        payload && typeof payload.profile === "object" && !payload.building && !payload.binh_man && !payload.goi_man
           ? payload.profile
           : payload;
       if (!incomingProfile || typeof incomingProfile !== "object") return;
@@ -5252,6 +6018,7 @@ async function bootstrapDashboard() {
         if (state.activeTab === "logs") await loadLogsInto("log-box-main", state.logChannel);
         if (state.activeTab === "thaophat") await loadLogsInto("log-thaophat", "thaophat");
         if (state.activeTab === "binhman") await loadLogsInto("log-binhman", "binhman");
+        if (state.activeTab === "goiman") await loadLogsInto("log-goiman", "goiman");
         if (state.activeTab === "battle") {
           if (!cur?.session_expired) await refreshBattleLive();
           await loadLogsInto("log-battle", "battle");

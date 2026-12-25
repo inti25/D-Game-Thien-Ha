@@ -564,6 +564,36 @@ class DThienHaGateway:
         """Đọc chi tiết 1 ô sector 32×32 trên Sơn Hà Đồ (`GET /api/map/settlements/{cx}/{cy}`)."""
         return self._request(f"map/settlements/{int(cx)}/{int(cy)}", city_id=city_id)
 
+    def quote_man_camp_move(
+        self,
+        site_id: str,
+        x: int,
+        y: int,
+        *,
+        city_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Kiểm tra tính hợp lệ ô đích khi kéo Trại Man bằng Man tộc lệnh (`GET /api/map/man-camps/move`)."""
+        encoded = quote(str(site_id), safe="")
+        return self._request(f"map/man-camps/move?site={encoded}&x={int(x)}&y={int(y)}", city_id=city_id)
+
+    def move_man_camp(
+        self,
+        site_id: str,
+        x: int,
+        y: int,
+        *,
+        city_id: Optional[str] = None,
+        command: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Thực thi kéo Trại Man bằng Man tộc lệnh (`POST /api/map/man-camps/move`)."""
+        body: dict[str, Any] = {
+            "site": str(site_id),
+            "x": int(x),
+            "y": int(y),
+            "command": command or str(uuid.uuid4()),
+        }
+        return self._request("map/man-camps/move", payload=body, city_id=city_id)
+
     def quote_outpost_move(
         self,
         camp_id: str,

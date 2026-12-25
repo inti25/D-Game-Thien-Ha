@@ -388,6 +388,7 @@ TASK_LABELS: dict[str, str] = {
     "craft": "Quân giới",
     "thaophat": "Thảo phạt",
     "binhman": "Bình Man",
+    "goiman": "Gọi Man",
     "battle": "Chiến trường",
     "arena": "Lôi đài",
     "welfare": "Phúc lợi",
@@ -410,6 +411,7 @@ LOG_CHANNEL_LABELS: dict[str, str] = {
     "craft": "Quân giới",
     "thaophat": "Thảo phạt",
     "binhman": "Bình Man",
+    "goiman": "Gọi Man",
     "battle": "Chiến trường",
     "arena": "Lôi đài",
     "welfare": "Phúc lợi",
@@ -974,6 +976,61 @@ FESTIVAL_MAN_ORDER: tuple[str, ...] = tuple(
     k for k, v in MAN_CATALOG.items() if v.get("kind") == "festival"
 )
 FESTIVAL_MAN_IDS: frozenset[str] = frozenset(FESTIVAL_MAN_ORDER)
+
+# Man tộc lệnh (khớp `MAN_TOKENS` trong man-rules.js của play.dgamethienha.xyz)
+DEFAULT_GOI_MAN_NEAR_RADIUS = 6
+MIN_GOI_MAN_NEAR_RADIUS = 1
+MAX_GOI_MAN_NEAR_RADIUS = 20
+MAX_GOI_MAN_QUOTE_CANDIDATES = 12
+
+MAN_TOKEN_ORDER: tuple[str, ...] = ("basic", "medium", "advanced")
+MAN_TOKENS: dict[str, dict[str, Any]] = {
+    "basic": {
+        "id": "man-token:basic",
+        "tier": "basic",
+        "label": "Man tộc lệnh sơ cấp",
+        "short_label": "Sơ cấp",
+        "price": 22,
+    },
+    "medium": {
+        "id": "man-token:medium",
+        "tier": "medium",
+        "label": "Man tộc lệnh trung cấp",
+        "short_label": "Trung cấp",
+        "price": 44,
+    },
+    "advanced": {
+        "id": "man-token:advanced",
+        "tier": "advanced",
+        "label": "Man tộc lệnh cao cấp",
+        "short_label": "Cao cấp",
+        "price": 66,
+    },
+}
+
+
+def man_token_for_camp(camp_id: str) -> Optional[dict[str, Any]]:
+    """Trả thông tin bậc Man tộc lệnh tương ứng loại Trại Man / Quân hội."""
+    spec = MAN_CATALOG.get(str(camp_id or "").strip())
+    if not spec:
+        return None
+    tier = str(spec.get("token_tier") or "").strip()
+    return MAN_TOKENS.get(tier)
+
+
+def read_man_token_stock(state: Optional[dict[str, Any]]) -> dict[str, int]:
+    """Đọc tồn kho 3 bậc Man tộc lệnh từ `state.services.bagStock`."""
+    bag = ((state or {}).get("services") or {}).get("bagStock")
+    if not isinstance(bag, dict):
+        bag = {}
+    stock: dict[str, int] = {}
+    for tier in MAN_TOKEN_ORDER:
+        item_id = str(MAN_TOKENS[tier]["id"])
+        try:
+            stock[tier] = max(0, int(bag.get(item_id) or 0))
+        except (TypeError, ValueError):
+            stock[tier] = 0
+    return stock
 
 
 def is_festival_man(camp_id: str) -> bool:

@@ -74,6 +74,7 @@ from .catalog import (
     CAMPAIGN_LABELS,
     CIVIC_AID_LABELS,
     DEFAULT_BASE_URL,
+    DEFAULT_GOI_MAN_NEAR_RADIUS,
     FORMATIONS,
     GEAR_CATALOG,
     GEAR_ORDER,
@@ -81,8 +82,13 @@ from .catalog import (
     MAN_CATALOG,
     MAN_LABELS,
     MAN_ORDER,
+    MAN_TOKENS,
+    MAN_TOKEN_ORDER,
     MAX_CAMPAIGN_ARMIES,
+    MAX_GOI_MAN_NEAR_RADIUS,
+    MIN_GOI_MAN_NEAR_RADIUS,
     REFILL_MODES,
+    read_man_token_stock,
     SHARED_TROOP_ORDER,
     SPEED_BUILD_MODES,
     STAGE_MODES,
@@ -124,6 +130,7 @@ from .profile import (
     merge_binh_man_bases,
     merge_city_building_plans,
     merge_city_craft_plans,
+    merge_goi_man_bases,
     merge_research_plans,
     normalize_shared_targets,
 )
@@ -131,10 +138,16 @@ from .session_store import SessionCookieStore
 from .task_state_store import TaskStateStore
 from .tasks.binh_man import (
     BinhManTask,
+    FestivalQuotaTracker,
+    ManMapScanner,
     TargetLockRegistry,
     claim_ready_man_emblems,
     scan_man_sites_for_base,
     summarize_festival_status,
+)
+from .tasks.goi_man import (
+    GoiManTask,
+    scan_goi_man_sites_for_base,
 )
 from .tasks.building import BuildingTask
 from .tasks.craft import (
@@ -149,7 +162,7 @@ from .tasks.thao_phat import ThaoPhatTask
 from .tasks.welfare import WelfareTask
 from .tasks.base import is_army_combat_ready, now_ms_from_state
 
-TASK_IDS = ("building", "research", "craft", "thaophat", "binhman", "battle", "arena", "welfare")
+TASK_IDS = ("building", "research", "craft", "thaophat", "binhman", "goiman", "battle", "arena", "welfare")
 RESUMABLE_TASK_IDS = tuple(tid for tid in TASK_IDS if tid != "welfare")
 _VN_TZ = timezone(timedelta(hours=7))
 _PROACTIVE_RENEW_COOLDOWN_S = 600.0
@@ -199,12 +212,16 @@ class AccountSession:
         cookie_store: Optional[SessionCookieStore] = None,
         task_state_store: Optional[TaskStateStore] = None,
         event_cb: Optional[Callable[[str, str, dict[str, Any]], None]] = None,
+        caller_lookup_cb: Optional[Callable[[str, str], tuple[Optional[DThienHaGateway], str, str]]] = None,
+        helper_candidates_cb: Optional[Callable[[str, str], list[dict[str, Any]]]] = None,
     ):
         self.entry = entry
         self.base_dir = base_dir
         self.cookie_store = cookie_store
         self.task_state_store = task_state_store
         self._event_cb = event_cb
+        self._caller_lookup_cb = caller_lookup_cb
+        self._helper_candidates_cb = helper_candidates_cb
         self.key = entry.canonical_key
         self.logger = setup_logger(
             f"dthienha.acc.{safe_filename_part(self.key)}",
@@ -243,7 +260,19 @@ class AccountSession:
         self._keepalive_thread: Optional[threading.Thread] = None
         self.order_guard = OrderGuard()
         self.man_locks = TargetLockRegistry()
+        self._man_scanner: Optional[ManMapScanner] = None
+        self._festival_tracker: Optional[FestivalQuotaTracker] = None
         self.engine = AutomationEngine(log_cb=self._on_task_log, status_cb=self._on_task_status)
+
+    def _shared_man_helpers(self) -> tuple[ManMapScanner, FestivalQuotaTracker]:
+        """Trả cặp (ManMapScanner, FestivalQuotaTracker) dùng chung giữa Bình Man và Gọi Man."""
+        if self.gateway is None:
+            raise GatewayError("Chưa khởi tạo gateway.")
+        if self._man_scanner is None or self._man_scanner.gateway is not self.gateway:
+            self._man_scanner = ManMapScanner(self.gateway)
+        if self._festival_tracker is None or self._festival_tracker.gateway is not self.gateway:
+            self._festival_tracker = FestivalQuotaTracker(self.gateway)
+        return self._man_scanner, self._festival_tracker
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         cb = self._event_cb
@@ -829,6 +858,7 @@ class AccountSession:
         self.engine.update_interval("craft", self.profile.craft.interval_seconds)
         self.engine.update_interval("thaophat", self.profile.thao_phat.interval_seconds)
         self.engine.update_interval("binhman", self.profile.binh_man.interval_seconds)
+        self.engine.update_interval("goiman", self.profile.goi_man.interval_seconds)
         self.engine.update_interval("battle", self.profile.battle.interval_seconds)
         self.engine.update_interval("arena", self.profile.arena.interval_seconds)
         self.engine.update_interval("welfare", max(10.0, float(self.profile.welfare.interval_seconds or 15.0)))
@@ -1358,16 +1388,45 @@ class AccountSession:
             bm = self.profile.binh_man
             if not any(cfg.enabled for cfg in bm.bases.values()):
                 raise ValueError("Chưa có căn cứ Bình Man nào được bật.")
+            scanner, festival_tracker = self._shared_man_helpers()
             task_bm = BinhManTask(
                 self.gateway,
                 lambda: self.profile.binh_man,
                 lambda: BattleTacticsConfig.from_profile(self.profile.battle),
                 order_guard=self.order_guard,
                 locks=self.man_locks,
+                scanner=scanner,
+                festival_tracker=festival_tracker,
                 notify=lambda m: self._append_log("binhman", m),
             )
             ok = self.engine.start("binhman", task_bm, interval=bm.interval_seconds)
             return self._finish_start_task("binhman", ok)
+
+        if task_id == "goiman":
+            gm = self.profile.goi_man
+            if not any(cfg.enabled for cfg in gm.bases.values()):
+                raise ValueError("Chưa có căn cứ Gọi Man nào được bật.")
+            if gm.caller_enabled:
+                ck = str(gm.caller_account_key or "").strip()
+                if not ck:
+                    raise ValueError("Đã bật Tài khoản Gọi hộ nhưng chưa chọn tài khoản.")
+                if ck == self.key:
+                    raise ValueError("Tài khoản Gọi hộ phải khác tài khoản chính.")
+            scanner, festival_tracker = self._shared_man_helpers()
+            task_gm = GoiManTask(
+                self.gateway,
+                lambda: self.profile.goi_man,
+                lambda: BattleTacticsConfig.from_profile(self.profile.battle),
+                binh_man_profile_getter=lambda: self.profile.binh_man,
+                caller_resolver=self._resolve_helper_caller,
+                order_guard=self.order_guard,
+                locks=self.man_locks,
+                scanner=scanner,
+                festival_tracker=festival_tracker,
+                notify=lambda m: self._append_log("goiman", m),
+            )
+            ok = self.engine.start("goiman", task_gm, interval=gm.interval_seconds)
+            return self._finish_start_task("goiman", ok)
 
         if task_id == "battle":
             task_bt = BattleMonitorTask(
@@ -1461,8 +1520,139 @@ class AccountSession:
             if aid in bcfg.squad_targets:
                 bcfg.squad_targets.pop(aid, None)
                 changed = True
+        for gcfg in self.profile.goi_man.bases.values():
+            if aid in gcfg.army_ids:
+                gcfg.army_ids = [x for x in gcfg.army_ids if x != aid]
+                changed = True
+            if aid in gcfg.squad_targets:
+                gcfg.squad_targets.pop(aid, None)
+                changed = True
         if changed:
             self.save_profile()
+
+    def _resolve_helper_caller(self, caller_key: str) -> tuple[Optional[DThienHaGateway], str, str]:
+        ck = str(caller_key or "").strip()
+        if not ck:
+            return None, "", "Chưa chọn Tài khoản Gọi hộ."
+        if ck == self.key:
+            return None, ck, "Tài khoản Gọi hộ phải khác tài khoản chính."
+        if self._caller_lookup_cb is None:
+            return None, ck, "Chưa hỗ trợ tra cứu phiên tài khoản khác."
+        return self._caller_lookup_cb(self.entry.server_id, ck)
+
+    def _list_helper_candidates(self) -> list[dict[str, Any]]:
+        if self._helper_candidates_cb is None:
+            return []
+        return self._helper_candidates_cb(self.key, self.entry.server_id)
+
+    def sync_goi_man_bases(self) -> dict[str, Any]:
+        """Đồng bộ bảo toàn danh sách Căn cứ Gọi Man (Thành trì + Doanh trại) từ máy chủ."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi đồng bộ căn cứ Gọi Man.")
+        state = self.fetch_state(full_sync=True)
+        live_cities = DThienHaGateway.list_cities(state)
+        live_outposts = list(((state.get("outposts") or {}).get("items")) or [])
+        self.profile.goi_man.bases = merge_goi_man_bases(
+            self.profile.goi_man.bases, live_cities, live_outposts
+        )
+        self.save_profile()
+        return self.inspect_goi_man()
+
+    def inspect_goi_man(self) -> dict[str, Any]:
+        """Đọc cấu hình & dữ liệu sống của Gọi Man (Thành, Doanh trại, đội quân, tồn kho lệnh, gọi hộ)."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi xem Gọi Man.")
+        bm_data = self.inspect_binh_man()
+        state = self.last_state or self.fetch_state(full_sync=False)
+        token_stock = read_man_token_stock(state)
+        caller_token_stock: Optional[dict[str, int]] = None
+        caller_status = ""
+        gm = self.profile.goi_man
+        if gm.caller_enabled and gm.caller_account_key:
+            c_gw, c_lbl, c_err = self._resolve_helper_caller(gm.caller_account_key)
+            if c_gw is not None and not c_err:
+                try:
+                    c_state = c_gw.get_state()
+                    caller_token_stock = read_man_token_stock(c_state)
+                    caller_status = f"Sẵn sàng ({c_lbl})"
+                except SessionExpiredError:
+                    caller_status = f"Hết phiên ({c_lbl})"
+                except GatewayError as exc:
+                    caller_status = f"Lỗi đọc túi đồ: {exc}"
+            else:
+                caller_status = c_err or "Không khả dụng"
+        return {
+            "goi_man": gm.to_dict(),
+            "cities": bm_data["cities"],
+            "outposts": bm_data["outposts"],
+            "armies_by_city": bm_data["armies_by_city"],
+            "man_collection": bm_data["man_collection"],
+            "festival": bm_data["festival"],
+            "token_stock": token_stock,
+            "caller_token_stock": caller_token_stock,
+            "caller_status": caller_status,
+            "helper_candidates": self._list_helper_candidates(),
+            "task_status": self.engine.get_status("goiman"),
+            "task_running": self.engine.is_running("goiman"),
+        }
+
+    def scan_goi_man_targets(self, base_id: str) -> dict[str, Any]:
+        """Quét thử mục tiêu sẵn có quanh `near_radius`, đếm nguồn toàn bản đồ & tồn kho lệnh."""
+        if not self.logged_in or self.gateway is None:
+            raise GatewayError("Cần đăng nhập trước khi quét Gọi Man.")
+        bid = str(base_id or "").strip()
+        cfg = self.profile.goi_man.bases.get(bid)
+        if cfg is None:
+            raise ValueError(f"Không tìm thấy căn cứ Gọi Man: {bid}")
+        state = self.fetch_state(full_sync=False)
+        gm = self.profile.goi_man
+        c_gw: Optional[DThienHaGateway] = None
+        c_label = ""
+        caller_status = ""
+        if gm.caller_enabled and gm.caller_account_key:
+            resolved_gw, resolved_lbl, resolved_err = self._resolve_helper_caller(gm.caller_account_key)
+            if resolved_gw is not None and not resolved_err:
+                c_gw = resolved_gw
+                c_label = resolved_lbl
+                caller_status = f"Sẵn sàng ({resolved_lbl})"
+            else:
+                caller_status = resolved_err or "Không khả dụng"
+        scanner, _festival_tracker = self._shared_man_helpers()
+        try:
+            res = scan_goi_man_sites_for_base(
+                self.gateway,
+                cfg.base_id,
+                cfg.base_kind,
+                cfg.from_city_id,
+                cfg.near_radius,
+                cfg.man_types,
+                scanner=scanner,
+                state=state,
+                army_ids=cfg.army_ids,
+                caller_gateway=c_gw,
+                caller_label=c_label,
+            )
+        except SessionExpiredError:
+            if c_gw is None:
+                raise
+            # Lỗi hết phiên đến từ helper gateway khi đọc túi đồ -> thử lại không kèm helper để báo rõ
+            res = scan_goi_man_sites_for_base(
+                self.gateway,
+                cfg.base_id,
+                cfg.base_kind,
+                cfg.from_city_id,
+                cfg.near_radius,
+                cfg.man_types,
+                scanner=scanner,
+                state=state,
+                army_ids=cfg.army_ids,
+            )
+            res["caller_error"] = f"Phiên Tài khoản Gọi hộ '{c_label}' đã hết hạn."
+            caller_status = f"Hết phiên ({c_label})"
+        res["base_id"] = bid
+        res["helper_candidates"] = self._list_helper_candidates()
+        res["caller_status"] = caller_status
+        return res
 
     def sync_binh_man_bases(self) -> dict[str, Any]:
         """Đồng bộ bảo toàn danh sách Căn cứ Bình Man (Thành trì + Doanh trại) từ máy chủ."""
@@ -2258,7 +2448,47 @@ class WorkspaceManager:
                 cookie_store=self.cookie_store,
                 task_state_store=self.task_state_store,
                 event_cb=self._broadcast,
+                caller_lookup_cb=self.resolve_helper_gateway,
+                helper_candidates_cb=self.list_helper_candidates,
             )
+
+    def resolve_helper_gateway(
+        self,
+        server_id: str,
+        caller_key: str,
+    ) -> tuple[Optional[DThienHaGateway], str, str]:
+        with self._lock:
+            sess = self.sessions.get(str(caller_key or "").strip())
+        if sess is None:
+            return None, caller_key, "Không tìm thấy hồ sơ tài khoản."
+        if sess.entry.server_id.strip().upper() != str(server_id or "").strip().upper():
+            return None, sess.key, f"Khác máy chủ ({sess.entry.server_id} ≠ {server_id})."
+        if not sess.logged_in or sess.gateway is None:
+            return None, sess.key, "Tài khoản chưa đăng nhập."
+        if sess.session_expired:
+            return None, sess.key, "Phiên đã hết hạn."
+        return sess.gateway, sess.key, ""
+
+    def list_helper_candidates(self, exclude_key: str, server_id: str) -> list[dict[str, Any]]:
+        srv_up = str(server_id or "").strip().upper()
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            sessions = list(self.sessions.values())
+        for sess in sessions:
+            if sess.key == exclude_key:
+                continue
+            if sess.entry.server_id.strip().upper() != srv_up:
+                continue
+            out.append(
+                {
+                    "key": sess.key,
+                    "username": sess.entry.username,
+                    "server_id": sess.entry.server_id,
+                    "logged_in": bool(sess.logged_in and not sess.session_expired),
+                    "session_expired": bool(sess.session_expired),
+                }
+            )
+        return out
 
     def subscribe(self, listener: Callable[[str, str, dict[str, Any]], None]) -> None:
         with self._lock:
@@ -2335,6 +2565,8 @@ class WorkspaceManager:
                     cookie_store=self.cookie_store,
                     task_state_store=self.task_state_store,
                     event_cb=self._broadcast,
+                    caller_lookup_cb=self.resolve_helper_gateway,
+                    helper_candidates_cb=self.list_helper_candidates,
                 )
                 self.sessions[key] = sess
             self.registry.accounts[key] = entry
@@ -2589,6 +2821,11 @@ class WorkspaceManager:
             "man_tribes": MAN_CATALOG,
             "man_labels": MAN_LABELS,
             "man_order": list(MAN_ORDER),
+            "man_tokens": MAN_TOKENS,
+            "man_token_order": list(MAN_TOKEN_ORDER),
+            "goi_man_default_near_radius": DEFAULT_GOI_MAN_NEAR_RADIUS,
+            "goi_man_min_near_radius": MIN_GOI_MAN_NEAR_RADIUS,
+            "goi_man_max_near_radius": MAX_GOI_MAN_NEAR_RADIUS,
             "stage_modes": STAGE_MODES,
             "formations": FORMATIONS,
             "tactics": TACTICS,

@@ -174,6 +174,10 @@ class BinhManScanRequest(BaseModel):
     base_id: str
 
 
+class GoiManScanRequest(BaseModel):
+    base_id: str
+
+
 class ManualCraftRequest(BaseModel):
     gear_id: str
     quantity: int
@@ -802,6 +806,32 @@ def create_app(
         sess = _require_session(key)
         try:
             return sess.manual_claim_man_emblems()
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.get("/api/accounts/{key}/goiman", dependencies=[Depends(require_admin)])
+    def get_goiman(key: str) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.inspect_goi_man()
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/sync/goiman", dependencies=[Depends(require_admin)])
+    def sync_goiman(key: str) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.sync_goi_man_bases()
+        except GatewayError as exc:
+            raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/{key}/goiman/scan", dependencies=[Depends(require_admin)])
+    def scan_goiman(key: str, req: GoiManScanRequest) -> dict[str, Any]:
+        sess = _require_session(key)
+        try:
+            return sess.scan_goi_man_targets(req.base_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except GatewayError as exc:
             raise HTTPException(status_code=exc.status or 400, detail=str(exc)) from exc
 

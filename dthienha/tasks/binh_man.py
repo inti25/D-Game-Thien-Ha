@@ -160,9 +160,24 @@ class TargetLockRegistry:
             existing = self._locks.get(sid)
             return existing is not None and existing[0] != owner
 
+    def is_locked_with_prefix(self, site_id: str, prefix: str) -> bool:
+        sid = str(site_id or "").strip()
+        if not sid or not prefix:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._prune_unlocked(now)
+            existing = self._locks.get(sid)
+            return existing is not None and existing[0].startswith(prefix)
+
     def clear(self) -> None:
         with self._lock:
             self._locks.clear()
+
+    def clear_where(self, predicate: Callable[[str], bool]) -> None:
+        with self._lock:
+            for sid in [k for k, (owner, _exp) in self._locks.items() if predicate(owner)]:
+                del self._locks[sid]
 
 
 @dataclass(frozen=True)
@@ -354,12 +369,104 @@ class ManMapScanner:
         self.overview_ttl_s = max(1.0, float(overview_ttl_s))
         self._clock = clock_fn
         self._overview_patrols: list[tuple[int, int, int]] = []
+        self._overview_occupied: set[tuple[int, int]] = set()
         self._overview_at: float = -1.0
         self._sector_cache: dict[tuple[int, int], tuple[float, list[dict[str, Any]]]] = {}
 
     def invalidate(self) -> None:
         self._overview_at = -1.0
+        self._overview_occupied.clear()
         self._sector_cache.clear()
+
+    def get_occupied_coords(self, *, force_refresh: bool = False) -> set[tuple[int, int]]:
+        """Tập tọa độ (x, y) đang có công trình/thành/trại từ overview để lọc sơ ô đích."""
+        self._get_patrols(force_refresh=force_refresh)
+        return set(self._overview_occupied)
+
+    @staticmethod
+    def _extract_occupied_coords(data: dict[str, Any]) -> set[tuple[int, int]]:
+        occupied: set[tuple[int, int]] = set()
+        for entry in data.get("patrols") or []:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                try:
+                    occupied.add((int(entry[0]), int(entry[1])))
+                except (TypeError, ValueError):
+                    continue
+        for s in data.get("settlements") or []:
+            if isinstance(s, dict):
+                try:
+                    occupied.add((int(s["x"]), int(s["y"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            elif isinstance(s, (list, tuple)) and len(s) >= 2:
+                try:
+                    occupied.add((int(s[0]), int(s[1])))
+                except (TypeError, ValueError):
+                    continue
+        return occupied
+
+    def count_patrols_by_type(
+        self,
+        man_types: list[str],
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, int]:
+        """Đếm số mục tiêu đang xuất hiện trên toàn Sơn Hà Đồ theo từng loại."""
+        allowed = {str(t) for t in (man_types or []) if str(t) in MAN_CATALOG}
+        counts = {t: 0 for t in allowed}
+        if not allowed:
+            return counts
+        for _x, _y, lv in self._get_patrols(force_refresh=force_refresh):
+            camp_id = MAN_LEVEL_TO_ID.get(lv)
+            if camp_id and camp_id in counts:
+                counts[camp_id] += 1
+        return counts
+
+    def find_pullable_site(
+        self,
+        origin_x: int,
+        origin_y: int,
+        man_type: str,
+        *,
+        owner_base_id: str = "",
+        exclude_peers: Optional[list[ManPeer]] = None,
+        locks: Optional[TargetLockRegistry] = None,
+        force_refresh: bool = False,
+    ) -> Optional[ManSite]:
+        """Tìm 1 mục tiêu chưa giao chiến trên toàn bản đồ 512×512 để kéo bằng Man tộc lệnh.
+
+        Ưu tiên mục tiêu nằm ngoài bán kính các Căn cứ Bình Man đang bật (`exclude_peers`),
+        chỉ quay sang bãi trong vùng khi bên ngoài không còn mục tiêu khả dụng.
+        """
+        camp_id = str(man_type or "").strip()
+        if camp_id not in MAN_CATALOG:
+            return None
+        patrols = self._get_patrols(force_refresh=force_refresh)
+        outside: list[tuple[float, int, int, int]] = []
+        inside: list[tuple[float, int, int, int]] = []
+        for x, y, lv in patrols:
+            if MAN_LEVEL_TO_ID.get(lv) != camp_id:
+                continue
+            dist = math.hypot(x - origin_x, y - origin_y)
+            in_peer = False
+            if exclude_peers:
+                for peer in exclude_peers:
+                    if camp_id in peer.man_types and math.hypot(x - peer.x, y - peer.y) <= peer.radius + 1e-6:
+                        in_peer = True
+                        break
+            bucket = inside if in_peer else outside
+            bucket.append((dist, x, y, lv))
+        outside.sort(key=lambda item: (item[0], item[1], item[2]))
+        inside.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        for _dist, x, y, lv in outside + inside:
+            site = self._resolve_site(x, y, camp_id, lv, origin_x, origin_y, force_refresh=force_refresh)
+            if site is None or site.fighting:
+                continue
+            if locks is not None and locks.is_locked_by_other(site.site_id, owner_base_id):
+                continue
+            return site
+        return None
 
     def _get_patrols(self, *, force_refresh: bool = False) -> list[tuple[int, int, int]]:
         now = self._clock()
@@ -376,6 +483,7 @@ class ManMapScanner:
                 if lv in MAN_LEVEL_TO_ID:
                     parsed.append((x, y, lv))
         self._overview_patrols = parsed
+        self._overview_occupied = self._extract_occupied_coords(data)
         self._overview_at = now
         return parsed
 
@@ -1160,7 +1268,7 @@ class BinhManTask:
         self._invalidated_festival_cmds.clear()
         self._festival_blocked_logged.clear()
         self.runs_completed.clear()
-        self.locks.clear()
+        self.locks.clear_where(lambda owner: not owner.startswith("goiman:"))
         self.scanner.invalidate()
         self.festival_tracker.reset()
         self._next_wait_s = None
@@ -1223,6 +1331,8 @@ class BinhManTask:
             from_camp = str(battle_obj.get("fromCamp") or "")
             run_base_id = from_camp or str(run.get("owner") or "")
             site_id = str((battle_obj.get("targetSite") or {}).get("id") or "")
+            if cmd not in self._active_runs_by_cmd and site_id and self.locks.is_locked_with_prefix(site_id, "goiman:"):
+                continue
             if cmd:
                 prev = self._active_runs_by_cmd.get(cmd)
                 self._active_runs_by_cmd[cmd] = TrackedManRun(
@@ -1711,6 +1821,23 @@ class BinhManTask:
                 return "waiting_wounded"
 
         eff_army_ids = [str(a["id"]) for a in selected]
+        # Thứ tự bắt buộc: San đều quân -> Bù lính -> Luyện sĩ khí
+        if cfg.auto_balance:
+            bal_res = balance_selected_squads(
+                self.gateway,
+                bid,
+                state,
+                eff_army_ids,
+                notify=lambda m: self.notify(f"[{label}] {m}"),
+            )
+            if bal_res["transfers"]:
+                self._update_wait(3.0)
+                return "balanced"
+            if bal_res["waiting_training_dues"]:
+                rem_s = max(2.0, (min(bal_res["waiting_training_dues"]) - now_ms) / 1000.0)
+                self._update_wait(min(rem_s + 1.0, 60.0))
+                return "waiting_balance"
+
         if cfg.auto_refill:
             refill_res = refill_selected_squads(
                 self.gateway,
@@ -1732,22 +1859,6 @@ class BinhManTask:
                 dues = refill_res["waiting_training_dues"]
                 self._update_wait(min(max(2.0, (min(dues) - now_ms) / 1000.0) + 1.0, 60.0) if dues else 20.0)
                 return "waiting_refill"
-
-        if cfg.auto_balance:
-            bal_res = balance_selected_squads(
-                self.gateway,
-                bid,
-                state,
-                eff_army_ids,
-                notify=lambda m: self.notify(f"[{label}] {m}"),
-            )
-            if bal_res["transfers"]:
-                self._update_wait(3.0)
-                return "balanced"
-            if bal_res["waiting_training_dues"]:
-                rem_s = max(2.0, (min(bal_res["waiting_training_dues"]) - now_ms) / 1000.0)
-                self._update_wait(min(rem_s + 1.0, 60.0))
-                return "waiting_balance"
 
         started_training = self._train_morale_in_city(bid, state, selected, cfg)
         if started_training:
@@ -1906,6 +2017,24 @@ class BinhManTask:
                 selected_ids = [aid for aid in selected_ids if aid not in wounded_army_ids]
 
             if at_home_ids:
+                # Thứ tự bắt buộc: San đều quân -> Bù lính -> Luyện sĩ khí
+                if cfg.auto_balance and len(at_home_ids) > 1:
+                    bal_res = balance_selected_squads(
+                        self.gateway,
+                        from_city,
+                        city_state,
+                        at_home_ids,
+                        notify=lambda m: self.notify(f"[{label}/Thành] {m}"),
+                    )
+                    if bal_res["transfers"]:
+                        self._update_wait(3.0)
+                        return "balanced"
+                    if bal_res["waiting_training_dues"]:
+                        city_now_ms = now_ms_from_state(city_state)
+                        rem_s = max(2.0, (min(bal_res["waiting_training_dues"]) - city_now_ms) / 1000.0)
+                        self._update_wait(min(rem_s + 1.0, 60.0))
+                        return "waiting_balance"
+
                 if cfg.auto_refill:
                     refill_res = refill_selected_squads(
                         self.gateway,
@@ -1925,20 +2054,9 @@ class BinhManTask:
                         return "refilled"
                     if not refill_res["complete"] and not cfg.allow_partial_refill:
                         dues = refill_res["waiting_training_dues"]
-                        self._update_wait(min(max(2.0, (min(dues) - now_ms) / 1000.0) + 1.0, 60.0) if dues else 20.0)
+                        city_now_ms = now_ms_from_state(city_state)
+                        self._update_wait(min(max(2.0, (min(dues) - city_now_ms) / 1000.0) + 1.0, 60.0) if dues else 20.0)
                         return "waiting_refill"
-
-                if cfg.auto_balance and len(at_home_ids) > 1:
-                    bal_res = balance_selected_squads(
-                        self.gateway,
-                        from_city,
-                        city_state,
-                        at_home_ids,
-                        notify=lambda m: self.notify(f"[{label}/Thành] {m}"),
-                    )
-                    if bal_res["transfers"]:
-                        self._update_wait(3.0)
-                        return "balanced"
 
                 dispatched = False
                 for aid in at_home_ids:

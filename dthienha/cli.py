@@ -30,10 +30,13 @@ from .catalog import (
     BUILDING_LABELS,
     CAMPAIGN_CATALOG,
     DEFAULT_BASE_URL,
+    DEFAULT_GOI_MAN_NEAR_RADIUS,
     GEAR_CATALOG,
     MAN_CATALOG,
     MAN_ORDER,
     MAX_CAMPAIGN_ARMIES,
+    MAX_GOI_MAN_NEAR_RADIUS,
+    MIN_GOI_MAN_NEAR_RADIUS,
     TARGET_MODES,
     TECH_LABELS,
     TROOP_KINDS,
@@ -61,14 +64,17 @@ from .profile import (
     BuildingCityConfig,
     BuildingPlan,
     CraftPlan,
+    GoiManBaseConfig,
     ProfileStore,
     TechPlan,
     merge_binh_man_bases,
+    merge_goi_man_bases,
     normalize_shared_targets,
 )
 from .session_store import SessionCookieStore
 from .tasks.base import format_duration_s
 from .tasks.binh_man import BinhManTask, scan_man_sites_for_base
+from .tasks.goi_man import GoiManTask, scan_goi_man_sites_for_base
 from .tasks.building import BuildingTask
 from .tasks.craft import (
     CraftTask,
@@ -960,6 +966,144 @@ def _cmd_binh_man(args: argparse.Namespace) -> int:
     return _run_loop(engine, "Bình Man")
 
 
+def _resolve_cli_helper_caller(caller_key: str, server_id: str, cfg: dict) -> tuple[Optional[DThienHaGateway], str, str]:
+    """Khởi tạo gateway Tài khoản Gọi hộ từ Kho Phiên cục bộ (không hỏi mật khẩu)."""
+    ck = str(caller_key or "").strip()
+    if not ck:
+        return None, "", "Chưa chọn Tài khoản Gọi hộ."
+    reg = AccountRegistryStore().load()
+    entry = reg.accounts.get(ck)
+    if entry is None:
+        return None, ck, "Không tìm thấy hồ sơ tài khoản gọi hộ."
+    if entry.server_id.strip().upper() != str(server_id or "").strip().upper():
+        return None, ck, f"Khác máy chủ ({entry.server_id} ≠ {server_id})."
+    cookie_store = SessionCookieStore()
+    cookie_hdr = cookie_store.load(entry.canonical_key)
+    if not cookie_hdr:
+        return None, ck, "Tài khoản gọi hộ chưa có phiên đăng nhập lưu sẵn."
+    sess = requests.Session()
+    base_url = entry.base_url or cfg.get("base_url") or DEFAULT_BASE_URL
+    if entry.proxy:
+        apply_proxy_to_session(sess, entry.proxy, entry.proxy_user, entry.proxy_pass)
+    try:
+        info = login_with_cookie(sess, cookie_hdr, base_url=base_url)
+    except Exception as exc:
+        return None, ck, f"Phiên tài khoản gọi hộ lỗi/hết hạn: {exc}"
+    gw = DThienHaGateway(sess, info.user_id, base_url=base_url)
+    install_response_cookie_hook(sess, base_url=base_url)
+    return gw, entry.canonical_key, ""
+
+
+def _cmd_goi_man(args: argparse.Namespace) -> int:
+    cfg = _load_json_config(args.config)
+    gw, username, server_id = _authenticate(args, cfg)
+    profile = ProfileStore(username, server_id).load()
+    gm = profile.goi_man
+    bp = profile.battle
+
+    if args.auto_claim_emblems:
+        gm.auto_claim_emblems = True
+    if args.caller_key is not None:
+        ck = str(args.caller_key).strip()
+        if ck:
+            gm.caller_enabled = True
+            gm.caller_account_key = ck
+        else:
+            gm.caller_enabled = False
+            gm.caller_account_key = ""
+
+    caller_cache: dict[str, tuple[Optional[DThienHaGateway], str, str]] = {}
+
+    def _caller_resolver(key: str) -> tuple[Optional[DThienHaGateway], str, str]:
+        if key == f"{username} @ {server_id}":
+            return None, key, "Tài khoản Gọi hộ phải khác tài khoản chính."
+        if key not in caller_cache:
+            caller_cache[key] = _resolve_cli_helper_caller(key, server_id, cfg)
+        return caller_cache[key]
+
+    state = gw.get_state(full_sync=True)
+    live_cities = DThienHaGateway.list_cities(state)
+    live_outposts = list(((state.get("outposts") or {}).get("items")) or [])
+
+    if args.base_id:
+        gm.bases = merge_goi_man_bases(gm.bases, live_cities, live_outposts)
+        bid = str(args.base_id).strip()
+        base_cfg = gm.bases.get(bid) or GoiManBaseConfig(base_id=bid, base_kind="city", name=bid, from_city_id=bid)
+        base_cfg.enabled = True
+        if args.from_city:
+            base_cfg.from_city_id = str(args.from_city).strip()
+        if args.near_radius is not None:
+            base_cfg.near_radius = max(MIN_GOI_MAN_NEAR_RADIUS, min(MAX_GOI_MAN_NEAR_RADIUS, int(args.near_radius)))
+        if args.man_types:
+            base_cfg.man_types = [t.strip() for t in str(args.man_types).split(",") if t.strip() in MAN_CATALOG]
+        if args.armies:
+            base_cfg.army_ids = [a.strip() for a in str(args.armies).split(",") if a.strip()]
+        if args.min_morale is not None:
+            base_cfg.min_morale = max(20, min(100, int(args.min_morale)))
+        if args.auto_train:
+            base_cfg.auto_train_morale = True
+        if args.auto_refill:
+            base_cfg.auto_refill = True
+        if args.auto_balance:
+            base_cfg.auto_balance = True
+        if args.army_threshold is not None:
+            base_cfg.army_threshold = max(0, min(95, int(args.army_threshold)))
+        if args.skip_wounded:
+            base_cfg.skip_wounded = True
+        if args.max_runs is not None:
+            base_cfg.max_runs = max(0, int(args.max_runs))
+        gm.bases[bid] = base_cfg
+
+    if args.scan_only:
+        if not gm.bases:
+            gm.bases = merge_goi_man_bases(gm.bases, live_cities, live_outposts)
+        target_id = str(args.base_id or "").strip()
+        if not target_id:
+            target_id = next((k for k, v in gm.bases.items() if v.enabled), next(iter(gm.bases), ""))
+        if not target_id:
+            raise ValueError("Không tìm thấy căn cứ nào để quét Gọi Man.")
+        gcfg = gm.bases[target_id]
+        res = scan_goi_man_sites_for_base(
+            gw,
+            gcfg.base_id,
+            gcfg.base_kind,
+            gcfg.from_city_id,
+            gcfg.near_radius,
+            gcfg.man_types,
+            state=state,
+            army_ids=gcfg.army_ids,
+        )
+        stock = res.get("token_stock") or {}
+        print(
+            f"Tồn kho Man tộc lệnh: Sơ cấp={stock.get('basic', 0)}, Trung cấp={stock.get('medium', 0)}, Cao cấp={stock.get('advanced', 0)}"
+        )
+        counts = res.get("map_counts") or {}
+        if counts:
+            print("Nguồn toàn bản đồ:", ", ".join(f"{format_man_target_label(k)}={v}" for k, v in counts.items()))
+        ox, oy = res["origin"]["x"], res["origin"]["y"]
+        sites = res.get("sites") or []
+        print(f"Bãi gần quanh {gcfg.name or target_id} ({ox}, {oy}) · R gần={gcfg.near_radius}: {len(sites)} mục tiêu")
+        for s in sites:
+            march_txt = f" | hành quân ~{format_duration_s(s['march_seconds'])}" if s.get("march_seconds") is not None else ""
+            print(f"  - {format_man_target_label(s['camp'])} @ ({s['x']}, {s['y']}) cách {s['distance']:.1f} ô{march_txt} | id={s['site_id']}")
+        return 0
+
+    task = GoiManTask(
+        gw,
+        gm,
+        BattleTacticsConfig.from_profile(bp),
+        binh_man_profile_getter=lambda: profile.binh_man,
+        caller_resolver=_caller_resolver,
+        notify=lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True),
+    )
+    if args.once:
+        print("Kết quả:", task.run_step(), flush=True)
+        return 0
+    engine = AutomationEngine(log_cb=lambda _t, m: print(m, flush=True))
+    engine.start("goiman", task, interval=args.interval or gm.interval_seconds)
+    return _run_loop(engine, "Gọi Man")
+
+
 def _cmd_arena(args: argparse.Namespace) -> int:
     cfg = _load_json_config(args.config)
     gw, username, server_id = _authenticate(args, cfg)
@@ -1238,6 +1382,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--scan-only", action="store_true", help="Chỉ quét xem trước Trại Man rồi thoát")
     p_bm.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
     p_bm.set_defaults(func=_cmd_binh_man)
+
+    p_gm = sub.add_parser("goi-man", help="Chạy tự động Gọi Man đa căn cứ bằng Man tộc lệnh")
+    _add_auth_args(p_gm)
+    p_gm.add_argument("--base-id", default=None, help="ID căn cứ (Thành hoặc Doanh trại)")
+    p_gm.add_argument("--from-city", default=None, help="Thành quản quân cho Doanh trại")
+    p_gm.add_argument("--man-types", default=None, help="Danh sách bộ tộc/Quân hội cách nhau dấu phẩy")
+    p_gm.add_argument("--near-radius", type=int, default=None, help=f"Bán kính gần quanh căn cứ ({MIN_GOI_MAN_NEAR_RADIUS}..{MAX_GOI_MAN_NEAR_RADIUS} ô)")
+    p_gm.add_argument("--caller-key", default=None, help="Khóa Tài khoản Gọi hộ đã lưu phiên cùng máy chủ (VD: 'helper @ S1')")
+    p_gm.add_argument("--armies", default=None, help="Danh sách army_id cách nhau dấu phẩy")
+    p_gm.add_argument("--min-morale", type=int, default=None, help="Sĩ khí tối thiểu (20..100)")
+    p_gm.add_argument("--auto-train", action="store_true", help="Tự luyện sĩ khí trước khi gọi/xuất quân")
+    p_gm.add_argument("--auto-refill", action="store_true", help="Tự bù quân theo định mức")
+    p_gm.add_argument("--auto-balance", action="store_true", help="Tự san đều quân")
+    p_gm.add_argument("--army-threshold", type=int, default=None, help="Ngưỡng quân hồi Thành của Doanh trại (0..95%%, 0=tắt)")
+    p_gm.add_argument("--skip-wounded", action="store_true", help="Bỏ qua đội trọng thương thay vì tạm dừng")
+    p_gm.add_argument("--max-runs", type=int, default=None, help="Số lượt tối đa mỗi căn cứ (0 = không giới hạn)")
+    p_gm.add_argument("--auto-claim-emblems", action="store_true", help="Tự đổi Phù hiệu Man tộc đủ mốc")
+    p_gm.add_argument("--scan-only", action="store_true", help="Chỉ quét bãi gần, nguồn toàn bản đồ & tồn kho lệnh rồi thoát")
+    p_gm.add_argument("--once", action="store_true", help="Chỉ chạy 1 bước rồi thoát")
+    p_gm.set_defaults(func=_cmd_goi_man)
 
     p_bt = sub.add_parser("battle", help="Chạy Giám sát Chiến trường tự động cho mọi trận đang diễn ra")
     _add_auth_args(p_bt)

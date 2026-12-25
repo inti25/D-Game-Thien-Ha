@@ -205,3 +205,15 @@ _Avoid_: Emblem, huy hiệu quái, man token
 **Thời gian Hành quân**:
 Thời lượng di chuyển một chiều từ **Căn cứ** tới mục tiêu trên Sơn Hà Đồ, tính theo khoảng cách và tốc độ trung bình gia quyền theo quân số của toàn bộ **Đội quân** xuất kích.
 _Avoid_: travel time, march_s, thời gian đi bộ
+
+**Gọi Man**:
+Tác vụ tự động tìm **Trại Man** hoặc **Quân hội** đang rảnh trên Sơn Hà Đồ, tiêu hao **Man tộc lệnh** để kéo mục tiêu về ô đất trống sát **Căn cứ** (hoặc đánh ngay mục tiêu sẵn có trong bán kính gần) rồi xuất quân tiêu diệt, tách biệt khỏi **Bình Man**.
+_Avoid_: Gọi dân, summon, kéo quái thủ công
+
+**Man tộc lệnh**:
+Đạo cụ tiêu hao trong Túi đồ dùng để dịch chuyển một **Trại Man** (hoặc **Quân hội** nếu máy chủ cho phép) chưa giao chiến về ô đất trống trên Sơn Hà Đồ, chia 3 bậc theo `token_tier` (*Sơ cấp* cho Lv.1–3 / Tuyết Khấu, *Trung cấp* cho Lv.4–5 / Hắc Phong Kỵ, *Cao cấp* cho Lv.6–7).
+_Avoid_: Lệnh bài, token, bùa gọi, man-token
+
+**Tài khoản Gọi hộ**:
+Một **Hồ sơ Tài khoản** khác cùng máy chủ đã có phiên đăng nhập sẵn được chọn để tiêu hao **Man tộc lệnh** kéo mục tiêu về sát **Căn cứ** của tài khoản chính mà không fallback về túi đồ tài khoản chính.
+_Avoid_: Acc phụ, clone, helper bot
