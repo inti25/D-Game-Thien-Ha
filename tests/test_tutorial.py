@@ -867,3 +867,72 @@ def test_tutorial_realtime_ws_progress_updates(tmp_path: Path):
     assert 'id="tut-step-text"' in app_js
     assert 'id="tut-progress-bar"' in app_js
     assert "acc?.tutorial" in app_js
+
+
+def test_step_43_and_44_recruits_shape_and_auto_recruit():
+    import json as _json
+
+    # 1. Step 44 reads live recruits shape (id="infantry", without trailing underscore)
+    state_44_live = _make_state(
+        "44",
+        officers=[{"id": "vo-1", "title": "Triệu Vân", "kind": "Võ", "idle": 1, "level": 1, "a": 20, "b": 20, "c": 20}],
+        services_overrides={
+            "military": {
+                "armies": [],
+                "recruits": [{"id": "infantry", "name": "Bộ binh", "count": 150}],
+                "jobs": [],
+                "gear": {},
+            }
+        },
+    )
+    gw_44 = _FakeTutorialGateway(state_44_live)
+    assert TutorialTask(gw_44, TutorialProfile(auto_economy=False)).run_step() == "tutorial_army_saved"
+    save_calls = [c for c in gw_44.calls if c[0] == "district_action" and c[1] == "save-army"]
+    assert save_calls
+    parsed = _json.loads(save_calls[0][3])
+    assert parsed[0] == "vo-1"
+    assert parsed[2] == [["infantry", 150]]
+
+    # 2. Step 44 auto-recruits when reserve recruits list is empty
+    state_44_empty = _make_state(
+        "44",
+        city_overrides={"available": 200},
+        resources={"grain": 50000, "wood": 50000, "stone": 50000, "iron": 50000, "gold": 5000},
+        officers=[{"id": "vo-1", "title": "Triệu Vân", "kind": "Võ", "idle": 1, "level": 1}],
+        services_overrides={
+            "military": {
+                "armies": [],
+                "recruits": [],
+                "jobs": [],
+                "gear": {},
+                "availableUnits": [
+                    {"copy": 1, "units": [{"id": "infantry_1", "population": 1, "price": {"gold": 20}}]}
+                ],
+            }
+        },
+    )
+    gw_empty = _FakeTutorialGateway(state_44_empty)
+    assert TutorialTask(gw_empty, TutorialProfile(auto_economy=False)).run_step() == "tutorial_recruited"
+    assert ("district_action", "recruit-troops", "infantry_1", "1~150", "city-main") in gw_empty.calls
+
+    # 3. Step 43 clamps recruit quantity by Gold via calc_recruit_max
+    state_43_gold = _make_state(
+        "43",
+        row_overrides={"check": [["recruits", 0, 150]]},
+        city_overrides={"available": 200},
+        resources={"grain": 50000, "wood": 50000, "stone": 50000, "iron": 50000, "gold": 1000},
+        services_overrides={
+            "military": {
+                "armies": [],
+                "recruits": [],
+                "jobs": [],
+                "gear": {},
+                "availableUnits": [
+                    {"copy": 1, "units": [{"id": "infantry_1", "population": 1, "price": {"gold": 20}}]}
+                ],
+            }
+        },
+    )
+    gw_43 = _FakeTutorialGateway(state_43_gold)
+    assert TutorialTask(gw_43, TutorialProfile(auto_economy=False)).run_step() == "tutorial_recruited"
+    assert ("district_action", "recruit-troops", "infantry_1", "1~50", "city-main") in gw_43.calls

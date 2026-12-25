@@ -33,6 +33,8 @@ from ..catalog import (
     TUTORIAL_QUIZ_ANSWERS,
     TUTORIAL_STEP_ORDER,
     TUTORIAL_STEPS,
+    calc_officer_capacity,
+    calc_recruit_max,
     calc_research_gold,
     calc_train_morale,
 )
@@ -1039,6 +1041,55 @@ class TutorialTask:
             self._set_waiting(f"Bước {cur_id}: chưa chế tạo được Bì Giáp ({exc}).")
             return "tutorial_waiting"
 
+    def _recruit_starter_infantry(
+        self,
+        state: dict[str, Any],
+        need: int,
+        b_copy: int,
+        cur_id: str,
+        main_id: str,
+    ) -> str:
+        city = state.get("city") or {}
+        mil = (state.get("services") or {}).get("military") or {}
+        unit_spec: Optional[dict[str, Any]] = None
+        for entry in mil.get("availableUnits") or []:
+            if isinstance(entry, dict) and int(entry.get("copy") or 1) == int(b_copy):
+                for u in entry.get("units") or []:
+                    if isinstance(u, dict) and str(u.get("id") or "") == _STARTER_UNIT_ID:
+                        unit_spec = u
+                        break
+            if unit_spec is not None:
+                break
+        if unit_spec is None:
+            for u in mil.get("unitCatalog") or []:
+                if isinstance(u, dict) and str(u.get("id") or "") == _STARTER_UNIT_ID:
+                    unit_spec = u
+                    break
+        if unit_spec is None:
+            unit_spec = {"population": 1, "price": {"gold": 20}}
+
+        avail_pop = int(city.get("available") or 0)
+        gold = float((state.get("resources") or {}).get("gold") or 0)
+        max_aff = calc_recruit_max(unit_spec, avail_pop, gold)
+        qty = min(max(0, int(need)), max_aff)
+        if qty <= 0:
+            if avail_pop <= 0:
+                self._set_waiting(f"Bước {cur_id}: chưa đủ dân nhàn rỗi để chiêu binh.")
+            else:
+                self._set_waiting(f"Bước {cur_id}: chưa đủ Vàng để chiêu binh Bộ binh bậc I.")
+            return "tutorial_waiting"
+        try:
+            recruit_troops(self.gateway, main_id, _STARTER_UNIT_ID, qty, barracks_copy=b_copy)
+            self._set_waiting("")
+            self.notify(f"🎓 Bước {cur_id}: đã chiêu mộ {qty} Bộ binh bậc I.")
+            self._next_wait_s = 2.0
+            return "tutorial_recruited"
+        except SessionExpiredError:
+            raise
+        except (GatewayError, ValueError) as exc:
+            self._set_waiting(f"Bước {cur_id}: chưa chiêu mộ được Bộ binh ({exc}).")
+            return "tutorial_waiting"
+
     def _select_starter_army(self, state: dict[str, Any]) -> Optional[dict[str, Any]]:
         armies = ((state.get("services") or {}).get("military") or {}).get("armies") or []
         valid = [a for a in armies if isinstance(a, dict) and a.get("id") and _army_total_troops(a) > 0]
@@ -1067,22 +1118,7 @@ class TutorialTask:
             need = max(0, int(math.ceil(tgt_val - cur_val)))
             if need <= 0:
                 return "tutorial_waiting"
-            avail_pop = int(city.get("available") or 0)
-            if avail_pop <= 0:
-                self._set_waiting("Bước 43: chưa đủ dân nhàn rỗi để chiêu binh.")
-                return "tutorial_waiting"
-            qty = min(need, avail_pop)
-            try:
-                recruit_troops(self.gateway, main_id, _STARTER_UNIT_ID, qty, barracks_copy=b_copy)
-                self._set_waiting("")
-                self.notify(f"🎓 Bước 43: đã chiêu mộ {qty} Bộ binh bậc I.")
-                self._next_wait_s = 2.0
-                return "tutorial_recruited"
-            except SessionExpiredError:
-                raise
-            except (GatewayError, ValueError) as exc:
-                self._set_waiting(f"Bước 43: chưa chiêu mộ được Bộ binh ({exc}).")
-                return "tutorial_waiting"
+            return self._recruit_starter_infantry(state, need, b_copy, cur_id, main_id)
 
         if cur_id == "44":
             existing = self._select_starter_army(state)
@@ -1090,10 +1126,14 @@ class TutorialTask:
                 self._set_waiting("Bước 44: đã có Đội quân sẵn có — chờ máy chủ cập nhật.")
                 return "tutorial_waiting"
             recruits = mil.get("recruits") or []
-            inf_cnt = sum(int(r.get("count") or 0) for r in recruits if isinstance(r, dict) and str(r.get("id") or "").startswith("infantry_"))
+            inf_cnt = sum(
+                int(r.get("count") or 0)
+                for r in recruits
+                if isinstance(r, dict)
+                and (str(r.get("id") or "") == "infantry" or str(r.get("id") or "").startswith("infantry_"))
+            )
             if inf_cnt <= 0:
-                self._set_waiting("Bước 44: chưa có Bộ binh dự bị để biên chế.")
-                return "tutorial_waiting"
+                return self._recruit_starter_infantry(state, _TARGET_STARTER_TROOPS, b_copy, cur_id, main_id)
             idle_war = [
                 o
                 for o in (state.get("officers") or [])
@@ -1105,13 +1145,16 @@ class TutorialTask:
                 return self._acquire_officer(state, "Võ", cur_id, main_id)
             idle_war.sort(key=lambda o: _primary_officer_score(o, "Võ"), reverse=True)
             off = idle_war[0]
+            leadership = int((services.get("technology") or {}).get("leadership") or 0)
+            off_cap = calc_officer_capacity(int(off.get("level") or 1), leadership)
+            assign_cnt = min(_TARGET_STARTER_TROOPS, inf_cnt, off_cap)
             try:
                 save_army(
                     self.gateway,
                     main_id,
                     str(off["id"]),
                     None,
-                    {"infantry": min(_TARGET_STARTER_TROOPS, inf_cnt)},
+                    {"infantry": assign_cnt},
                     default_formation="truy",
                     default_tactic="balanced",
                 )
