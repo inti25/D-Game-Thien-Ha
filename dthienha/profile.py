@@ -3,7 +3,7 @@
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Type, TypeVar
 
 from .catalog import (
     ARENA_ADVISOR_PLANS,
@@ -989,19 +989,18 @@ class WelfareProfile:
         )
 
 
+_TManBase = TypeVar("_TManBase", bound="ManBaseConfig")
+
+
 @dataclass
-class BinhManBaseConfig:
+class ManBaseConfig:
     base_id: str
     base_kind: str = "city"  # "city" | "outpost"
     name: str = ""
     enabled: bool = False
     from_city_id: str = ""
-    radius: int = 30
     man_types: list[str] = field(default_factory=lambda: ["uy-quoc"])
     army_ids: list[str] = field(default_factory=list)
-    allow_reinforce: bool = False
-    auto_move_camp: bool = True
-    approach_distance: int = 2
     army_threshold: int = 30
     min_morale: int = 20
     auto_train_morale: bool = False
@@ -1026,7 +1025,6 @@ class BinhManBaseConfig:
         self.name = str(self.name or "").strip()
         self.enabled = bool(self.enabled)
         self.from_city_id = str(self.from_city_id or "").strip()
-        self.radius = _to_int(self.radius, 30, min_val=1, max_val=WORLD_MAP_SIZE)
         clean_types: list[str] = []
         seen_t: set[str] = set()
         for t in self.man_types or []:
@@ -1036,9 +1034,6 @@ class BinhManBaseConfig:
                 clean_types.append(ts)
         self.man_types = clean_types
         self.army_ids = dedupe_army_ids(self.army_ids)
-        self.allow_reinforce = bool(self.allow_reinforce)
-        self.auto_move_camp = bool(self.auto_move_camp)
-        self.approach_distance = _to_int(self.approach_distance, 2, min_val=0, max_val=20)
         self.army_threshold = _to_int(self.army_threshold, 30, min_val=0, max_val=95)
         self.min_morale = _to_int(self.min_morale, 20, min_val=20, max_val=100)
         self.auto_train_morale = bool(self.auto_train_morale)
@@ -1061,56 +1056,62 @@ class BinhManBaseConfig:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: Any, *, fallback_base_id: str = "") -> "BinhManBaseConfig":
-        if not isinstance(data, dict):
-            return cls(base_id=fallback_base_id)
+    def _common_kwargs_from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        fallback_base_id: str = "",
+    ) -> dict[str, Any]:
         bid = str(data.get("base_id") or fallback_base_id).strip()
         raw_types = data.get("man_types")
         if isinstance(raw_types, list):
             man_types = [str(t) for t in raw_types if str(t).strip() in MAN_CATALOG]
         else:
             man_types = [MAN_ORDER[0]]
-        return cls(
-            base_id=bid,
-            base_kind=str(data.get("base_kind") or "city"),
-            name=str(data.get("name") or ""),
-            enabled=bool(data.get("enabled", False)),
-            from_city_id=str(data.get("from_city_id") or ""),
-            radius=_to_int(data.get("radius"), 30, min_val=1, max_val=WORLD_MAP_SIZE),
-            man_types=man_types,
-            army_ids=[str(a) for a in (data.get("army_ids") or []) if str(a).strip()],
-            allow_reinforce=bool(data.get("allow_reinforce", False)),
-            auto_move_camp=bool(data.get("auto_move_camp", True)),
-            approach_distance=_to_int(data.get("approach_distance"), 2, min_val=0, max_val=20),
-            army_threshold=_to_int(data.get("army_threshold"), 30, min_val=0, max_val=95),
-            min_morale=_to_int(data.get("min_morale"), 20, min_val=20, max_val=100),
-            auto_train_morale=bool(data.get("auto_train_morale", False)),
-            train_morale_goal=_to_int(data.get("train_morale_goal"), 60),
-            auto_refill=bool(data.get("auto_refill", False)),
-            allow_partial_refill=bool(data.get("allow_partial_refill", False)),
-            auto_balance=bool(data.get("auto_balance", False)),
-            auto_recruit=bool(data.get("auto_recruit", False)),
-            recruit_reserve_pop=_to_int(data.get("recruit_reserve_pop"), 0, min_val=0),
-            recruit_reserve_gold=_to_int(data.get("recruit_reserve_gold"), 0, min_val=0),
-            refill_mode=str(data.get("refill_mode") or "per_squad"),
-            shared_targets=normalize_shared_targets(data.get("shared_targets")),
-            squad_targets=normalize_squad_targets(data.get("squad_targets")),
-            skip_wounded=bool(data.get("skip_wounded", False)),
-            max_runs=_to_int(data.get("max_runs"), 0, min_val=0),
-        )
+        return {
+            "base_id": bid,
+            "base_kind": str(data.get("base_kind") or "city"),
+            "name": str(data.get("name") or ""),
+            "enabled": bool(data.get("enabled", False)),
+            "from_city_id": str(data.get("from_city_id") or ""),
+            "man_types": man_types,
+            "army_ids": [str(a) for a in (data.get("army_ids") or []) if str(a).strip()],
+            "army_threshold": _to_int(data.get("army_threshold"), 30, min_val=0, max_val=95),
+            "min_morale": _to_int(data.get("min_morale"), 20, min_val=20, max_val=100),
+            "auto_train_morale": bool(data.get("auto_train_morale", False)),
+            "train_morale_goal": _to_int(data.get("train_morale_goal"), 60),
+            "auto_refill": bool(data.get("auto_refill", False)),
+            "allow_partial_refill": bool(data.get("allow_partial_refill", False)),
+            "auto_balance": bool(data.get("auto_balance", False)),
+            "auto_recruit": bool(data.get("auto_recruit", False)),
+            "recruit_reserve_pop": _to_int(data.get("recruit_reserve_pop"), 0, min_val=0),
+            "recruit_reserve_gold": _to_int(data.get("recruit_reserve_gold"), 0, min_val=0),
+            "refill_mode": str(data.get("refill_mode") or "per_squad"),
+            "shared_targets": normalize_shared_targets(data.get("shared_targets")),
+            "squad_targets": normalize_squad_targets(data.get("squad_targets")),
+            "skip_wounded": bool(data.get("skip_wounded", False)),
+            "max_runs": _to_int(data.get("max_runs"), 0, min_val=0),
+        }
+
+    @classmethod
+    def from_dict(cls: Type[_TManBase], data: Any, *, fallback_base_id: str = "") -> _TManBase:
+        if not isinstance(data, dict):
+            return cls(base_id=fallback_base_id)
+        return cls(**cls._common_kwargs_from_dict(data, fallback_base_id=fallback_base_id))
 
 
-def merge_binh_man_bases(
-    existing_bases: dict[str, BinhManBaseConfig],
+def _merge_man_bases(
+    existing_bases: dict[str, _TManBase],
     live_cities: list[dict[str, Any]],
     live_outposts: list[dict[str, Any]],
-) -> dict[str, BinhManBaseConfig]:
-    """Hợp nhất bảo toàn danh sách Căn cứ Bình Man (Thành trì + Doanh trại) theo dữ liệu thực tế."""
-    merged: dict[str, BinhManBaseConfig] = {}
+    cfg_cls: Type[_TManBase],
+) -> dict[str, _TManBase]:
+    """Hợp nhất bảo toàn danh sách Căn cứ (Thành trì + Doanh trại) theo dữ liệu thực tế."""
+    merged: dict[str, _TManBase] = {}
     for bid, cfg in (existing_bases or {}).items():
         key = str(bid or "").strip()
         if key:
-            merged[key] = BinhManBaseConfig.from_dict(cfg.to_dict(), fallback_base_id=key)
+            merged[key] = cfg_cls.from_dict(cfg.to_dict(), fallback_base_id=key)
 
     for city in live_cities or []:
         if not isinstance(city, dict) or not city.get("id"):
@@ -1123,7 +1124,7 @@ def merge_binh_man_bases(
             if not merged[cid].from_city_id:
                 merged[cid].from_city_id = cid
         else:
-            merged[cid] = BinhManBaseConfig(
+            merged[cid] = cfg_cls(
                 base_id=cid,
                 base_kind="city",
                 name=title,
@@ -1140,7 +1141,7 @@ def merge_binh_man_bases(
             merged[oid].base_kind = "outpost"
             merged[oid].name = title
         else:
-            merged[oid] = BinhManBaseConfig(
+            merged[oid] = cfg_cls(
                 base_id=oid,
                 base_kind="outpost",
                 name=title,
@@ -1148,6 +1149,68 @@ def merge_binh_man_bases(
                 from_city_id="",
             )
     return merged
+
+
+def _normalize_man_bases(raw_bases: dict[str, Any], cfg_cls: Type[_TManBase]) -> dict[str, _TManBase]:
+    normalized: dict[str, _TManBase] = {}
+    for bid, cfg in (raw_bases or {}).items():
+        key = str(bid or "").strip()
+        if not key:
+            continue
+        if isinstance(cfg, cfg_cls):
+            cfg.base_id = key
+            normalized[key] = cfg
+        elif isinstance(cfg, dict):
+            normalized[key] = cfg_cls.from_dict(cfg, fallback_base_id=key)
+    return normalized
+
+
+def _parse_man_bases(raw_bases: Any, cfg_cls: Type[_TManBase]) -> dict[str, _TManBase]:
+    bases: dict[str, _TManBase] = {}
+    if isinstance(raw_bases, dict):
+        for bid, bdata in raw_bases.items():
+            if not isinstance(bdata, dict):
+                continue
+            key = str(bid or "").strip()
+            if key:
+                bases[key] = cfg_cls.from_dict(bdata, fallback_base_id=key)
+    return bases
+
+
+@dataclass
+class BinhManBaseConfig(ManBaseConfig):
+    radius: int = 30
+    allow_reinforce: bool = False
+    auto_move_camp: bool = True
+    approach_distance: int = 2
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.radius = _to_int(self.radius, 30, min_val=1, max_val=WORLD_MAP_SIZE)
+        self.allow_reinforce = bool(self.allow_reinforce)
+        self.auto_move_camp = bool(self.auto_move_camp)
+        self.approach_distance = _to_int(self.approach_distance, 2, min_val=0, max_val=20)
+
+    @classmethod
+    def from_dict(cls, data: Any, *, fallback_base_id: str = "") -> "BinhManBaseConfig":
+        if not isinstance(data, dict):
+            return cls(base_id=fallback_base_id)
+        return cls(
+            **cls._common_kwargs_from_dict(data, fallback_base_id=fallback_base_id),
+            radius=_to_int(data.get("radius"), 30, min_val=1, max_val=WORLD_MAP_SIZE),
+            allow_reinforce=bool(data.get("allow_reinforce", False)),
+            auto_move_camp=bool(data.get("auto_move_camp", True)),
+            approach_distance=_to_int(data.get("approach_distance"), 2, min_val=0, max_val=20),
+        )
+
+
+def merge_binh_man_bases(
+    existing_bases: dict[str, BinhManBaseConfig],
+    live_cities: list[dict[str, Any]],
+    live_outposts: list[dict[str, Any]],
+) -> dict[str, BinhManBaseConfig]:
+    """Hợp nhất bảo toàn danh sách Căn cứ Bình Man (Thành trì + Doanh trại) theo dữ liệu thực tế."""
+    return _merge_man_bases(existing_bases, live_cities, live_outposts, BinhManBaseConfig)
 
 
 @dataclass
@@ -1159,17 +1222,7 @@ class BinhManProfile:
     def __post_init__(self) -> None:
         self.auto_claim_emblems = bool(self.auto_claim_emblems)
         self.interval_seconds = _to_float(self.interval_seconds, 10.0, min_val=2.0, max_val=600.0)
-        normalized: dict[str, BinhManBaseConfig] = {}
-        for bid, cfg in (self.bases or {}).items():
-            key = str(bid or "").strip()
-            if not key:
-                continue
-            if isinstance(cfg, BinhManBaseConfig):
-                cfg.base_id = key
-                normalized[key] = cfg
-            elif isinstance(cfg, dict):
-                normalized[key] = BinhManBaseConfig.from_dict(cfg, fallback_base_id=key)
-        self.bases = normalized
+        self.bases = _normalize_man_bases(self.bases, BinhManBaseConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1182,131 +1235,38 @@ class BinhManProfile:
     def from_dict(cls, data: Any) -> "BinhManProfile":
         if not isinstance(data, dict):
             return cls()
-        raw_bases = data.get("bases")
-        bases: dict[str, BinhManBaseConfig] = {}
-        if isinstance(raw_bases, dict):
-            for bid, bdata in raw_bases.items():
-                if not isinstance(bdata, dict):
-                    continue
-                key = str(bid or "").strip()
-                if key:
-                    bases[key] = BinhManBaseConfig.from_dict(bdata, fallback_base_id=key)
         return cls(
             auto_claim_emblems=bool(data.get("auto_claim_emblems", False)),
             interval_seconds=_to_float(data.get("interval_seconds"), 10.0, min_val=2.0, max_val=600.0),
-            bases=bases,
+            bases=_parse_man_bases(data.get("bases"), BinhManBaseConfig),
         )
 
 
 @dataclass
-class GoiManBaseConfig:
-    base_id: str
-    base_kind: str = "city"  # "city" | "outpost"
-    name: str = ""
-    enabled: bool = False
-    from_city_id: str = ""
+class GoiManBaseConfig(ManBaseConfig):
     near_radius: int = DEFAULT_GOI_MAN_NEAR_RADIUS
-    man_types: list[str] = field(default_factory=lambda: ["uy-quoc"])
-    army_ids: list[str] = field(default_factory=list)
-    army_threshold: int = 30
-    min_morale: int = 20
-    auto_train_morale: bool = False
-    train_morale_goal: int = 60  # 0 | 60 | 80 | 100
-    auto_refill: bool = False
-    allow_partial_refill: bool = False
-    auto_balance: bool = False
-    auto_recruit: bool = False
-    recruit_reserve_pop: int = 0
-    recruit_reserve_gold: int = 0
-    refill_mode: str = "per_squad"  # per_squad | shared
-    shared_targets: dict[str, int] = field(
-        default_factory=lambda: {"infantry": 0, "cavalry": 0, "archery": 0}
-    )
-    squad_targets: dict[str, dict[str, int]] = field(default_factory=dict)
-    skip_wounded: bool = False
-    max_runs: int = 0
 
     def __post_init__(self) -> None:
-        self.base_id = str(self.base_id or "").strip()
-        self.base_kind = self.base_kind if self.base_kind in ("city", "outpost") else "city"
-        self.name = str(self.name or "").strip()
-        self.enabled = bool(self.enabled)
-        self.from_city_id = str(self.from_city_id or "").strip()
+        super().__post_init__()
         self.near_radius = _to_int(
             self.near_radius,
             DEFAULT_GOI_MAN_NEAR_RADIUS,
             min_val=MIN_GOI_MAN_NEAR_RADIUS,
             max_val=MAX_GOI_MAN_NEAR_RADIUS,
         )
-        clean_types: list[str] = []
-        seen_t: set[str] = set()
-        for t in self.man_types or []:
-            ts = str(t or "").strip()
-            if ts in MAN_CATALOG and ts not in seen_t:
-                seen_t.add(ts)
-                clean_types.append(ts)
-        self.man_types = clean_types
-        self.army_ids = dedupe_army_ids(self.army_ids)
-        self.army_threshold = _to_int(self.army_threshold, 30, min_val=0, max_val=95)
-        self.min_morale = _to_int(self.min_morale, 20, min_val=20, max_val=100)
-        self.auto_train_morale = bool(self.auto_train_morale)
-        if self.train_morale_goal not in (0, 60, 80, 100):
-            self.train_morale_goal = 60
-        self.auto_refill = bool(self.auto_refill)
-        self.allow_partial_refill = bool(self.allow_partial_refill)
-        self.auto_balance = bool(self.auto_balance)
-        self.auto_recruit = bool(self.auto_recruit)
-        self.recruit_reserve_pop = _to_int(self.recruit_reserve_pop, 0, min_val=0)
-        self.recruit_reserve_gold = _to_int(self.recruit_reserve_gold, 0, min_val=0)
-        if self.refill_mode not in REFILL_MODES:
-            self.refill_mode = "per_squad"
-        self.shared_targets = normalize_shared_targets(self.shared_targets)
-        self.squad_targets = normalize_squad_targets(self.squad_targets)
-        self.skip_wounded = bool(self.skip_wounded)
-        self.max_runs = _to_int(self.max_runs, 0, min_val=0)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: Any, *, fallback_base_id: str = "") -> "GoiManBaseConfig":
         if not isinstance(data, dict):
             return cls(base_id=fallback_base_id)
-        bid = str(data.get("base_id") or fallback_base_id).strip()
-        raw_types = data.get("man_types")
-        if isinstance(raw_types, list):
-            man_types = [str(t) for t in raw_types if str(t).strip() in MAN_CATALOG]
-        else:
-            man_types = [MAN_ORDER[0]]
         return cls(
-            base_id=bid,
-            base_kind=str(data.get("base_kind") or "city"),
-            name=str(data.get("name") or ""),
-            enabled=bool(data.get("enabled", False)),
-            from_city_id=str(data.get("from_city_id") or ""),
+            **cls._common_kwargs_from_dict(data, fallback_base_id=fallback_base_id),
             near_radius=_to_int(
                 data.get("near_radius"),
                 DEFAULT_GOI_MAN_NEAR_RADIUS,
                 min_val=MIN_GOI_MAN_NEAR_RADIUS,
                 max_val=MAX_GOI_MAN_NEAR_RADIUS,
             ),
-            man_types=man_types,
-            army_ids=[str(a) for a in (data.get("army_ids") or []) if str(a).strip()],
-            army_threshold=_to_int(data.get("army_threshold"), 30, min_val=0, max_val=95),
-            min_morale=_to_int(data.get("min_morale"), 20, min_val=20, max_val=100),
-            auto_train_morale=bool(data.get("auto_train_morale", False)),
-            train_morale_goal=_to_int(data.get("train_morale_goal"), 60),
-            auto_refill=bool(data.get("auto_refill", False)),
-            allow_partial_refill=bool(data.get("allow_partial_refill", False)),
-            auto_balance=bool(data.get("auto_balance", False)),
-            auto_recruit=bool(data.get("auto_recruit", False)),
-            recruit_reserve_pop=_to_int(data.get("recruit_reserve_pop"), 0, min_val=0),
-            recruit_reserve_gold=_to_int(data.get("recruit_reserve_gold"), 0, min_val=0),
-            refill_mode=str(data.get("refill_mode") or "per_squad"),
-            shared_targets=normalize_shared_targets(data.get("shared_targets")),
-            squad_targets=normalize_squad_targets(data.get("squad_targets")),
-            skip_wounded=bool(data.get("skip_wounded", False)),
-            max_runs=_to_int(data.get("max_runs"), 0, min_val=0),
         )
 
 
@@ -1316,48 +1276,7 @@ def merge_goi_man_bases(
     live_outposts: list[dict[str, Any]],
 ) -> dict[str, GoiManBaseConfig]:
     """Hợp nhất bảo toàn danh sách Căn cứ Gọi Man (Thành trì + Doanh trại) theo dữ liệu thực tế."""
-    merged: dict[str, GoiManBaseConfig] = {}
-    for bid, cfg in (existing_bases or {}).items():
-        key = str(bid or "").strip()
-        if key:
-            merged[key] = GoiManBaseConfig.from_dict(cfg.to_dict(), fallback_base_id=key)
-
-    for city in live_cities or []:
-        if not isinstance(city, dict) or not city.get("id"):
-            continue
-        cid = str(city["id"]).strip()
-        title = str(city.get("title") or cid).strip()
-        if cid in merged:
-            merged[cid].base_kind = "city"
-            merged[cid].name = title
-            if not merged[cid].from_city_id:
-                merged[cid].from_city_id = cid
-        else:
-            merged[cid] = GoiManBaseConfig(
-                base_id=cid,
-                base_kind="city",
-                name=title,
-                enabled=False,
-                from_city_id=cid,
-            )
-
-    for camp in live_outposts or []:
-        if not isinstance(camp, dict) or not camp.get("id"):
-            continue
-        oid = str(camp["id"]).strip()
-        title = str(camp.get("title") or oid).strip()
-        if oid in merged:
-            merged[oid].base_kind = "outpost"
-            merged[oid].name = title
-        else:
-            merged[oid] = GoiManBaseConfig(
-                base_id=oid,
-                base_kind="outpost",
-                name=title,
-                enabled=False,
-                from_city_id="",
-            )
-    return merged
+    return _merge_man_bases(existing_bases, live_cities, live_outposts, GoiManBaseConfig)
 
 
 @dataclass
@@ -1373,17 +1292,7 @@ class GoiManProfile:
         self.caller_enabled = bool(self.caller_enabled)
         self.caller_account_key = str(self.caller_account_key or "").strip()
         self.interval_seconds = _to_float(self.interval_seconds, 10.0, min_val=2.0, max_val=600.0)
-        normalized: dict[str, GoiManBaseConfig] = {}
-        for bid, cfg in (self.bases or {}).items():
-            key = str(bid or "").strip()
-            if not key:
-                continue
-            if isinstance(cfg, GoiManBaseConfig):
-                cfg.base_id = key
-                normalized[key] = cfg
-            elif isinstance(cfg, dict):
-                normalized[key] = GoiManBaseConfig.from_dict(cfg, fallback_base_id=key)
-        self.bases = normalized
+        self.bases = _normalize_man_bases(self.bases, GoiManBaseConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1398,21 +1307,12 @@ class GoiManProfile:
     def from_dict(cls, data: Any) -> "GoiManProfile":
         if not isinstance(data, dict):
             return cls()
-        raw_bases = data.get("bases")
-        bases: dict[str, GoiManBaseConfig] = {}
-        if isinstance(raw_bases, dict):
-            for bid, bdata in raw_bases.items():
-                if not isinstance(bdata, dict):
-                    continue
-                key = str(bid or "").strip()
-                if key:
-                    bases[key] = GoiManBaseConfig.from_dict(bdata, fallback_base_id=key)
         return cls(
             auto_claim_emblems=bool(data.get("auto_claim_emblems", False)),
             caller_enabled=bool(data.get("caller_enabled", False)),
             caller_account_key=str(data.get("caller_account_key") or "").strip(),
             interval_seconds=_to_float(data.get("interval_seconds"), 10.0, min_val=2.0, max_val=600.0),
-            bases=bases,
+            bases=_parse_man_bases(data.get("bases"), GoiManBaseConfig),
         )
 
 

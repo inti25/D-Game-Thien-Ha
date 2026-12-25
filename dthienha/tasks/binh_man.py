@@ -62,7 +62,7 @@ from ..military import (
     refill_selected_squads,
     scale_counts_proportionally,
 )
-from ..profile import BinhManBaseConfig, BinhManProfile
+from ..profile import BinhManBaseConfig, BinhManProfile, ManBaseConfig
 from .base import format_duration_s, is_army_combat_ready, now_ms_from_state
 
 logger = logging.getLogger("dthienha.tasks.binh_man")
@@ -900,7 +900,7 @@ def _collect_outposts(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def _resolve_target_troops_for_threshold(
     army: dict[str, Any],
-    base_cfg: BinhManBaseConfig,
+    base_cfg: ManBaseConfig,
     leadership_tech: int,
 ) -> int:
     aid = str(army.get("id") or army.get("army") or "")
@@ -1118,7 +1118,7 @@ def _has_active_troops(army: dict[str, Any]) -> bool:
 def _resolve_selected_armies_for_scan(
     gateway: DThienHaGateway,
     state: dict[str, Any],
-    cfg: BinhManBaseConfig,
+    cfg: ManBaseConfig,
 ) -> list[dict[str, Any]]:
     selected_ids = list(cfg.army_ids[:MAX_CAMPAIGN_ARMIES])
     if not selected_ids:
@@ -1225,14 +1225,12 @@ def claim_ready_man_emblems(
     return claimed
 
 
-class BinhManTask:
-    """Tác vụ điều phối Bình Man đa căn cứ (Thành trì + Doanh trại) không chặn luồng."""
+class _ManTaskBase:
+    """Lõi dùng chung giữa Bình Man và Gọi Man (khóa, trận đang chạy, chuẩn bị quân, sĩ khí, Doanh trại)."""
 
     def __init__(
         self,
         gateway: DThienHaGateway,
-        profile_or_getter: Union[BinhManProfile, Callable[[], BinhManProfile]],
-        battle_config_or_getter: Union[BattleTacticsConfig, Callable[[], BattleTacticsConfig]],
         *,
         order_guard: Optional[OrderGuard] = None,
         locks: Optional[TargetLockRegistry] = None,
@@ -1241,8 +1239,6 @@ class BinhManTask:
         notify: Callable[[str], None] = print,
     ):
         self.gateway = gateway
-        self._profile_src = profile_or_getter
-        self._battle_src = battle_config_or_getter
         self.order_guard = order_guard if order_guard is not None else OrderGuard()
         self.locks = locks if locks is not None else TargetLockRegistry()
         self.scanner = scanner if scanner is not None else ManMapScanner(gateway)
@@ -1256,19 +1252,12 @@ class BinhManTask:
         self.runs_completed: dict[str, int] = {}
         self._next_wait_s: Optional[float] = None
 
-    def _current_profile(self) -> BinhManProfile:
-        return self._profile_src() if callable(self._profile_src) else self._profile_src
-
-    def _current_battle_config(self) -> BattleTacticsConfig:
-        return self._battle_src() if callable(self._battle_src) else self._battle_src
-
-    def reset(self) -> None:
+    def _reset_common(self) -> None:
         self._logged_rounds.clear()
         self._active_runs_by_cmd.clear()
         self._invalidated_festival_cmds.clear()
         self._festival_blocked_logged.clear()
         self.runs_completed.clear()
-        self.locks.clear_where(lambda owner: not owner.startswith("goiman:"))
         self.scanner.invalidate()
         self.festival_tracker.reset()
         self._next_wait_s = None
@@ -1282,7 +1271,7 @@ class BinhManTask:
         if self._next_wait_s is None or sec < self._next_wait_s:
             self._next_wait_s = float(sec)
 
-    def _log_battle_outcome(self, run: dict[str, Any]) -> None:
+    def _log_battle_outcome(self, run: dict[str, Any], *, task_label: str) -> None:
         report = run.get("report")
         if isinstance(report, dict) and report.get("siteRejected"):
             self.notify(f"⚠️ Trại Man không giao chiến ({report.get('reason') or 'siteRejected'}).")
@@ -1295,13 +1284,17 @@ class BinhManTask:
         camp_title = MAN_CATALOG.get(camp_id, {}).get("title", camp_id)
         rounds_cnt = len(battle.get("rounds") or [])
         outcome = "THẮNG" if won else "THUA"
-        self.notify(f"⚔️ Kết quả Bình Man {camp_title}: {outcome} sau {rounds_cnt} hiệp.")
+        self.notify(f"⚔️ Kết quả {task_label} {camp_title}: {outcome} sau {rounds_cnt} hiệp.")
 
-    def _handle_active_man_runs(
+    def _handle_active_man_runs_common(
         self,
         main_state: dict[str, Any],
         battle_cfg: BattleTacticsConfig,
         now_ms: int,
+        *,
+        task_label: str,
+        lock_owner_fn: Callable[[str], str],
+        adopt_run_fn: Callable[[str, str, str, dict[str, Any]], Optional[TrackedManRun]],
     ) -> list[dict[str, Any]]:
         missions = ((main_state.get("services") or {}).get("missions")) or {}
         all_runs = get_active_campaign_runs(missions)
@@ -1314,13 +1307,13 @@ class BinhManTask:
             tracked = self._active_runs_by_cmd.pop(cmd)
             self._invalidated_festival_cmds.discard(cmd)
             if tracked.site_id:
-                self.locks.release(tracked.site_id, tracked.base_id)
+                self.locks.release(tracked.site_id, lock_owner_fn(tracked.base_id))
             if is_festival_man(tracked.camp):
                 self.festival_tracker.invalidate()
             if tracked.base_id:
                 self.runs_completed[tracked.base_id] = self.runs_completed.get(tracked.base_id, 0) + 1
             self.notify(
-                f"🏁 Đoàn quân Bình Man đã hoàn tất (căn cứ {tracked.base_id}, tổng: {self.runs_completed.get(tracked.base_id, 0)})."
+                f"🏁 Đoàn quân {task_label} đã hoàn tất (căn cứ {tracked.base_id}, tổng: {self.runs_completed.get(tracked.base_id, 0)})."
             )
 
         capture_ctx = extract_capture_context(main_state)
@@ -1328,18 +1321,12 @@ class BinhManTask:
             cmd = str(run.get("command") or "")
             camp_id = str(run.get("camp") or "")
             battle_obj = run.get("battle") or {}
-            from_camp = str(battle_obj.get("fromCamp") or "")
-            run_base_id = from_camp or str(run.get("owner") or "")
             site_id = str((battle_obj.get("targetSite") or {}).get("id") or "")
-            if cmd not in self._active_runs_by_cmd and site_id and self.locks.is_locked_with_prefix(site_id, "goiman:"):
+            adopted = adopt_run_fn(cmd, camp_id, site_id, run)
+            if adopted is None:
                 continue
             if cmd:
-                prev = self._active_runs_by_cmd.get(cmd)
-                self._active_runs_by_cmd[cmd] = TrackedManRun(
-                    base_id=(from_camp or (prev.base_id if prev else run_base_id)),
-                    site_id=(site_id or (prev.site_id if prev else "")),
-                    camp=(camp_id or (prev.camp if prev else "")),
-                )
+                self._active_runs_by_cmd[cmd] = adopted
 
             phase = determine_campaign_phase(run, now_ms)
             if phase == "march":
@@ -1372,14 +1359,14 @@ class BinhManTask:
             eff_run = detail.get("run") if (isinstance(detail, dict) and isinstance(detail.get("run"), dict)) else run
             is_rejected = bool((eff_run.get("report") or {}).get("siteRejected"))
             if status == "battle_finished" or is_rejected:
-                self._log_battle_outcome(eff_run)
+                self._log_battle_outcome(eff_run, task_label=task_label)
                 if is_rejected:
                     self.scanner.invalidate()
                 if is_festival_man(camp_id or str(eff_run.get("camp") or "")):
                     self.festival_tracker.invalidate()
                 if cmd in self._active_runs_by_cmd:
                     tracked = self._active_runs_by_cmd.pop(cmd)
-                    self.locks.release(tracked.site_id or site_id, tracked.base_id)
+                    self.locks.release(tracked.site_id or site_id, lock_owner_fn(tracked.base_id))
                     if tracked.base_id:
                         self.runs_completed[tracked.base_id] = self.runs_completed.get(tracked.base_id, 0) + 1
                 self._update_wait(3.0)
@@ -1393,7 +1380,7 @@ class BinhManTask:
 
     def _resolve_effective_man_types(
         self,
-        cfg: BinhManBaseConfig,
+        cfg: ManBaseConfig,
         label: str,
     ) -> tuple[list[str], str]:
         effective, reason = self.festival_tracker.filter_eligible_types(cfg.man_types)
@@ -1408,6 +1395,320 @@ class BinhManTask:
             self._update_wait(60.0)
             return [], status_code
         return [], "no_man_type_selected"
+
+    def _handle_wounded_armies(
+        self,
+        state: dict[str, Any],
+        city_id: str,
+        label: str,
+        wounded_refs: list[tuple[str, str]],
+        skip_wounded: bool,
+        *,
+        action_label: str = "xuất kích",
+    ) -> bool:
+        """Trả True nếu căn cứ phải tạm dừng chờ bình phục."""
+        if not wounded_refs:
+            return False
+        desc = _heal_wounded_officers_free(self.gateway, state, city_id, wounded_refs, self.notify)
+        if not skip_wounded:
+            self.notify(f"⏸️ [{label}] Tạm dừng {action_label} vì Võ tướng trọng thương: {', '.join(desc)}.")
+            self._update_wait(60.0)
+            return True
+        return False
+
+    def _prepare_city_squads(
+        self,
+        city_id: str,
+        state: dict[str, Any],
+        army_ids: list[str],
+        cfg: ManBaseConfig,
+        *,
+        log_label: str,
+        now_ms: int,
+        allow_balance: bool = True,
+    ) -> Optional[str]:
+        """Thứ tự bắt buộc duy nhất: San đều quân -> Bù lính (trước Luyện sĩ khí)."""
+        if cfg.auto_balance and allow_balance:
+            bal_res = balance_selected_squads(
+                self.gateway,
+                city_id,
+                state,
+                army_ids,
+                notify=lambda m: self.notify(f"[{log_label}] {m}"),
+            )
+            if bal_res["transfers"]:
+                self._update_wait(3.0)
+                return "balanced"
+            if bal_res["waiting_training_dues"]:
+                rem_s = max(2.0, (min(bal_res["waiting_training_dues"]) - now_ms) / 1000.0)
+                self._update_wait(min(rem_s + 1.0, 60.0))
+                return "waiting_balance"
+
+        if cfg.auto_refill:
+            refill_res = refill_selected_squads(
+                self.gateway,
+                city_id,
+                state,
+                army_ids,
+                cfg.squad_targets,
+                refill_mode=cfg.refill_mode,
+                shared_targets=cfg.shared_targets,
+                auto_recruit=cfg.auto_recruit,
+                reserve_pop=cfg.recruit_reserve_pop,
+                reserve_gold=cfg.recruit_reserve_gold,
+                notify=lambda m: self.notify(f"[{log_label}] {m}"),
+            )
+            if refill_res["refilled"] or refill_res["recruited"]:
+                self._update_wait(3.0)
+                return "refilled"
+            if not refill_res["complete"] and not cfg.allow_partial_refill:
+                dues = refill_res["waiting_training_dues"]
+                self._update_wait(min(max(2.0, (min(dues) - now_ms) / 1000.0) + 1.0, 60.0) if dues else 20.0)
+                return "waiting_refill"
+        return None
+
+    def _train_morale_in_city(
+        self,
+        city_id: str,
+        state: dict[str, Any],
+        target_armies: list[dict[str, Any]],
+        cfg: ManBaseConfig,
+    ) -> bool:
+        if not cfg.auto_train_morale or not target_armies:
+            return False
+        city = state.get("city") or {}
+        mil = ((state.get("services") or {}).get("military")) or {}
+        jobs = list(mil.get("jobs") or [])
+        grain = float((state.get("resources") or {}).get("grain") or 0)
+        slots_info = barracks_training_slots(city.get("buildings") or [], jobs)
+        free_slots = slots_info["free"]
+        nxt_slot = slots_info["next"]
+        desired_goal = resolve_auto_train_goal(cfg.train_morale_goal, cfg.min_morale)
+
+        started = False
+        for army in target_armies:
+            aid = str(army.get("id") or "")
+            morale_f = float(army.get("morale") or 0)
+            morale = int(round(morale_f))
+            if morale_f >= cfg.min_morale or morale >= 100:
+                continue
+            if str(army.get("status") or "") == "training":
+                continue
+            if army.get("wounded") or str(army.get("status") or "") != "idle" or int(army.get("units") or 0) <= 0:
+                continue
+            if free_slots <= 0 or nxt_slot is None:
+                continue
+            people = int(army.get("people") or army.get("units") or 0)
+            if people <= 0:
+                continue
+            goal = effective_train_goal(nxt_slot["level"], morale, desired_goal)
+            calc = calc_train_morale(nxt_slot["level"], people, morale, goal, int(army.get("quickTraining") or 0))
+            if calc["rounds"] <= 0 or grain < calc["grain"]:
+                continue
+            option = f"{nxt_slot['school']}~{goal}~{nxt_slot['level']}~{calc['quick']}"
+            try:
+                self.gateway.district_action("train-army", target=aid, option=option, city_id=city_id)
+                self.notify(f"🏋️ [{cfg.name or city_id}] Luyện sĩ khí đội {army.get('officerTitle')} ({morale} → {goal or '1 lượt'}).")
+                started = True
+                grain -= calc["grain"]
+                free_slots -= 1
+                if free_slots > 0:
+                    ref = self.gateway.get_state(city_id=city_id)
+                    r_city = ref.get("city") or {}
+                    r_mil = ((ref.get("services") or {}).get("military")) or {}
+                    slots_info = barracks_training_slots(r_city.get("buildings") or [], r_mil.get("jobs") or [])
+                    free_slots = slots_info["free"]
+                    nxt_slot = slots_info["next"]
+            except SessionExpiredError:
+                raise
+            except GatewayError as exc:
+                self.notify(f"⚠️ [{cfg.name or city_id}] Không luyện sĩ khí được cho {army.get('officerTitle')}: {exc}")
+
+        return started
+
+    def _train_morale_in_outpost(
+        self,
+        outpost: dict[str, Any],
+        camp_rows: list[dict[str, Any]],
+        cfg: ManBaseConfig,
+        from_city: str,
+        label: str,
+    ) -> bool:
+        if not cfg.auto_train_morale or not camp_rows:
+            return False
+        camp_id = str(outpost.get("id") or cfg.base_id)
+        drills = list(outpost.get("drills") or [])
+        hall_lv = int((outpost.get("buildings") or {}).get("hall") or 0)
+        free_slots = max(0, outpost_hall_slots(hall_lv) - len(drills)) if hall_lv > 0 else 0
+        camp_grain = float((outpost.get("stock") or {}).get("grain") or 0)
+        desired_goal = resolve_auto_train_goal(cfg.train_morale_goal, cfg.min_morale)
+
+        started_drill = False
+        for g in camp_rows:
+            aid = str(g.get("army") or "")
+            morale_f = float(g.get("morale") or 0)
+            morale = int(round(morale_f))
+            if morale_f >= cfg.min_morale or morale >= 100:
+                continue
+            if _has_active_outpost_drill(g, drills, from_city):
+                continue
+            if free_slots <= 0:
+                continue
+            people = int(g.get("people") or g.get("units") or 0)
+            if people <= 0:
+                continue
+            goal = effective_train_goal(hall_lv, morale, desired_goal)
+            calc = calc_train_morale(hall_lv, people, morale, goal, int(g.get("quickTraining") or 0))
+            if calc["rounds"] <= 0 or camp_grain < calc["grain"]:
+                continue
+            try:
+                self.gateway.outpost_order(
+                    "train-hall",
+                    camp_id,
+                    payload={
+                        "city": from_city,
+                        "army": aid,
+                        "goal": goal,
+                        "level": hall_lv,
+                        "people": people,
+                        "morale": morale,
+                        "quick": calc["quick"],
+                    },
+                    city_id=from_city,
+                )
+                self.notify(f"🏋️ [{label}] Huấn luyện sĩ khí {g.get('commander') or aid} tại Tướng phủ ({morale} → {goal or '1 lượt'}).")
+                started_drill = True
+                camp_grain -= calc["grain"]
+                free_slots -= 1
+            except SessionExpiredError:
+                raise
+            except GatewayError as exc:
+                self.notify(f"⚠️ [{label}] Không luyện sĩ khí được tại trại cho {g.get('commander') or aid}: {exc}")
+
+        return started_drill
+
+    def _dispatch_home_squads_to_camp(
+        self,
+        from_city: str,
+        camp_id: str,
+        at_home_ids: list[str],
+        c_by_id: dict[str, dict[str, Any]],
+        label: str,
+    ) -> str:
+        dispatched = False
+        for aid in at_home_ids:
+            a = c_by_id.get(aid)
+            if not a or str(a.get("status") or "") != "idle" or int(a.get("units") or 0) <= 0:
+                continue
+            try:
+                self.gateway.dispatch_outpost_army(from_city, aid, destination=camp_id)
+                self.notify(f"➡️ [{label}] Điều động đội {a.get('officerTitle') or aid} ra Doanh trại.")
+                dispatched = True
+            except SessionExpiredError:
+                raise
+            except GatewayError as exc:
+                self.notify(f"⚠️ [{label}] Không điều động được đội {aid} ra trại: {exc}")
+        self._update_wait(5.0 if dispatched else 15.0)
+        return "dispatching_to_camp" if dispatched else "waiting_home_squads"
+
+    def _retreat_under_strength_outpost_squads(
+        self,
+        camp_rows: list[dict[str, Any]],
+        drills: list[dict[str, Any]],
+        cfg: ManBaseConfig,
+        from_city: str,
+        lead_tech: int,
+        label: str,
+    ) -> bool:
+        if cfg.army_threshold <= 0:
+            return False
+        retreated = False
+        for g in camp_rows:
+            aid = str(g.get("army") or "")
+            cur_units = int(g.get("units") or sum(army_counts_by_kind(g).values()))
+            target_total = _resolve_target_troops_for_threshold(g, cfg, lead_tech)
+            if target_total > 0 and (cur_units * 100.0 / target_total) < cfg.army_threshold:
+                if _has_active_outpost_drill(g, drills, from_city):
+                    continue
+                try:
+                    self.gateway.dispatch_outpost_army(from_city, aid, destination=None)
+                    self.notify(
+                        f"↩️ [{label}] Đội {g.get('commander') or aid} còn {cur_units}/{target_total} quân "
+                        f"(< {cfg.army_threshold}%), điều về Thành bù quân."
+                    )
+                    retreated = True
+                except SessionExpiredError:
+                    raise
+                except GatewayError as exc:
+                    self.notify(f"⚠️ [{label}] Không hồi được đội {aid} về Thành: {exc}")
+        if retreated:
+            self._update_wait(5.0)
+        return retreated
+
+
+class BinhManTask(_ManTaskBase):
+    """Tác vụ điều phối Bình Man đa căn cứ (Thành trì + Doanh trại) không chặn luồng."""
+
+    def __init__(
+        self,
+        gateway: DThienHaGateway,
+        profile_or_getter: Union[BinhManProfile, Callable[[], BinhManProfile]],
+        battle_config_or_getter: Union[BattleTacticsConfig, Callable[[], BattleTacticsConfig]],
+        *,
+        order_guard: Optional[OrderGuard] = None,
+        locks: Optional[TargetLockRegistry] = None,
+        scanner: Optional[ManMapScanner] = None,
+        festival_tracker: Optional[FestivalQuotaTracker] = None,
+        notify: Callable[[str], None] = print,
+    ):
+        super().__init__(
+            gateway,
+            order_guard=order_guard,
+            locks=locks,
+            scanner=scanner,
+            festival_tracker=festival_tracker,
+            notify=notify,
+        )
+        self._profile_src = profile_or_getter
+        self._battle_src = battle_config_or_getter
+
+    def _current_profile(self) -> BinhManProfile:
+        return self._profile_src() if callable(self._profile_src) else self._profile_src
+
+    def _current_battle_config(self) -> BattleTacticsConfig:
+        return self._battle_src() if callable(self._battle_src) else self._battle_src
+
+    def reset(self) -> None:
+        self._reset_common()
+        self.locks.clear_where(lambda owner: not owner.startswith("goiman:"))
+
+    def _handle_active_man_runs(
+        self,
+        main_state: dict[str, Any],
+        battle_cfg: BattleTacticsConfig,
+        now_ms: int,
+    ) -> list[dict[str, Any]]:
+        def _adopt(cmd: str, camp_id: str, site_id: str, run: dict[str, Any]) -> Optional[TrackedManRun]:
+            if cmd not in self._active_runs_by_cmd and site_id and self.locks.is_locked_with_prefix(site_id, "goiman:"):
+                return None
+            battle_obj = run.get("battle") or {}
+            from_camp = str(battle_obj.get("fromCamp") or "")
+            run_base_id = from_camp or str(run.get("owner") or "")
+            prev = self._active_runs_by_cmd.get(cmd) if cmd else None
+            return TrackedManRun(
+                base_id=(from_camp or (prev.base_id if prev else run_base_id)),
+                site_id=(site_id or (prev.site_id if prev else "")),
+                camp=(camp_id or (prev.camp if prev else "")),
+            )
+
+        return self._handle_active_man_runs_common(
+            main_state,
+            battle_cfg,
+            now_ms,
+            task_label="Bình Man",
+            lock_owner_fn=lambda base_id: base_id,
+            adopt_run_fn=_adopt,
+        )
 
     def _build_peers(
         self,
@@ -1620,144 +1921,6 @@ class BinhManTask:
             )
         return "training_morale" if started_training else "waiting_morale"
 
-    def _handle_wounded_armies(
-        self,
-        state: dict[str, Any],
-        city_id: str,
-        label: str,
-        wounded_refs: list[tuple[str, str]],
-        skip_wounded: bool,
-    ) -> bool:
-        """Trả True nếu căn cứ phải tạm dừng chờ bình phục."""
-        if not wounded_refs:
-            return False
-        desc = _heal_wounded_officers_free(self.gateway, state, city_id, wounded_refs, self.notify)
-        if not skip_wounded:
-            self.notify(f"⏸️ [{label}] Tạm dừng xuất kích vì Võ tướng trọng thương: {', '.join(desc)}.")
-            self._update_wait(60.0)
-            return True
-        return False
-
-    def _train_morale_in_city(
-        self,
-        city_id: str,
-        state: dict[str, Any],
-        target_armies: list[dict[str, Any]],
-        cfg: BinhManBaseConfig,
-    ) -> bool:
-        if not cfg.auto_train_morale or not target_armies:
-            return False
-        city = state.get("city") or {}
-        mil = ((state.get("services") or {}).get("military")) or {}
-        jobs = list(mil.get("jobs") or [])
-        grain = float((state.get("resources") or {}).get("grain") or 0)
-        slots_info = barracks_training_slots(city.get("buildings") or [], jobs)
-        free_slots = slots_info["free"]
-        nxt_slot = slots_info["next"]
-        desired_goal = resolve_auto_train_goal(cfg.train_morale_goal, cfg.min_morale)
-
-        started = False
-        for army in target_armies:
-            aid = str(army.get("id") or "")
-            morale_f = float(army.get("morale") or 0)
-            morale = int(round(morale_f))
-            if morale_f >= cfg.min_morale or morale >= 100:
-                continue
-            if str(army.get("status") or "") == "training":
-                continue
-            if army.get("wounded") or str(army.get("status") or "") != "idle" or int(army.get("units") or 0) <= 0:
-                continue
-            if free_slots <= 0 or nxt_slot is None:
-                continue
-            people = int(army.get("people") or army.get("units") or 0)
-            if people <= 0:
-                continue
-            goal = effective_train_goal(nxt_slot["level"], morale, desired_goal)
-            calc = calc_train_morale(nxt_slot["level"], people, morale, goal, int(army.get("quickTraining") or 0))
-            if calc["rounds"] <= 0 or grain < calc["grain"]:
-                continue
-            option = f"{nxt_slot['school']}~{goal}~{nxt_slot['level']}~{calc['quick']}"
-            try:
-                self.gateway.district_action("train-army", target=aid, option=option, city_id=city_id)
-                self.notify(f"🏋️ [{cfg.name or city_id}] Luyện sĩ khí đội {army.get('officerTitle')} ({morale} → {goal or '1 lượt'}).")
-                started = True
-                grain -= calc["grain"]
-                free_slots -= 1
-                if free_slots > 0:
-                    ref = self.gateway.get_state(city_id=city_id)
-                    r_city = ref.get("city") or {}
-                    r_mil = ((ref.get("services") or {}).get("military")) or {}
-                    slots_info = barracks_training_slots(r_city.get("buildings") or [], r_mil.get("jobs") or [])
-                    free_slots = slots_info["free"]
-                    nxt_slot = slots_info["next"]
-            except SessionExpiredError:
-                raise
-            except GatewayError as exc:
-                self.notify(f"⚠️ [{cfg.name or city_id}] Không luyện sĩ khí được cho {army.get('officerTitle')}: {exc}")
-
-        return started
-
-    def _train_morale_in_outpost(
-        self,
-        outpost: dict[str, Any],
-        camp_rows: list[dict[str, Any]],
-        cfg: BinhManBaseConfig,
-        from_city: str,
-        label: str,
-    ) -> bool:
-        if not cfg.auto_train_morale or not camp_rows:
-            return False
-        camp_id = str(outpost.get("id") or cfg.base_id)
-        drills = list(outpost.get("drills") or [])
-        hall_lv = int((outpost.get("buildings") or {}).get("hall") or 0)
-        free_slots = max(0, outpost_hall_slots(hall_lv) - len(drills)) if hall_lv > 0 else 0
-        camp_grain = float((outpost.get("stock") or {}).get("grain") or 0)
-        desired_goal = resolve_auto_train_goal(cfg.train_morale_goal, cfg.min_morale)
-
-        started_drill = False
-        for g in camp_rows:
-            aid = str(g.get("army") or "")
-            morale_f = float(g.get("morale") or 0)
-            morale = int(round(morale_f))
-            if morale_f >= cfg.min_morale or morale >= 100:
-                continue
-            if _has_active_outpost_drill(g, drills, from_city):
-                continue
-            if free_slots <= 0:
-                continue
-            people = int(g.get("people") or g.get("units") or 0)
-            if people <= 0:
-                continue
-            goal = effective_train_goal(hall_lv, morale, desired_goal)
-            calc = calc_train_morale(hall_lv, people, morale, goal, int(g.get("quickTraining") or 0))
-            if calc["rounds"] <= 0 or camp_grain < calc["grain"]:
-                continue
-            try:
-                self.gateway.outpost_order(
-                    "train-hall",
-                    camp_id,
-                    payload={
-                        "city": from_city,
-                        "army": aid,
-                        "goal": goal,
-                        "level": hall_lv,
-                        "people": people,
-                        "morale": morale,
-                        "quick": calc["quick"],
-                    },
-                    city_id=from_city,
-                )
-                self.notify(f"🏋️ [{label}] Huấn luyện sĩ khí {g.get('commander') or aid} tại Tướng phủ ({morale} → {goal or '1 lượt'}).")
-                started_drill = True
-                camp_grain -= calc["grain"]
-                free_slots -= 1
-            except SessionExpiredError:
-                raise
-            except GatewayError as exc:
-                self.notify(f"⚠️ [{label}] Không luyện sĩ khí được tại trại cho {g.get('commander') or aid}: {exc}")
-
-        return started_drill
-
     def _run_city_base(
         self,
         cfg: BinhManBaseConfig,
@@ -1772,12 +1935,16 @@ class BinhManTask:
         if cfg.max_runs > 0 and self.runs_completed.get(bid, 0) >= cfg.max_runs:
             return "max_runs_reached"
 
-        # Chỉ chặn thành khi có trận Man xuất trực tiếp từ thành (không có fromCamp)
+        # Chỉ chặn thành khi có trận Man xuất trực tiếp từ thành (không có fromCamp và không thuộc Gọi Man)
         if any(
             str(r.get("owner") or "") == bid
             and not (r.get("battle") or {}).get("fromCamp")
             and not r.get("report")
             and (r.get("battle") or {}).get("recalledAt") is None
+            and not self.locks.is_locked_with_prefix(
+                str(((r.get("battle") or {}).get("targetSite") or {}).get("id") or ""),
+                "goiman:",
+            )
             for r in active_man_runs
         ):
             self._update_wait(5.0)
@@ -1821,44 +1988,9 @@ class BinhManTask:
                 return "waiting_wounded"
 
         eff_army_ids = [str(a["id"]) for a in selected]
-        # Thứ tự bắt buộc: San đều quân -> Bù lính -> Luyện sĩ khí
-        if cfg.auto_balance:
-            bal_res = balance_selected_squads(
-                self.gateway,
-                bid,
-                state,
-                eff_army_ids,
-                notify=lambda m: self.notify(f"[{label}] {m}"),
-            )
-            if bal_res["transfers"]:
-                self._update_wait(3.0)
-                return "balanced"
-            if bal_res["waiting_training_dues"]:
-                rem_s = max(2.0, (min(bal_res["waiting_training_dues"]) - now_ms) / 1000.0)
-                self._update_wait(min(rem_s + 1.0, 60.0))
-                return "waiting_balance"
-
-        if cfg.auto_refill:
-            refill_res = refill_selected_squads(
-                self.gateway,
-                bid,
-                state,
-                eff_army_ids,
-                cfg.squad_targets,
-                refill_mode=cfg.refill_mode,
-                shared_targets=cfg.shared_targets,
-                auto_recruit=cfg.auto_recruit,
-                reserve_pop=cfg.recruit_reserve_pop,
-                reserve_gold=cfg.recruit_reserve_gold,
-                notify=lambda m: self.notify(f"[{label}] {m}"),
-            )
-            if refill_res["refilled"] or refill_res["recruited"]:
-                self._update_wait(3.0)
-                return "refilled"
-            if not refill_res["complete"] and not cfg.allow_partial_refill:
-                dues = refill_res["waiting_training_dues"]
-                self._update_wait(min(max(2.0, (min(dues) - now_ms) / 1000.0) + 1.0, 60.0) if dues else 20.0)
-                return "waiting_refill"
+        prep_status = self._prepare_city_squads(bid, state, eff_army_ids, cfg, log_label=label, now_ms=now_ms)
+        if prep_status is not None:
+            return prep_status
 
         started_training = self._train_morale_in_city(bid, state, selected, cfg)
         if started_training:
@@ -1970,6 +2102,10 @@ class BinhManTask:
             not r.get("report")
             and (r.get("battle") or {}).get("recalledAt") is None
             and str((r.get("battle") or {}).get("fromCamp") or "") == camp_id
+            and not self.locks.is_locked_with_prefix(
+                str(((r.get("battle") or {}).get("targetSite") or {}).get("id") or ""),
+                "goiman:",
+            )
             for r in active_man_runs
         ):
             self._update_wait(5.0)
@@ -2017,62 +2153,19 @@ class BinhManTask:
                 selected_ids = [aid for aid in selected_ids if aid not in wounded_army_ids]
 
             if at_home_ids:
-                # Thứ tự bắt buộc: San đều quân -> Bù lính -> Luyện sĩ khí
-                if cfg.auto_balance and len(at_home_ids) > 1:
-                    bal_res = balance_selected_squads(
-                        self.gateway,
-                        from_city,
-                        city_state,
-                        at_home_ids,
-                        notify=lambda m: self.notify(f"[{label}/Thành] {m}"),
-                    )
-                    if bal_res["transfers"]:
-                        self._update_wait(3.0)
-                        return "balanced"
-                    if bal_res["waiting_training_dues"]:
-                        city_now_ms = now_ms_from_state(city_state)
-                        rem_s = max(2.0, (min(bal_res["waiting_training_dues"]) - city_now_ms) / 1000.0)
-                        self._update_wait(min(rem_s + 1.0, 60.0))
-                        return "waiting_balance"
-
-                if cfg.auto_refill:
-                    refill_res = refill_selected_squads(
-                        self.gateway,
-                        from_city,
-                        city_state,
-                        at_home_ids,
-                        cfg.squad_targets,
-                        refill_mode=cfg.refill_mode,
-                        shared_targets=cfg.shared_targets,
-                        auto_recruit=cfg.auto_recruit,
-                        reserve_pop=cfg.recruit_reserve_pop,
-                        reserve_gold=cfg.recruit_reserve_gold,
-                        notify=lambda m: self.notify(f"[{label}/Thành] {m}"),
-                    )
-                    if refill_res["refilled"] or refill_res["recruited"]:
-                        self._update_wait(3.0)
-                        return "refilled"
-                    if not refill_res["complete"] and not cfg.allow_partial_refill:
-                        dues = refill_res["waiting_training_dues"]
-                        city_now_ms = now_ms_from_state(city_state)
-                        self._update_wait(min(max(2.0, (min(dues) - city_now_ms) / 1000.0) + 1.0, 60.0) if dues else 20.0)
-                        return "waiting_refill"
-
-                dispatched = False
-                for aid in at_home_ids:
-                    a = c_by_id.get(aid)
-                    if not a or str(a.get("status") or "") != "idle" or int(a.get("units") or 0) <= 0:
-                        continue
-                    try:
-                        self.gateway.dispatch_outpost_army(from_city, aid, destination=camp_id)
-                        self.notify(f"➡️ [{label}] Điều động đội {a.get('officerTitle') or aid} ra Doanh trại.")
-                        dispatched = True
-                    except SessionExpiredError:
-                        raise
-                    except GatewayError as exc:
-                        self.notify(f"⚠️ [{label}] Không điều động được đội {aid} ra trại: {exc}")
-                self._update_wait(5.0 if dispatched else 15.0)
-                return "dispatching_to_camp" if dispatched else "waiting_home_squads"
+                city_now_ms = now_ms_from_state(city_state)
+                prep_status = self._prepare_city_squads(
+                    from_city,
+                    city_state,
+                    at_home_ids,
+                    cfg,
+                    log_label=f"{label}/Thành",
+                    now_ms=city_now_ms,
+                    allow_balance=len(at_home_ids) > 1,
+                )
+                if prep_status is not None:
+                    return prep_status
+                return self._dispatch_home_squads_to_camp(from_city, camp_id, at_home_ids, c_by_id, label)
 
         # Đến đây toàn bộ đội hợp lệ đã có mặt ở trại
         camp_rows = [g_by_army[aid] for aid in selected_ids if aid in g_by_army and g_by_army[aid].get("camp") == camp_id]
@@ -2106,29 +2199,8 @@ class BinhManTask:
         lead_tech = int(tech_map.get("leadership") or 0)
         encampment_tech = int((main_state.get("outposts") or {}).get("tech") or tech_map.get("encampment") or 0)
         drills = list(outpost.get("drills") or [])
-        if cfg.army_threshold > 0:
-            retreated = False
-            for g in camp_rows:
-                aid = str(g.get("army") or "")
-                cur_units = int(g.get("units") or sum(army_counts_by_kind(g).values()))
-                target_total = _resolve_target_troops_for_threshold(g, cfg, lead_tech)
-                if target_total > 0 and (cur_units * 100.0 / target_total) < cfg.army_threshold:
-                    if _has_active_outpost_drill(g, drills, from_city):
-                        continue
-                    try:
-                        self.gateway.dispatch_outpost_army(from_city, aid, destination=None)
-                        self.notify(
-                            f"↩️ [{label}] Đội {g.get('commander') or aid} còn {cur_units}/{target_total} quân "
-                            f"(< {cfg.army_threshold}%), điều về Thành bù quân."
-                        )
-                        retreated = True
-                    except SessionExpiredError:
-                        raise
-                    except GatewayError as exc:
-                        self.notify(f"⚠️ [{label}] Không hồi được đội {aid} về Thành: {exc}")
-            if retreated:
-                self._update_wait(5.0)
-                return "retreating_to_city"
+        if self._retreat_under_strength_outpost_squads(camp_rows, drills, cfg, from_city, lead_tech, label):
+            return "retreating_to_city"
 
         ox, oy = int(outpost.get("x") or 0), int(outpost.get("y") or 0)
         cached_site: Optional[ManSite] = None

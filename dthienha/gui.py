@@ -66,7 +66,6 @@ from .gateway import GatewayError
 from .military import calc_gear_limited_troop_cap, evaluate_transfer, resolve_shared_squad_plan
 from .paths import browser_profile_dir, ephemeral_browser_profile_dir
 from .profile import (
-    BinhManBaseConfig,
     BuildingCityConfig,
     BuildingPlan,
     CraftCityConfig,
@@ -193,6 +192,712 @@ def _clamp_level(raw: str | int, default: int = 10, lo: int = 1, hi: int = 35) -
     except (TypeError, ValueError):
         val = default
     return max(lo, min(hi, val))
+
+
+class _ManTabPanel:
+    """Panel dùng chung cho cả tab Bình Man và Gọi Man trên Desktop GUI."""
+
+    def __init__(self, app: "DThienHaApp", nb: ttk.Notebook, *, mode: str):
+        if mode not in ("binhman", "goiman"):
+            raise ValueError(f"Mode không hợp lệ: {mode}")
+        self.app = app
+        self.mode = mode
+        self.is_goi_man = mode == "goiman"
+        self.profile_attr = "goi_man" if self.is_goi_man else "binh_man"
+        self.title = "Gọi Man" if self.is_goi_man else "Bình Man"
+        self.icon = "📣" if self.is_goi_man else "🏹"
+        self.radius_attr = "near_radius" if self.is_goi_man else "radius"
+        self.radius_min = MIN_GOI_MAN_NEAR_RADIUS if self.is_goi_man else 1
+        self.radius_max = MAX_GOI_MAN_NEAR_RADIUS if self.is_goi_man else WORLD_MAP_SIZE
+        self.radius_default = DEFAULT_GOI_MAN_NEAR_RADIUS if self.is_goi_man else 30
+
+        self.tab = tk.Frame(nb, bg=BG)
+        nb.add(self.tab, text=f"{self.icon} {self.title}")
+
+        self._data: dict[str, Any] = {}
+        self._selected_base_id: str = ""
+        self._loading_base: bool = False
+        self._inspecting: bool = False
+
+        self.var_auto_claim = tk.BooleanVar(value=False)
+        self.var_caller_enabled = tk.BooleanVar(value=False)
+        self.var_interval = tk.IntVar(value=10)
+        self.var_radius = tk.IntVar(value=self.radius_default)
+        self.var_max_runs = tk.IntVar(value=0)
+        self.var_reinforce = tk.BooleanVar(value=False)
+        self.var_skip_wounded = tk.BooleanVar(value=False)
+        self.var_min_morale = tk.IntVar(value=20)
+        self.var_auto_train = tk.BooleanVar(value=False)
+        self.var_auto_move = tk.BooleanVar(value=True)
+        self.var_approach = tk.IntVar(value=2)
+        self.var_army_thr = tk.IntVar(value=30)
+        self.var_auto_balance = tk.BooleanVar(value=False)
+        self.var_auto_refill = tk.BooleanVar(value=False)
+        self.var_partial_refill = tk.BooleanVar(value=False)
+        self.var_auto_recruit = tk.BooleanVar(value=False)
+        self.var_res_pop = tk.IntVar(value=0)
+        self.var_res_gold = tk.IntVar(value=0)
+        self.var_sh_inf = tk.IntVar(value=0)
+        self.var_sh_cav = tk.IntVar(value=0)
+        self.var_sh_arc = tk.IntVar(value=0)
+        self._tribe_vars: dict[str, tk.BooleanVar] = {tid: tk.BooleanVar(value=False) for tid in MAN_ORDER}
+        self._army_order: list[str] = []
+        self._armies_present_ids: list[str] = []
+
+        for _v in (
+            self.var_radius,
+            self.var_max_runs,
+            self.var_reinforce,
+            self.var_skip_wounded,
+            self.var_min_morale,
+            self.var_auto_train,
+            self.var_auto_move,
+            self.var_approach,
+            self.var_army_thr,
+            self.var_auto_balance,
+            self.var_auto_refill,
+            self.var_partial_refill,
+            self.var_auto_recruit,
+            self.var_res_pop,
+            self.var_res_gold,
+            self.var_sh_inf,
+            self.var_sh_cav,
+            self.var_sh_arc,
+            *self._tribe_vars.values(),
+        ):
+            _v.trace_add("write", lambda *_a: self._on_editor_changed())
+
+        self._build_ui()
+
+    def _get_profile(self) -> Any:
+        if not self.app.current_session:
+            return None
+        return getattr(self.app.current_session.profile, self.profile_attr)
+
+    def _build_ui(self) -> None:
+        tab = self.tab
+        top = ttk.LabelFrame(tab, text=f"{self.icon} Điều khiển {self.title} Đa Căn Cứ", style="Card.TLabelframe")
+        top.pack(fill="x", padx=8, pady=(8, 4))
+        tr = tk.Frame(top, bg=CARD)
+        tr.pack(fill="x", padx=8, pady=(6, 2 if self.is_goi_man else 6))
+        claim_txt = "Tự đổi Phù hiệu" if self.is_goi_man else "Tự đổi Phù hiệu khi đủ mốc"
+        ttk.Checkbutton(tr, text=claim_txt, variable=self.var_auto_claim, command=self.app._schedule_auto_save).pack(side="left", padx=4)
+        tk.Label(tr, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+        ttk.Spinbox(tr, from_=2, to=600, textvariable=self.var_interval, width=5, command=self.app._schedule_auto_save).pack(side="left")
+        self.lbl_status = tk.Label(tr, text="", bg=CARD, fg=INFO, font=("Segoe UI", 9))
+        self.lbl_status.pack(side="left", padx=(10, 4))
+        self.btn_toggle = ttk.Button(
+            tr,
+            text=f"▶️ Bắt đầu {self.title}",
+            style="Success.TButton",
+            command=lambda: self.app._toggle_task(self.mode),
+        )
+        self.btn_toggle.pack(side="right", padx=2)
+        if not self.is_goi_man:
+            ttk.Button(tr, text="🏅 Đổi Phù hiệu", style="Action.TButton", command=self.on_claim_emblems).pack(side="right", padx=4)
+        scan_lbl = "🔍 Quét thử" if self.is_goi_man else "🔍 Quét mục tiêu"
+        ttk.Button(tr, text=scan_lbl, style="Action.TButton", command=self.on_scan).pack(side="right", padx=4)
+        ttk.Button(tr, text="🔄 Đồng bộ Căn cứ", style="Primary.TButton", command=self.on_sync).pack(side="right", padx=4)
+
+        self.cb_caller: Optional[_LabeledCombobox] = None
+        self.lbl_caller_status: Optional[tk.Label] = None
+        if self.is_goi_man:
+            tr2 = tk.Frame(top, bg=CARD)
+            tr2.pack(fill="x", padx=8, pady=(0, 6))
+            ttk.Checkbutton(tr2, text="Dùng Tài khoản Gọi hộ", variable=self.var_caller_enabled, command=self._on_global_changed).pack(side="left", padx=4)
+            self.cb_caller = _LabeledCombobox(
+                tr2,
+                {"": "-- Chọn tài khoản gọi hộ --"},
+                initial_key="",
+                width=28,
+                on_change=self._on_global_changed,
+            )
+            self.cb_caller.widget.pack(side="left", padx=4)
+            self.lbl_caller_status = tk.Label(
+                tr2,
+                text="Dừng cứng khi hết lệnh / hết phiên (không fallback)",
+                bg=CARD,
+                fg=MUTED,
+                font=("Segoe UI", 8),
+            )
+            self.lbl_caller_status.pack(side="left", padx=6)
+
+        mid = tk.Frame(tab, bg=BG)
+        mid.pack(fill="both", expand=True, padx=8, pady=4)
+        mid.columnconfigure(0, weight=2)
+        mid.columnconfigure(1, weight=3)
+        mid.rowconfigure(0, weight=1)
+
+        f_list = ttk.LabelFrame(mid, text="🗺️ Danh sách Căn cứ (nhấp đúp dòng để bật/tắt)", style="Card.TLabelframe")
+        f_list.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.bases_tree = ttk.Treeview(f_list, columns=("kind", "radius", "tribes"), show="tree headings", height=8)
+        self.bases_tree.heading("#0", text="Bật / Căn cứ")
+        self.bases_tree.heading("kind", text="Loại")
+        self.bases_tree.heading("radius", text="R gần" if self.is_goi_man else "R")
+        self.bases_tree.heading("tribes", text="Mục tiêu")
+        self.bases_tree.column("#0", width=155)
+        self.bases_tree.column("kind", width=65, anchor="center")
+        self.bases_tree.column("radius", width=48 if self.is_goi_man else 40, anchor="center")
+        self.bases_tree.column("tribes", width=130)
+        self.bases_tree.pack(fill="both", expand=True, padx=4, pady=4)
+        self.bases_tree.bind("<<TreeviewSelect>>", self._on_base_selected)
+        self.bases_tree.bind("<Double-1>", self._on_base_toggle)
+
+        f_cfg = ttk.LabelFrame(mid, text="⚙️ Cấu hình Căn cứ đang chọn (San đều → Bù lính → Luyện sĩ khí)", style="Card.TLabelframe")
+        f_cfg.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        r1 = tk.Frame(f_cfg, bg=CARD)
+        r1.pack(fill="x", padx=6, pady=3)
+        self.lbl_cur = tk.Label(r1, text="Chưa chọn căn cứ", bg=CARD, fg=INFO, font=("Segoe UI", 9, "bold"))
+        self.lbl_cur.pack(side="left")
+        ttk.Button(r1, text="💾 Lưu căn cứ", style="Primary.TButton", command=self.save_current_base).pack(side="right")
+        tk.Label(r1, text="Lượt max:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
+        ttk.Spinbox(r1, from_=0, to=9999, textvariable=self.var_max_runs, width=5).pack(side="right")
+        tk.Label(r1, text="R gần:" if self.is_goi_man else "R:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
+        ttk.Spinbox(r1, from_=self.radius_min, to=self.radius_max, textvariable=self.var_radius, width=4 if self.is_goi_man else 5).pack(side="right")
+
+        r_tr = tk.Frame(f_cfg, bg=CARD)
+        r_tr.pack(fill="x", padx=6, pady=2)
+        for idx, tid in enumerate(MAN_ORDER):
+            ttk.Checkbutton(
+                r_tr,
+                text=format_man_target_label(tid, include_troops=is_festival_man(tid)),
+                variable=self._tribe_vars[tid],
+            ).grid(row=idx // 5, column=idx % 5, sticky="w", padx=4, pady=1)
+
+        r2 = tk.Frame(f_cfg, bg=CARD)
+        r2.pack(fill="x", padx=6, pady=2)
+        if not self.is_goi_man:
+            ttk.Checkbutton(r2, text="Cho tiếp viện", variable=self.var_reinforce).pack(side="left", padx=3)
+        ttk.Checkbutton(r2, text="Bỏ qua trọng thương", variable=self.var_skip_wounded).pack(side="left", padx=3)
+        tk.Label(r2, text="SK tối thiểu:", bg=CARD, fg=MUTED).pack(side="left", padx=(6, 2))
+        ttk.Spinbox(r2, from_=20, to=100, textvariable=self.var_min_morale, width=4).pack(side="left")
+        ttk.Checkbutton(r2, text="Tự luyện SK", variable=self.var_auto_train).pack(side="left", padx=4)
+        self.cb_train_goal = _LabeledCombobox(r2, TRAIN_MORALE_GOALS, initial_key="60", width=11, on_change=self._on_editor_changed)
+        self.cb_train_goal.widget.pack(side="left", padx=2)
+
+        r_op = tk.Frame(f_cfg, bg=CARD)
+        r_op.pack(fill="x", padx=6, pady=2)
+        tk.Label(r_op, text="Thành quản quân (Trại):" if self.is_goi_man else "Thành quản quân:", bg=CARD, fg=MUTED).pack(side="left")
+        self.cb_from_city = _LabeledCombobox(r_op, {"": "--"}, initial_key="", width=16, on_change=self._on_from_city_changed)
+        self.cb_from_city.widget.pack(side="left", padx=4)
+        if not self.is_goi_man:
+            ttk.Checkbutton(r_op, text="Tự dời trại", variable=self.var_auto_move).pack(side="left", padx=4)
+            tk.Label(r_op, text="Cự ly:", bg=CARD, fg=MUTED).pack(side="left")
+            ttk.Spinbox(r_op, from_=0, to=20, textvariable=self.var_approach, width=3).pack(side="left", padx=2)
+        tk.Label(r_op, text="Hồi Thành %:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 0))
+        ttk.Spinbox(r_op, from_=0, to=95, textvariable=self.var_army_thr, width=3).pack(side="left", padx=2)
+
+        r_rf = tk.Frame(f_cfg, bg=CARD)
+        r_rf.pack(fill="x", padx=6, pady=2)
+        ttk.Checkbutton(r_rf, text="1. San đều", variable=self.var_auto_balance).pack(side="left", padx=2)
+        ttk.Checkbutton(r_rf, text="2. Tự bù quân", variable=self.var_auto_refill).pack(side="left", padx=2)
+        self.cb_refill_mode = _LabeledCombobox(r_rf, REFILL_MODES, initial_key="per_squad", width=13, on_change=self._on_editor_changed)
+        self.cb_refill_mode.widget.pack(side="left", padx=2)
+        ttk.Checkbutton(r_rf, text="Xuất thiếu", variable=self.var_partial_refill).pack(side="left", padx=2)
+        ttk.Checkbutton(r_rf, text="Chiêu binh", variable=self.var_auto_recruit).pack(side="left", padx=2)
+        tk.Label(r_rf, text="DT Dân:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
+        ttk.Entry(r_rf, textvariable=self.var_res_pop, width=6).pack(side="left")
+        tk.Label(r_rf, text="DT Vàng:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
+        ttk.Entry(r_rf, textvariable=self.var_res_gold, width=6).pack(side="left")
+
+        r_sh = tk.Frame(f_cfg, bg=CARD)
+        r_sh.pack(fill="x", padx=6, pady=1)
+        tk.Label(r_sh, text="Biên chế chung (Bộ/Kỵ/Cung):", bg=CARD, fg=MUTED).pack(side="left")
+        ttk.Entry(r_sh, textvariable=self.var_sh_inf, width=7).pack(side="left", padx=2)
+        ttk.Entry(r_sh, textvariable=self.var_sh_cav, width=7).pack(side="left", padx=2)
+        ttk.Entry(r_sh, textvariable=self.var_sh_arc, width=7).pack(side="left", padx=2)
+
+        self.armies_frame = ttk.LabelFrame(f_cfg, text="Đội quân xuất kích", style="Card.TLabelframe")
+        self.armies_frame.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        abar = tk.Frame(self.armies_frame, bg=CARD)
+        abar.pack(fill="x", padx=4, pady=(4, 2))
+        ttk.Button(abar, text="⬆️ Lên", style="Action.TButton", command=lambda: self._move_selected_army(-1)).pack(side="left", padx=(0, 3))
+        ttk.Button(abar, text="⬇️ Xuống", style="Action.TButton", command=lambda: self._move_selected_army(1)).pack(side="left", padx=2)
+        tk.Label(abar, text="Nhấp cột Chọn để tick; Lên/Xuống xếp Thứ tự Xuất quân", bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=6)
+        self.armies_tree = ttk.Treeview(
+            self.armies_frame,
+            columns=("slot", "sel", "officer", "units", "morale", "status"),
+            show="headings",
+            height=5,
+        )
+        self.armies_tree.heading("slot", text="#")
+        self.armies_tree.heading("sel", text="Chọn")
+        self.armies_tree.heading("officer", text="Võ tướng")
+        self.armies_tree.heading("units", text="Quân")
+        self.armies_tree.heading("morale", text="SK")
+        self.armies_tree.heading("status", text="Trạng thái")
+        self.armies_tree.column("slot", width=38, anchor="center")
+        self.armies_tree.column("sel", width=44, anchor="center")
+        self.armies_tree.column("officer", width=130)
+        self.armies_tree.column("units", width=70, anchor="e")
+        self.armies_tree.column("morale", width=42, anchor="center")
+        self.armies_tree.column("status", width=105)
+        self.armies_tree.pack(fill="both", expand=True, padx=4, pady=(0, 2))
+        self.lbl_armies_empty = tk.Label(
+            self.armies_frame,
+            text="Chưa có dữ liệu đội quân (bấm Đồng bộ Căn cứ).",
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 8),
+        )
+        self.lbl_armies_empty.pack(anchor="w", padx=6, pady=(0, 4))
+        self.armies_tree.bind("<ButtonRelease-1>", self._on_army_tree_click)
+
+        bot = tk.Frame(tab, bg=BG)
+        bot.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        bot.columnconfigure(0, weight=1)
+        bot.columnconfigure(1, weight=1)
+        bot.rowconfigure(0, weight=1)
+
+        scan_title = "📍 Bãi gần sẵn có & Nguồn toàn bản đồ" if self.is_goi_man else "📍 Xem trước mục tiêu"
+        f_scan = ttk.LabelFrame(bot, text=scan_title, style="Card.TLabelframe")
+        f_scan.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.lbl_map_counts: Optional[tk.Label] = None
+        if self.is_goi_man:
+            self.lbl_map_counts = tk.Label(f_scan, text="", bg=CARD, fg=INFO, font=("Segoe UI", 8), anchor="w")
+            self.lbl_map_counts.pack(fill="x", padx=6, pady=(3, 0))
+        self.scan_tree = ttk.Treeview(f_scan, columns=("coords", "dist", "march", "state"), show="tree headings", height=5 if self.is_goi_man else 6)
+        self.scan_tree.heading("#0", text="Mục tiêu")
+        self.scan_tree.heading("coords", text="Tọa độ")
+        self.scan_tree.heading("dist", text="Cách")
+        self.scan_tree.heading("march", text="Hành quân")
+        self.scan_tree.heading("state", text="Trạng thái")
+        self.scan_tree.column("#0", width=130)
+        self.scan_tree.column("coords", width=85, anchor="center")
+        self.scan_tree.column("dist", width=60, anchor="e")
+        self.scan_tree.column("march", width=75, anchor="e")
+        self.scan_tree.column("state", width=90, anchor="center")
+        self.scan_tree.pack(fill="both", expand=True, padx=4, pady=4)
+
+        f_log = ttk.LabelFrame(bot, text=f"📜 Nhật ký {self.title}", style="Card.TLabelframe")
+        f_log.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        bl = tk.Frame(f_log, bg=CARD)
+        bl.pack(fill="x", padx=6, pady=2)
+        ttk.Button(bl, text="🗑️ Xóa", style="Action.TButton", command=lambda: self.app._clear_logs(self.mode)).pack(side="right")
+        self.txt_logs = scrolledtext.ScrolledText(f_log, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled", height=6)
+        self.txt_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    def _on_global_changed(self) -> None:
+        if self._loading_base or self.app._syncing_ui or not self.is_goi_man:
+            return
+        prof = self._get_profile()
+        if prof is None or self.cb_caller is None:
+            return
+        prof.caller_enabled = bool(self.var_caller_enabled.get())
+        prof.caller_account_key = self.cb_caller.get_key().strip()
+        self.app._schedule_auto_save()
+
+    def _render_bases_tree(self) -> None:
+        prof = self._get_profile()
+        if prof is None:
+            return
+        self.bases_tree.delete(*self.bases_tree.get_children())
+        for bid, cfg in prof.bases.items():
+            mark = "☑" if cfg.enabled else "☐"
+            kind_lbl = "Trại" if cfg.base_kind == "outpost" else "Thành"
+            tribes = ", ".join(MAN_CATALOG[t]["title"] for t in cfg.man_types if t in MAN_CATALOG) or "—"
+            self.bases_tree.insert("", "end", iid=bid, text=f"{mark} {cfg.name or bid}", values=(kind_lbl, getattr(cfg, self.radius_attr), tribes))
+        if self._selected_base_id and self.bases_tree.exists(self._selected_base_id):
+            self.bases_tree.selection_set(self._selected_base_id)
+
+    def _render_armies_tree(self, owner_city_id: str, selected_ids: list[str]) -> None:
+        self.armies_tree.delete(*self.armies_tree.get_children(""))
+        armies = (self._data.get("armies_by_city") or {}).get(owner_city_id) or []
+        present_ids = [str(a.get("id") or "") for a in armies if isinstance(a, dict) and a.get("id")]
+        self._armies_present_ids = present_ids
+        clean_order = dedupe_army_ids(selected_ids)
+        self._army_order = clean_order
+        if not armies:
+            self.lbl_armies_empty.pack(anchor="w", padx=6, pady=(0, 4))
+            return
+        self.lbl_armies_empty.pack_forget()
+        active_order = filter_army_order_by_present(clean_order, present_ids)
+        order_pos = {aid: i for i, aid in enumerate(active_order)}
+        sel_set = set(clean_order)
+        for a in sort_armies_by_order(armies, clean_order):
+            aid = str(a.get("id") or "")
+            if not aid:
+                continue
+            slot_txt = f"#{order_pos[aid] + 1}" if aid in order_pos else "—"
+            mark = "☑" if aid in sel_set else "☐"
+            status = _format_army_status_label(a)
+            self.armies_tree.insert(
+                "",
+                "end",
+                iid=aid,
+                values=(slot_txt, mark, str(a.get("officerTitle") or aid), f"{a.get('units', 0):,}", a.get("morale", 0), status),
+            )
+
+    def _apply_army_order_change(self, new_order: list[str], focus_id: str) -> None:
+        self._army_order = new_order
+        prof = self._get_profile()
+        if prof is not None and self._selected_base_id:
+            cfg = prof.bases.get(self._selected_base_id)
+            if cfg:
+                owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
+                self._render_armies_tree(owner_cid, self._army_order)
+                if self.armies_tree.exists(focus_id):
+                    self.armies_tree.selection_set(focus_id)
+        self._on_editor_changed()
+
+    def _on_army_tree_click(self, event) -> None:
+        iid = self.armies_tree.identify_row(event.y)
+        col = self.armies_tree.identify_column(event.x)
+        if not iid or col != "#2":
+            return
+        active = filter_army_order_by_present(self._army_order, self._armies_present_ids)
+        checked = iid not in active
+        self._apply_army_order_change(toggle_army_id_order(active, iid, checked), iid)
+
+    def _move_selected_army(self, delta: int) -> None:
+        sel = self.armies_tree.selection()
+        if not sel:
+            return
+        aid = str(sel[0])
+        active = filter_army_order_by_present(self._army_order, self._armies_present_ids)
+        new_active = move_army_id_order(active, aid, delta)
+        if new_active == active and new_active == self._army_order:
+            return
+        self._apply_army_order_change(new_active, aid)
+
+    def _load_base_editor(self, bid: str) -> None:
+        prof = self._get_profile()
+        if prof is None or bid not in prof.bases:
+            return
+        cfg = prof.bases[bid]
+        self._selected_base_id = bid
+        self._loading_base = True
+        try:
+            kind_txt = "Doanh trại" if cfg.base_kind == "outpost" else "Thành trì"
+            self.lbl_cur.config(text=f"{kind_txt}: {cfg.name or bid}")
+            self.var_radius.set(int(getattr(cfg, self.radius_attr)))
+            self.var_max_runs.set(int(cfg.max_runs))
+            if not self.is_goi_man:
+                self.var_reinforce.set(bool(cfg.allow_reinforce))
+                self.var_auto_move.set(bool(cfg.auto_move_camp))
+                self.var_approach.set(int(cfg.approach_distance))
+            self.var_skip_wounded.set(bool(cfg.skip_wounded))
+            self.var_min_morale.set(int(cfg.min_morale))
+            self.var_auto_train.set(bool(cfg.auto_train_morale))
+            self.cb_train_goal.set_key(str(cfg.train_morale_goal))
+            self.var_army_thr.set(int(cfg.army_threshold))
+            self.var_auto_balance.set(bool(cfg.auto_balance))
+            self.var_auto_refill.set(bool(cfg.auto_refill))
+            self.cb_refill_mode.set_key(cfg.refill_mode or "per_squad")
+            self.var_partial_refill.set(bool(cfg.allow_partial_refill))
+            self.var_auto_recruit.set(bool(cfg.auto_recruit))
+            self.var_res_pop.set(int(cfg.recruit_reserve_pop))
+            self.var_res_gold.set(int(cfg.recruit_reserve_gold))
+            sh = cfg.shared_targets or {}
+            self.var_sh_inf.set(int(sh.get("infantry") or 0))
+            self.var_sh_cav.set(int(sh.get("cavalry") or 0))
+            self.var_sh_arc.set(int(sh.get("archery") or 0))
+            for tid, var in self._tribe_vars.items():
+                var.set(tid in cfg.man_types)
+            city_opts = {str(c["id"]): str(c["title"]) for c in (self._data.get("cities") or []) if c.get("id")}
+            owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
+            if not owner_cid and city_opts:
+                owner_cid = next(iter(city_opts))
+            self.cb_from_city.set_options(city_opts or {"": "--"}, selected_key=owner_cid)
+            self._render_armies_tree(owner_cid, cfg.army_ids)
+        finally:
+            self._loading_base = False
+
+    def _update_base_tree_row(self, bid: str) -> None:
+        prof = self._get_profile()
+        if prof is None or not bid:
+            return
+        cfg = prof.bases.get(bid)
+        if not cfg or not self.bases_tree.exists(bid):
+            return
+        mark = "☑" if cfg.enabled else "☐"
+        kind_lbl = "Trại" if cfg.base_kind == "outpost" else "Thành"
+        tribes = ", ".join(MAN_CATALOG[t]["title"] for t in cfg.man_types if t in MAN_CATALOG) or "—"
+        self.bases_tree.item(bid, text=f"{mark} {cfg.name or bid}", values=(kind_lbl, getattr(cfg, self.radius_attr), tribes))
+
+    def apply_editor_to_profile(self) -> bool:
+        prof = self._get_profile()
+        if self._loading_base or self.app._syncing_ui or prof is None or not self._selected_base_id:
+            return False
+        cfg = prof.bases.get(self._selected_base_id)
+        if not cfg:
+            return False
+        si = self.app._safe_int
+        setattr(cfg, self.radius_attr, max(self.radius_min, min(self.radius_max, si(self.var_radius, self.radius_default))))
+        cfg.max_runs = max(0, si(self.var_max_runs, 0))
+        if not self.is_goi_man:
+            cfg.allow_reinforce = bool(self.var_reinforce.get())
+            cfg.auto_move_camp = bool(self.var_auto_move.get())
+            cfg.approach_distance = max(0, min(20, si(self.var_approach, 2)))
+        cfg.skip_wounded = bool(self.var_skip_wounded.get())
+        cfg.min_morale = max(MIN_COMBAT_MORALE, min(100, si(self.var_min_morale, MIN_COMBAT_MORALE)))
+        cfg.auto_train_morale = bool(self.var_auto_train.get())
+        cfg.train_morale_goal = int(self.cb_train_goal.get_key() or 60)
+        cfg.army_threshold = max(0, min(95, si(self.var_army_thr, 30)))
+        cfg.auto_balance = bool(self.var_auto_balance.get())
+        cfg.auto_refill = bool(self.var_auto_refill.get())
+        cfg.refill_mode = self.cb_refill_mode.get_key() or "per_squad"
+        cfg.shared_targets = {
+            "infantry": max(0, si(self.var_sh_inf, 0)),
+            "cavalry": max(0, si(self.var_sh_cav, 0)),
+            "archery": max(0, si(self.var_sh_arc, 0)),
+        }
+        cfg.allow_partial_refill = bool(self.var_partial_refill.get())
+        cfg.auto_recruit = bool(self.var_auto_recruit.get())
+        cfg.recruit_reserve_pop = max(0, si(self.var_res_pop, 0))
+        cfg.recruit_reserve_gold = max(0, si(self.var_res_gold, 0))
+        if cfg.base_kind == "outpost":
+            cfg.from_city_id = self.cb_from_city.get_key().strip()
+        cfg.man_types = [tid for tid, v in self._tribe_vars.items() if v.get()]
+        if self._armies_present_ids:
+            cfg.army_ids = filter_army_order_by_present(self._army_order, self._armies_present_ids)
+        return True
+
+    def _on_editor_changed(self) -> None:
+        if self._loading_base or self.app._syncing_ui or not self.app.current_session:
+            return
+        if self.apply_editor_to_profile():
+            self._update_base_tree_row(self._selected_base_id)
+            self.app._schedule_auto_save()
+
+    def save_current_base(self) -> None:
+        if not self.app.current_session or not self._selected_base_id:
+            return
+        if not self.apply_editor_to_profile():
+            return
+        self.app.current_session.save_profile()
+        if self.bases_tree.exists(self._selected_base_id):
+            self._update_base_tree_row(self._selected_base_id)
+        else:
+            self._render_bases_tree()
+
+    def _on_base_selected(self, _evt: Any = None) -> None:
+        sel = self.bases_tree.selection()
+        if not sel:
+            return
+        next_bid = str(sel[0])
+        if not self._loading_base and self._selected_base_id and self._selected_base_id != next_bid:
+            self.save_current_base()
+        self._load_base_editor(next_bid)
+
+    def _on_base_toggle(self, _evt: Any = None) -> None:
+        prof = self._get_profile()
+        if prof is None:
+            return
+        sel = self.bases_tree.selection()
+        if not sel:
+            return
+        bid = str(sel[0])
+        cfg = prof.bases.get(bid)
+        if cfg:
+            cfg.enabled = not cfg.enabled
+            self.app.current_session.save_profile()
+            self._render_bases_tree()
+
+    def _on_from_city_changed(self) -> None:
+        if self._loading_base or self.app._syncing_ui:
+            return
+        self._loading_base = True
+        try:
+            self._army_order = []
+            self._armies_present_ids = []
+            self._render_armies_tree(self.cb_from_city.get_key().strip(), [])
+        finally:
+            self._loading_base = False
+        prof = self._get_profile()
+        if prof is not None and self._selected_base_id:
+            cfg = prof.bases.get(self._selected_base_id)
+            if cfg and cfg.base_kind == "outpost":
+                cfg.from_city_id = self.cb_from_city.get_key().strip()
+                cfg.army_ids = []
+                self.app._schedule_auto_save()
+
+    def _update_status_labels(self, data: dict[str, Any]) -> None:
+        if self.is_goi_man:
+            stock = (data or {}).get("token_stock") or {}
+            parts = [f"{MAN_TOKENS[t]['short_label']}: {stock.get(t, 0)}" for t in MAN_TOKEN_ORDER]
+            caller_stock = (data or {}).get("caller_token_stock")
+            if isinstance(caller_stock, dict):
+                c_parts = [f"{MAN_TOKENS[t]['short_label']}: {caller_stock.get(t, 0)}" for t in MAN_TOKEN_ORDER]
+                self.lbl_status.config(text=f"Lệnh [{' · '.join(parts)}] | Gọi hộ [{' · '.join(c_parts)}]", fg=INFO)
+            else:
+                self.lbl_status.config(text=f"Lệnh: {' · '.join(parts)}", fg=INFO)
+            if self.lbl_caller_status is not None and "caller_status" in (data or {}):
+                c_status = str(data.get("caller_status") or "")
+                if c_status:
+                    self.lbl_caller_status.config(text=c_status, fg=INFO)
+                else:
+                    self.lbl_caller_status.config(text="Dừng cứng khi hết lệnh / hết phiên (không fallback)", fg=MUTED)
+            if self.cb_caller is not None and "helper_candidates" in (data or {}):
+                candidates = data.get("helper_candidates") or []
+                opts = {"": "-- Chọn tài khoản gọi hộ --"}
+                for c in candidates:
+                    st = "Đã đăng nhập" if c.get("logged_in") else ("Hết phiên" if c.get("session_expired") else "Chưa đăng nhập")
+                    opts[str(c["key"])] = f"{c['key']} ({st})"
+                prof = self._get_profile()
+                cur_key = prof.caller_account_key if prof is not None else ""
+                self.cb_caller.set_options(opts, selected_key=cur_key)
+        else:
+            fest = (data or {}).get("festival") or {}
+            if not fest:
+                self.lbl_status.config(text="")
+                return
+            if fest.get("active") and fest.get("counters"):
+                cap = int(fest.get("cap") or 0)
+                parts = []
+                for c in fest["counters"].values():
+                    if not isinstance(c, dict):
+                        continue
+                    held = int(c.get("held") or 0)
+                    held_txt = f" (giữ {held})" if held else ""
+                    parts.append(f"{c.get('title')} {c.get('left', 0)}/{cap}{held_txt}")
+                self.lbl_status.config(text=f"Quân hội: {' · '.join(parts)}", fg=INFO)
+            elif fest.get("phase") == "before":
+                self.lbl_status.config(text="Quân hội: Chưa mở", fg=MUTED)
+            elif fest.get("error"):
+                self.lbl_status.config(text="Quân hội: Không tải được", fg=MUTED)
+            else:
+                self.lbl_status.config(text="Quân hội: Hết sự kiện", fg=MUTED)
+
+    def load_profile_into_ui(self, prof: Any) -> None:
+        self._data = {}
+        self._selected_base_id = ""
+        if self.is_goi_man:
+            self.lbl_status.config(text="")
+            if self.lbl_map_counts is not None:
+                self.lbl_map_counts.config(text="")
+            self.var_caller_enabled.set(bool(prof.caller_enabled))
+            if self.cb_caller is not None:
+                cur_key = str(prof.caller_account_key or "").strip()
+                opts = {"": "-- Chọn tài khoản gọi hộ --"}
+                if cur_key:
+                    opts[cur_key] = cur_key
+                self.cb_caller.set_options(opts, selected_key=cur_key)
+            if self.lbl_caller_status is not None:
+                self.lbl_caller_status.config(
+                    text="Dừng cứng khi hết lệnh / hết phiên (không fallback)",
+                    fg=MUTED,
+                )
+        else:
+            self._update_status_labels({})
+        self.scan_tree.delete(*self.scan_tree.get_children())
+        self.var_auto_claim.set(bool(prof.auto_claim_emblems))
+        self.var_interval.set(int(prof.interval_seconds))
+        self._render_bases_tree()
+        if prof.bases:
+            self._load_base_editor(next(iter(prof.bases)))
+        else:
+            self.lbl_cur.config(text="Chưa chọn căn cứ")
+            self._render_armies_tree("", [])
+
+    def save_ui_to_profile(self, prof: Any) -> None:
+        prof.auto_claim_emblems = bool(self.var_auto_claim.get())
+        if self.is_goi_man and self.cb_caller is not None:
+            prof.caller_enabled = bool(self.var_caller_enabled.get())
+            prof.caller_account_key = self.cb_caller.get_key().strip()
+        prof.interval_seconds = max(2.0, min(600.0, float(self.app._safe_int(self.var_interval, 10))))
+        if self.apply_editor_to_profile():
+            self._update_base_tree_row(self._selected_base_id)
+
+    def refresh_overview(self) -> None:
+        sess = self.app.current_session
+        if not sess or not sess.logged_in or self._inspecting:
+            return
+        self._inspecting = True
+        target_key = sess.key
+
+        def _work():
+            return sess.inspect_goi_man() if self.is_goi_man else sess.inspect_binh_man()
+
+        def _done(data, err):
+            self._inspecting = False
+            if err or not self.app.current_session or self.app.current_session.key != target_key:
+                return
+            self._data = data or {}
+            self._update_status_labels(self._data)
+            prof = self._get_profile()
+            if prof is not None and self._selected_base_id:
+                cfg = prof.bases.get(self._selected_base_id)
+                if cfg:
+                    owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
+                    selected_armies = list(self._army_order) if self._armies_present_ids else list(cfg.army_ids)
+                    self._render_armies_tree(owner_cid, selected_armies)
+
+        self.app._run_bg(_work, _done)
+
+    def on_sync(self) -> None:
+        sess = self.app.current_session
+        if not sess or not sess.logged_in:
+            return
+        self.save_current_base()
+
+        def _work():
+            return sess.sync_goi_man_bases() if self.is_goi_man else sess.sync_binh_man_bases()
+
+        def _done(data, err):
+            if err:
+                messagebox.showerror(f"Đồng bộ {self.title}", str(err))
+                return
+            self._data = data or {}
+            self._update_status_labels(self._data)
+            self._render_bases_tree()
+            prof = self._get_profile()
+            if self._selected_base_id:
+                self._load_base_editor(self._selected_base_id)
+            elif prof is not None and prof.bases:
+                self._load_base_editor(next(iter(prof.bases)))
+
+        self.app._run_bg(_work, _done)
+
+    def on_scan(self) -> None:
+        sess = self.app.current_session
+        if not sess or not sess.logged_in or not self._selected_base_id:
+            return
+        self.save_current_base()
+        bid = self._selected_base_id
+
+        def _work():
+            return sess.scan_goi_man_targets(bid) if self.is_goi_man else sess.scan_man_targets(bid)
+
+        def _done(data, err):
+            if err:
+                messagebox.showerror(f"Quét {self.title}", str(err))
+                return
+            payload = data or {}
+            if self.is_goi_man:
+                self._update_status_labels(payload)
+                if self.lbl_map_counts is not None:
+                    counts = payload.get("map_counts") or {}
+                    c_txt = " · ".join(f"{format_man_target_label(k)}: {v} bãi" for k, v in counts.items())
+                    self.lbl_map_counts.config(text=f"Nguồn toàn bản đồ: {c_txt}" if c_txt else "")
+            self.scan_tree.delete(*self.scan_tree.get_children())
+            for s in payload.get("sites") or []:
+                st_lbl = "Đang đánh" if s.get("fighting") else "Trống"
+                camp = str(s.get("camp") or "")
+                lbl = format_man_target_label(camp) if camp in MAN_CATALOG else str(s.get("title") or camp)
+                march_lbl = format_duration_s(s["march_seconds"]) if s.get("march_seconds") is not None else "—"
+                self.scan_tree.insert("", "end", text=lbl, values=(f"({s.get('x')}, {s.get('y')})", f"{s.get('distance')} ô", march_lbl, st_lbl))
+            if self.is_goi_man and payload.get("caller_error"):
+                messagebox.showwarning("Tài khoản Gọi hộ", str(payload["caller_error"]))
+
+        self.app._run_bg(_work, _done)
+
+    def on_claim_emblems(self) -> None:
+        sess = self.app.current_session
+        if not sess or not sess.logged_in:
+            return
+
+        def _work():
+            return sess.manual_claim_man_emblems()
+
+        def _done(data, err):
+            if err:
+                messagebox.showerror("Đổi Phù hiệu", str(err))
+                return
+            cnt = len((data or {}).get("claimed") or [])
+            messagebox.showinfo("Đổi Phù hiệu", f"Đã đổi {cnt} mốc Phù hiệu Man tộc.")
+
+        self.app._run_bg(_work, _done)
 
 
 class DThienHaApp(tk.Tk):
@@ -445,9 +1150,9 @@ class DThienHaApp(tk.Tk):
         except Exception:
             return
         if selected is getattr(self, "tab_binhman", None):
-            self._refresh_bm_overview()
+            self.bm_panel.refresh_overview()
         elif selected is getattr(self, "tab_goiman", None):
-            self._refresh_gm_overview()
+            self.gm_panel.refresh_overview()
 
     # -----------------------------------------------------------------------
     # TAB 1: NỘI CHÍNH & NGHIÊN CỨU
@@ -949,339 +1654,8 @@ class DThienHaApp(tk.Tk):
         self.txt_tp_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
     # -----------------------------------------------------------------------
-    # TAB: BÌNH MAN ĐA CĂN CỨ
+    # TAB: BÌNH MAN & GỌI MAN ĐA CĂN CỨ (DÙNG CHUNG _ManTabPanel)
     # -----------------------------------------------------------------------
-    def _build_tab_binhman(self, nb: ttk.Notebook) -> None:
-        tab = tk.Frame(nb, bg=BG)
-        self.tab_binhman = tab
-        nb.add(tab, text="🏹 Bình Man")
-
-        self._bm_data: dict[str, Any] = {}
-        self._bm_selected_base_id: str = ""
-        self._bm_loading_base: bool = False
-        self._bm_inspecting: bool = False
-        self.var_bm_auto_claim = tk.BooleanVar(value=False)
-        self.var_bm_interval = tk.IntVar(value=10)
-        self.var_bm_radius = tk.IntVar(value=30)
-        self.var_bm_max_runs = tk.IntVar(value=0)
-        self.var_bm_reinforce = tk.BooleanVar(value=False)
-        self.var_bm_skip_wounded = tk.BooleanVar(value=False)
-        self.var_bm_min_morale = tk.IntVar(value=20)
-        self.var_bm_auto_train = tk.BooleanVar(value=False)
-        self.var_bm_auto_move = tk.BooleanVar(value=True)
-        self.var_bm_approach = tk.IntVar(value=2)
-        self.var_bm_army_thr = tk.IntVar(value=30)
-        self.var_bm_auto_refill = tk.BooleanVar(value=False)
-        self.var_bm_partial_refill = tk.BooleanVar(value=False)
-        self.var_bm_auto_balance = tk.BooleanVar(value=False)
-        self.var_bm_auto_recruit = tk.BooleanVar(value=False)
-        self.var_bm_res_pop = tk.IntVar(value=0)
-        self.var_bm_res_gold = tk.IntVar(value=0)
-        self.var_bm_sh_inf = tk.IntVar(value=0)
-        self.var_bm_sh_cav = tk.IntVar(value=0)
-        self.var_bm_sh_arc = tk.IntVar(value=0)
-        self._bm_tribe_vars: dict[str, tk.BooleanVar] = {tid: tk.BooleanVar(value=False) for tid in MAN_ORDER}
-        self._bm_army_order: list[str] = []
-        self._bm_armies_present_ids: list[str] = []
-        for _v in (
-            self.var_bm_radius,
-            self.var_bm_max_runs,
-            self.var_bm_reinforce,
-            self.var_bm_skip_wounded,
-            self.var_bm_min_morale,
-            self.var_bm_auto_train,
-            self.var_bm_auto_move,
-            self.var_bm_approach,
-            self.var_bm_army_thr,
-            self.var_bm_auto_refill,
-            self.var_bm_partial_refill,
-            self.var_bm_auto_balance,
-            self.var_bm_auto_recruit,
-            self.var_bm_res_pop,
-            self.var_bm_res_gold,
-            self.var_bm_sh_inf,
-            self.var_bm_sh_cav,
-            self.var_bm_sh_arc,
-            *self._bm_tribe_vars.values(),
-        ):
-            _v.trace_add("write", lambda *_a: self._on_bm_editor_changed())
-
-        top = ttk.LabelFrame(tab, text="🏹 Điều khiển Bình Man Đa Căn Cứ", style="Card.TLabelframe")
-        top.pack(fill="x", padx=8, pady=(8, 4))
-        tr = tk.Frame(top, bg=CARD)
-        tr.pack(fill="x", padx=8, pady=6)
-        ttk.Checkbutton(tr, text="Tự đổi Phù hiệu khi đủ mốc", variable=self.var_bm_auto_claim, command=self._schedule_auto_save).pack(side="left", padx=4)
-        tk.Label(tr, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
-        ttk.Spinbox(tr, from_=2, to=600, textvariable=self.var_bm_interval, width=5, command=self._schedule_auto_save).pack(side="left")
-        self.lbl_bm_festival = tk.Label(tr, text="", bg=CARD, fg=INFO, font=("Segoe UI", 9))
-        self.lbl_bm_festival.pack(side="left", padx=(10, 4))
-        self.btn_tgl_bm = ttk.Button(tr, text="▶️ Bắt đầu Bình Man", style="Success.TButton", command=lambda: self._toggle_task("binhman"))
-        self.btn_tgl_bm.pack(side="right", padx=2)
-        ttk.Button(tr, text="🏅 Đổi Phù hiệu", style="Action.TButton", command=self._on_bm_claim_emblems).pack(side="right", padx=4)
-        ttk.Button(tr, text="🔍 Quét mục tiêu", style="Action.TButton", command=self._on_bm_scan).pack(side="right", padx=4)
-        ttk.Button(tr, text="🔄 Đồng bộ Căn cứ", style="Primary.TButton", command=self._on_bm_sync).pack(side="right", padx=4)
-
-        mid = tk.Frame(tab, bg=BG)
-        mid.pack(fill="both", expand=True, padx=8, pady=4)
-        mid.columnconfigure(0, weight=2)
-        mid.columnconfigure(1, weight=3)
-        mid.rowconfigure(0, weight=1)
-
-        f_list = ttk.LabelFrame(mid, text="🗺️ Danh sách Căn cứ (nhấp đúp dòng để bật/tắt)", style="Card.TLabelframe")
-        f_list.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        self.bm_bases_tree = ttk.Treeview(f_list, columns=("kind", "radius", "tribes"), show="tree headings", height=8)
-        self.bm_bases_tree.heading("#0", text="Bật / Căn cứ")
-        self.bm_bases_tree.heading("kind", text="Loại")
-        self.bm_bases_tree.heading("radius", text="R")
-        self.bm_bases_tree.heading("tribes", text="Mục tiêu")
-        self.bm_bases_tree.column("#0", width=155)
-        self.bm_bases_tree.column("kind", width=65, anchor="center")
-        self.bm_bases_tree.column("radius", width=40, anchor="center")
-        self.bm_bases_tree.column("tribes", width=130)
-        self.bm_bases_tree.pack(fill="both", expand=True, padx=4, pady=4)
-        self.bm_bases_tree.bind("<<TreeviewSelect>>", self._on_bm_base_selected)
-        self.bm_bases_tree.bind("<Double-1>", self._on_bm_base_toggle)
-
-        f_cfg = ttk.LabelFrame(mid, text="⚙️ Cấu hình Căn cứ đang chọn", style="Card.TLabelframe")
-        f_cfg.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        r1 = tk.Frame(f_cfg, bg=CARD)
-        r1.pack(fill="x", padx=6, pady=3)
-        self.lbl_bm_cur = tk.Label(r1, text="Chưa chọn căn cứ", bg=CARD, fg=INFO, font=("Segoe UI", 9, "bold"))
-        self.lbl_bm_cur.pack(side="left")
-        ttk.Button(r1, text="💾 Lưu căn cứ", style="Primary.TButton", command=self._save_bm_current_base).pack(side="right")
-        tk.Label(r1, text="Lượt max:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
-        ttk.Spinbox(r1, from_=0, to=9999, textvariable=self.var_bm_max_runs, width=5).pack(side="right")
-        tk.Label(r1, text="R:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
-        ttk.Spinbox(r1, from_=1, to=512, textvariable=self.var_bm_radius, width=5).pack(side="right")
-
-        r_tr = tk.Frame(f_cfg, bg=CARD)
-        r_tr.pack(fill="x", padx=6, pady=2)
-        for idx, tid in enumerate(MAN_ORDER):
-            ttk.Checkbutton(
-                r_tr,
-                text=format_man_target_label(tid, include_troops=is_festival_man(tid)),
-                variable=self._bm_tribe_vars[tid],
-            ).grid(row=idx // 5, column=idx % 5, sticky="w", padx=4, pady=1)
-
-        r2 = tk.Frame(f_cfg, bg=CARD)
-        r2.pack(fill="x", padx=6, pady=2)
-        ttk.Checkbutton(r2, text="Cho tiếp viện", variable=self.var_bm_reinforce).pack(side="left", padx=3)
-        ttk.Checkbutton(r2, text="Bỏ qua trọng thương", variable=self.var_bm_skip_wounded).pack(side="left", padx=3)
-        tk.Label(r2, text="SK tối thiểu:", bg=CARD, fg=MUTED).pack(side="left", padx=(6, 2))
-        ttk.Spinbox(r2, from_=20, to=100, textvariable=self.var_bm_min_morale, width=4).pack(side="left")
-        ttk.Checkbutton(r2, text="Tự luyện SK", variable=self.var_bm_auto_train).pack(side="left", padx=4)
-        self.cb_bm_train_goal = _LabeledCombobox(r2, TRAIN_MORALE_GOALS, initial_key="60", width=11, on_change=self._on_bm_editor_changed)
-        self.cb_bm_train_goal.widget.pack(side="left", padx=2)
-
-        r_op = tk.Frame(f_cfg, bg=CARD)
-        r_op.pack(fill="x", padx=6, pady=2)
-        tk.Label(r_op, text="Thành quản quân:", bg=CARD, fg=MUTED).pack(side="left")
-        self.cb_bm_from_city = _LabeledCombobox(r_op, {"": "--"}, initial_key="", width=16, on_change=self._on_bm_from_city_changed)
-        self.cb_bm_from_city.widget.pack(side="left", padx=4)
-        ttk.Checkbutton(r_op, text="Tự dời trại", variable=self.var_bm_auto_move).pack(side="left", padx=4)
-        tk.Label(r_op, text="Cự ly:", bg=CARD, fg=MUTED).pack(side="left")
-        ttk.Spinbox(r_op, from_=0, to=20, textvariable=self.var_bm_approach, width=3).pack(side="left", padx=2)
-        tk.Label(r_op, text="Hồi Thành %:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 0))
-        ttk.Spinbox(r_op, from_=0, to=95, textvariable=self.var_bm_army_thr, width=3).pack(side="left", padx=2)
-
-        r_rf = tk.Frame(f_cfg, bg=CARD)
-        r_rf.pack(fill="x", padx=6, pady=2)
-        ttk.Checkbutton(r_rf, text="Tự bù quân", variable=self.var_bm_auto_refill).pack(side="left", padx=2)
-        self.cb_bm_refill_mode = _LabeledCombobox(r_rf, REFILL_MODES, initial_key="per_squad", width=13, on_change=self._on_bm_editor_changed)
-        self.cb_bm_refill_mode.widget.pack(side="left", padx=2)
-        ttk.Checkbutton(r_rf, text="Xuất thiếu", variable=self.var_bm_partial_refill).pack(side="left", padx=2)
-        ttk.Checkbutton(r_rf, text="San đều", variable=self.var_bm_auto_balance).pack(side="left", padx=2)
-        ttk.Checkbutton(r_rf, text="Chiêu binh", variable=self.var_bm_auto_recruit).pack(side="left", padx=2)
-        tk.Label(r_rf, text="DT Dân:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
-        ttk.Entry(r_rf, textvariable=self.var_bm_res_pop, width=6).pack(side="left")
-        tk.Label(r_rf, text="DT Vàng:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
-        ttk.Entry(r_rf, textvariable=self.var_bm_res_gold, width=6).pack(side="left")
-
-        r_sh = tk.Frame(f_cfg, bg=CARD)
-        r_sh.pack(fill="x", padx=6, pady=1)
-        tk.Label(r_sh, text="Biên chế chung (Bộ/Kỵ/Cung):", bg=CARD, fg=MUTED).pack(side="left")
-        ttk.Entry(r_sh, textvariable=self.var_bm_sh_inf, width=7).pack(side="left", padx=2)
-        ttk.Entry(r_sh, textvariable=self.var_bm_sh_cav, width=7).pack(side="left", padx=2)
-        ttk.Entry(r_sh, textvariable=self.var_bm_sh_arc, width=7).pack(side="left", padx=2)
-
-        self.bm_armies_frame = ttk.LabelFrame(f_cfg, text="Đội quân xuất kích", style="Card.TLabelframe")
-        self.bm_armies_frame.pack(fill="both", expand=True, padx=6, pady=(2, 6))
-        bm_abar = tk.Frame(self.bm_armies_frame, bg=CARD)
-        bm_abar.pack(fill="x", padx=4, pady=(4, 2))
-        ttk.Button(bm_abar, text="⬆️ Lên", style="Action.TButton", command=lambda: self._move_bm_selected_army(-1)).pack(side="left", padx=(0, 3))
-        ttk.Button(bm_abar, text="⬇️ Xuống", style="Action.TButton", command=lambda: self._move_bm_selected_army(1)).pack(side="left", padx=2)
-        tk.Label(bm_abar, text="Nhấp cột Chọn để tick; Lên/Xuống xếp Thứ tự Xuất quân", bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=6)
-        self.bm_armies_tree = ttk.Treeview(
-            self.bm_armies_frame,
-            columns=("slot", "sel", "officer", "units", "morale", "status"),
-            show="headings",
-            height=5,
-        )
-        self.bm_armies_tree.heading("slot", text="#")
-        self.bm_armies_tree.heading("sel", text="Chọn")
-        self.bm_armies_tree.heading("officer", text="Võ tướng")
-        self.bm_armies_tree.heading("units", text="Quân")
-        self.bm_armies_tree.heading("morale", text="SK")
-        self.bm_armies_tree.heading("status", text="Trạng thái")
-        self.bm_armies_tree.column("slot", width=38, anchor="center")
-        self.bm_armies_tree.column("sel", width=44, anchor="center")
-        self.bm_armies_tree.column("officer", width=130)
-        self.bm_armies_tree.column("units", width=70, anchor="e")
-        self.bm_armies_tree.column("morale", width=42, anchor="center")
-        self.bm_armies_tree.column("status", width=105)
-        self.bm_armies_tree.pack(fill="both", expand=True, padx=4, pady=(0, 2))
-        self.lbl_bm_armies_empty = tk.Label(
-            self.bm_armies_frame,
-            text="Chưa có dữ liệu đội quân (bấm Đồng bộ Căn cứ).",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 8),
-        )
-        self.lbl_bm_armies_empty.pack(anchor="w", padx=6, pady=(0, 4))
-        self.bm_armies_tree.bind("<ButtonRelease-1>", self._on_bm_army_tree_click)
-
-        bot = tk.Frame(tab, bg=BG)
-        bot.pack(fill="both", expand=True, padx=8, pady=(4, 8))
-        bot.columnconfigure(0, weight=1)
-        bot.columnconfigure(1, weight=1)
-        bot.rowconfigure(0, weight=1)
-
-        f_scan = ttk.LabelFrame(bot, text="📍 Xem trước mục tiêu", style="Card.TLabelframe")
-        f_scan.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        self.bm_scan_tree = ttk.Treeview(f_scan, columns=("coords", "dist", "march", "state"), show="tree headings", height=6)
-        self.bm_scan_tree.heading("#0", text="Mục tiêu")
-        self.bm_scan_tree.heading("coords", text="Tọa độ")
-        self.bm_scan_tree.heading("dist", text="Cách")
-        self.bm_scan_tree.heading("march", text="Hành quân")
-        self.bm_scan_tree.heading("state", text="Trạng thái")
-        self.bm_scan_tree.column("#0", width=130)
-        self.bm_scan_tree.column("coords", width=85, anchor="center")
-        self.bm_scan_tree.column("dist", width=60, anchor="e")
-        self.bm_scan_tree.column("march", width=75, anchor="e")
-        self.bm_scan_tree.column("state", width=90, anchor="center")
-        self.bm_scan_tree.pack(fill="both", expand=True, padx=4, pady=4)
-
-        f_log = ttk.LabelFrame(bot, text="📜 Nhật ký Bình Man", style="Card.TLabelframe")
-        f_log.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        bl = tk.Frame(f_log, bg=CARD)
-        bl.pack(fill="x", padx=6, pady=2)
-        ttk.Button(bl, text="🗑️ Xóa", style="Action.TButton", command=lambda: self._clear_logs("binhman")).pack(side="right")
-        self.txt_bm_logs = scrolledtext.ScrolledText(f_log, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled", height=6)
-        self.txt_bm_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-
-    def _render_bm_bases_tree(self) -> None:
-        if not self.current_session:
-            return
-        self.bm_bases_tree.delete(*self.bm_bases_tree.get_children())
-        bm = self.current_session.profile.binh_man
-        for bid, cfg in bm.bases.items():
-            mark = "☑" if cfg.enabled else "☐"
-            kind_lbl = "Trại" if cfg.base_kind == "outpost" else "Thành"
-            tribes = ", ".join(MAN_CATALOG[t]["title"] for t in cfg.man_types if t in MAN_CATALOG) or "—"
-            self.bm_bases_tree.insert("", "end", iid=bid, text=f"{mark} {cfg.name or bid}", values=(kind_lbl, cfg.radius, tribes))
-        if self._bm_selected_base_id and self.bm_bases_tree.exists(self._bm_selected_base_id):
-            self.bm_bases_tree.selection_set(self._bm_selected_base_id)
-
-    def _render_bm_armies_tree(self, owner_city_id: str, selected_ids: list[str]) -> None:
-        self.bm_armies_tree.delete(*self.bm_armies_tree.get_children(""))
-        armies = (self._bm_data.get("armies_by_city") or {}).get(owner_city_id) or []
-        present_ids = [str(a.get("id") or "") for a in armies if isinstance(a, dict) and a.get("id")]
-        self._bm_armies_present_ids = present_ids
-        clean_order = dedupe_army_ids(selected_ids)
-        self._bm_army_order = clean_order
-        if not armies:
-            self.lbl_bm_armies_empty.pack(anchor="w", padx=6, pady=(0, 4))
-            return
-        self.lbl_bm_armies_empty.pack_forget()
-        active_order = filter_army_order_by_present(clean_order, present_ids)
-        order_pos = {aid: i for i, aid in enumerate(active_order)}
-        sel_set = set(clean_order)
-        for a in sort_armies_by_order(armies, clean_order):
-            aid = str(a.get("id") or "")
-            if not aid:
-                continue
-            slot_txt = f"#{order_pos[aid] + 1}" if aid in order_pos else "—"
-            mark = "☑" if aid in sel_set else "☐"
-            status = _format_army_status_label(a)
-            self.bm_armies_tree.insert(
-                "",
-                "end",
-                iid=aid,
-                values=(slot_txt, mark, str(a.get("officerTitle") or aid), f"{a.get('units', 0):,}", a.get("morale", 0), status),
-            )
-
-    def _apply_bm_army_order_change(self, new_order: list[str], focus_id: str) -> None:
-        self._bm_army_order = new_order
-        if self.current_session and self._bm_selected_base_id:
-            cfg = self.current_session.profile.binh_man.bases.get(self._bm_selected_base_id)
-            if cfg:
-                owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
-                self._render_bm_armies_tree(owner_cid, self._bm_army_order)
-                if self.bm_armies_tree.exists(focus_id):
-                    self.bm_armies_tree.selection_set(focus_id)
-        self._on_bm_editor_changed()
-
-    def _on_bm_army_tree_click(self, event) -> None:
-        iid = self.bm_armies_tree.identify_row(event.y)
-        col = self.bm_armies_tree.identify_column(event.x)
-        if not iid or col != "#2":
-            return
-        active = filter_army_order_by_present(self._bm_army_order, self._bm_armies_present_ids)
-        checked = iid not in active
-        self._apply_bm_army_order_change(toggle_army_id_order(active, iid, checked), iid)
-
-    def _move_bm_selected_army(self, delta: int) -> None:
-        sel = self.bm_armies_tree.selection()
-        if not sel:
-            return
-        aid = str(sel[0])
-        active = filter_army_order_by_present(self._bm_army_order, self._bm_armies_present_ids)
-        new_active = move_army_id_order(active, aid, delta)
-        if new_active == active and new_active == self._bm_army_order:
-            return
-        self._apply_bm_army_order_change(new_active, aid)
-
-    def _load_bm_base_editor(self, bid: str) -> None:
-        if not self.current_session or bid not in self.current_session.profile.binh_man.bases:
-            return
-        cfg = self.current_session.profile.binh_man.bases[bid]
-        self._bm_selected_base_id = bid
-        self._bm_loading_base = True
-        try:
-            kind_txt = "Doanh trại" if cfg.base_kind == "outpost" else "Thành trì"
-            self.lbl_bm_cur.config(text=f"{kind_txt}: {cfg.name or bid}")
-            self.var_bm_radius.set(int(cfg.radius))
-            self.var_bm_max_runs.set(int(cfg.max_runs))
-            self.var_bm_reinforce.set(bool(cfg.allow_reinforce))
-            self.var_bm_skip_wounded.set(bool(cfg.skip_wounded))
-            self.var_bm_min_morale.set(int(cfg.min_morale))
-            self.var_bm_auto_train.set(bool(cfg.auto_train_morale))
-            self.cb_bm_train_goal.set_key(str(cfg.train_morale_goal))
-            self.var_bm_auto_move.set(bool(cfg.auto_move_camp))
-            self.var_bm_approach.set(int(cfg.approach_distance))
-            self.var_bm_army_thr.set(int(cfg.army_threshold))
-            self.var_bm_auto_refill.set(bool(cfg.auto_refill))
-            self.cb_bm_refill_mode.set_key(cfg.refill_mode or "per_squad")
-            self.var_bm_partial_refill.set(bool(cfg.allow_partial_refill))
-            self.var_bm_auto_balance.set(bool(cfg.auto_balance))
-            self.var_bm_auto_recruit.set(bool(cfg.auto_recruit))
-            self.var_bm_res_pop.set(int(cfg.recruit_reserve_pop))
-            self.var_bm_res_gold.set(int(cfg.recruit_reserve_gold))
-            sh = cfg.shared_targets or {}
-            self.var_bm_sh_inf.set(int(sh.get("infantry") or 0))
-            self.var_bm_sh_cav.set(int(sh.get("cavalry") or 0))
-            self.var_bm_sh_arc.set(int(sh.get("archery") or 0))
-            for tid, var in self._bm_tribe_vars.items():
-                var.set(tid in cfg.man_types)
-            city_opts = {str(c["id"]): str(c["title"]) for c in (self._bm_data.get("cities") or []) if c.get("id")}
-            owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
-            if not owner_cid and city_opts:
-                owner_cid = next(iter(city_opts))
-            self.cb_bm_from_city.set_options(city_opts or {"": "--"}, selected_key=owner_cid)
-            self._render_bm_armies_tree(owner_cid, cfg.army_ids)
-        finally:
-            self._bm_loading_base = False
-
     @staticmethod
     def _safe_int(var: tk.Variable, default: int) -> int:
         try:
@@ -1295,768 +1669,15 @@ class DThienHaApp(tk.Tk):
         except (TypeError, ValueError):
             return default
 
-    def _update_bm_base_tree_row(self, bid: str) -> None:
-        if not self.current_session or not bid:
-            return
-        cfg = self.current_session.profile.binh_man.bases.get(bid)
-        if not cfg or not self.bm_bases_tree.exists(bid):
-            return
-        mark = "☑" if cfg.enabled else "☐"
-        kind_lbl = "Trại" if cfg.base_kind == "outpost" else "Thành"
-        tribes = ", ".join(MAN_CATALOG[t]["title"] for t in cfg.man_types if t in MAN_CATALOG) or "—"
-        self.bm_bases_tree.item(bid, text=f"{mark} {cfg.name or bid}", values=(kind_lbl, cfg.radius, tribes))
+    def _build_tab_binhman(self, nb: ttk.Notebook) -> None:
+        self.bm_panel = _ManTabPanel(self, nb, mode="binhman")
+        self.tab_binhman = self.bm_panel.tab
+        self.btn_tgl_bm = self.bm_panel.btn_toggle
 
-    def _apply_bm_editor_to_profile(self) -> bool:
-        if (
-            self._bm_loading_base
-            or self._syncing_ui
-            or not self.current_session
-            or not self._bm_selected_base_id
-        ):
-            return False
-        bid = self._bm_selected_base_id
-        cfg = self.current_session.profile.binh_man.bases.get(bid)
-        if not cfg:
-            return False
-        cfg.radius = max(1, min(WORLD_MAP_SIZE, self._safe_int(self.var_bm_radius, 30)))
-        cfg.max_runs = max(0, self._safe_int(self.var_bm_max_runs, 0))
-        cfg.allow_reinforce = bool(self.var_bm_reinforce.get())
-        cfg.skip_wounded = bool(self.var_bm_skip_wounded.get())
-        cfg.min_morale = max(MIN_COMBAT_MORALE, min(100, self._safe_int(self.var_bm_min_morale, MIN_COMBAT_MORALE)))
-        cfg.auto_train_morale = bool(self.var_bm_auto_train.get())
-        cfg.train_morale_goal = int(self.cb_bm_train_goal.get_key() or 60)
-        cfg.auto_move_camp = bool(self.var_bm_auto_move.get())
-        cfg.approach_distance = max(0, min(20, self._safe_int(self.var_bm_approach, 2)))
-        cfg.army_threshold = max(0, min(95, self._safe_int(self.var_bm_army_thr, 30)))
-        cfg.auto_refill = bool(self.var_bm_auto_refill.get())
-        cfg.refill_mode = self.cb_bm_refill_mode.get_key() or "per_squad"
-        cfg.shared_targets = {
-            "infantry": max(0, self._safe_int(self.var_bm_sh_inf, 0)),
-            "cavalry": max(0, self._safe_int(self.var_bm_sh_cav, 0)),
-            "archery": max(0, self._safe_int(self.var_bm_sh_arc, 0)),
-        }
-        cfg.allow_partial_refill = bool(self.var_bm_partial_refill.get())
-        cfg.auto_balance = bool(self.var_bm_auto_balance.get())
-        cfg.auto_recruit = bool(self.var_bm_auto_recruit.get())
-        cfg.recruit_reserve_pop = max(0, self._safe_int(self.var_bm_res_pop, 0))
-        cfg.recruit_reserve_gold = max(0, self._safe_int(self.var_bm_res_gold, 0))
-        if cfg.base_kind == "outpost":
-            cfg.from_city_id = self.cb_bm_from_city.get_key().strip()
-        cfg.man_types = [tid for tid, v in self._bm_tribe_vars.items() if v.get()]
-        if self._bm_armies_present_ids:
-            cfg.army_ids = filter_army_order_by_present(self._bm_army_order, self._bm_armies_present_ids)
-        return True
-
-    def _on_bm_editor_changed(self) -> None:
-        if self._bm_loading_base or self._syncing_ui or not self.current_session:
-            return
-        if self._apply_bm_editor_to_profile():
-            self._update_bm_base_tree_row(self._bm_selected_base_id)
-            self._schedule_auto_save()
-
-    def _save_bm_current_base(self) -> None:
-        if not self.current_session or not self._bm_selected_base_id:
-            return
-        if not self._apply_bm_editor_to_profile():
-            return
-        self.current_session.save_profile()
-        bid = self._bm_selected_base_id
-        if self.bm_bases_tree.exists(bid):
-            self._update_bm_base_tree_row(bid)
-        else:
-            self._render_bm_bases_tree()
-
-    def _on_bm_base_selected(self, _evt: Any = None) -> None:
-        sel = self.bm_bases_tree.selection()
-        if not sel:
-            return
-        next_bid = str(sel[0])
-        if (
-            not self._bm_loading_base
-            and self._bm_selected_base_id
-            and self._bm_selected_base_id != next_bid
-        ):
-            self._save_bm_current_base()
-        self._load_bm_base_editor(next_bid)
-
-    def _on_bm_base_toggle(self, _evt: Any = None) -> None:
-        if not self.current_session:
-            return
-        sel = self.bm_bases_tree.selection()
-        if not sel:
-            return
-        bid = str(sel[0])
-        cfg = self.current_session.profile.binh_man.bases.get(bid)
-        if cfg:
-            cfg.enabled = not cfg.enabled
-            self.current_session.save_profile()
-            self._render_bm_bases_tree()
-
-    def _on_bm_from_city_changed(self) -> None:
-        if self._bm_loading_base or self._syncing_ui:
-            return
-        self._bm_loading_base = True
-        try:
-            self._bm_army_order = []
-            self._bm_armies_present_ids = []
-            self._render_bm_armies_tree(self.cb_bm_from_city.get_key().strip(), [])
-        finally:
-            self._bm_loading_base = False
-        if self.current_session and self._bm_selected_base_id:
-            cfg = self.current_session.profile.binh_man.bases.get(self._bm_selected_base_id)
-            if cfg and cfg.base_kind == "outpost":
-                cfg.from_city_id = self.cb_bm_from_city.get_key().strip()
-                cfg.army_ids = []
-                self._schedule_auto_save()
-
-    def _update_bm_festival_label(self, data: dict[str, Any]) -> None:
-        fest = (data or {}).get("festival") or {}
-        if not fest:
-            self.lbl_bm_festival.config(text="")
-            return
-        if fest.get("active") and fest.get("counters"):
-            cap = int(fest.get("cap") or 0)
-            parts = []
-            for c in fest["counters"].values():
-                if not isinstance(c, dict):
-                    continue
-                held = int(c.get("held") or 0)
-                held_txt = f" (giữ {held})" if held else ""
-                parts.append(f"{c.get('title')} {c.get('left', 0)}/{cap}{held_txt}")
-            self.lbl_bm_festival.config(text=f"Quân hội: {' · '.join(parts)}", fg=INFO)
-        elif fest.get("phase") == "before":
-            self.lbl_bm_festival.config(text="Quân hội: Chưa mở", fg=MUTED)
-        elif fest.get("error"):
-            self.lbl_bm_festival.config(text="Quân hội: Không tải được", fg=MUTED)
-        else:
-            self.lbl_bm_festival.config(text="Quân hội: Hết sự kiện", fg=MUTED)
-
-    def _refresh_bm_overview(self) -> None:
-        sess = self.current_session
-        if not sess or not sess.logged_in or self._bm_inspecting:
-            return
-        self._bm_inspecting = True
-        target_key = sess.key
-
-        def _work():
-            return sess.inspect_binh_man()
-
-        def _done(data, err):
-            self._bm_inspecting = False
-            if err or not self.current_session or self.current_session.key != target_key:
-                return
-            self._bm_data = data or {}
-            self._update_bm_festival_label(self._bm_data)
-            if self._bm_selected_base_id:
-                cfg = self.current_session.profile.binh_man.bases.get(self._bm_selected_base_id)
-                if cfg:
-                    owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
-                    selected_armies = list(self._bm_army_order) if self._bm_armies_present_ids else list(cfg.army_ids)
-                    self._render_bm_armies_tree(owner_cid, selected_armies)
-
-        self._run_bg(_work, _done)
-
-    def _on_bm_sync(self) -> None:
-        sess = self.current_session
-        if not sess or not sess.logged_in:
-            return
-        self._save_bm_current_base()
-        def _work():
-            return sess.sync_binh_man_bases()
-        def _done(data, err):
-            if err:
-                messagebox.showerror("Đồng bộ Bình Man", str(err))
-                return
-            self._bm_data = data or {}
-            self._update_bm_festival_label(self._bm_data)
-            self._render_bm_bases_tree()
-            if self._bm_selected_base_id:
-                self._load_bm_base_editor(self._bm_selected_base_id)
-            elif sess.profile.binh_man.bases:
-                self._load_bm_base_editor(next(iter(sess.profile.binh_man.bases)))
-        self._run_bg(_work, _done)
-
-    def _on_bm_scan(self) -> None:
-        sess = self.current_session
-        if not sess or not sess.logged_in or not self._bm_selected_base_id:
-            return
-        self._save_bm_current_base()
-        bid = self._bm_selected_base_id
-        def _work():
-            return sess.scan_man_targets(bid)
-        def _done(data, err):
-            if err:
-                messagebox.showerror("Quét Trại Man", str(err))
-                return
-            self.bm_scan_tree.delete(*self.bm_scan_tree.get_children())
-            for s in (data or {}).get("sites") or []:
-                st_lbl = "Đang đánh" if s.get("fighting") else "Trống"
-                camp = str(s.get("camp") or "")
-                lbl = format_man_target_label(camp) if camp in MAN_CATALOG else str(s.get("title") or camp)
-                march_lbl = format_duration_s(s["march_seconds"]) if s.get("march_seconds") is not None else "—"
-                self.bm_scan_tree.insert("", "end", text=lbl, values=(f"({s.get('x')}, {s.get('y')})", f"{s.get('distance')} ô", march_lbl, st_lbl))
-        self._run_bg(_work, _done)
-
-    def _on_bm_claim_emblems(self) -> None:
-        sess = self.current_session
-        if not sess or not sess.logged_in:
-            return
-        def _work():
-            return sess.manual_claim_man_emblems()
-        def _done(data, err):
-            if err:
-                messagebox.showerror("Đổi Phù hiệu", str(err))
-                return
-            cnt = len((data or {}).get("claimed") or [])
-            messagebox.showinfo("Đổi Phù hiệu", f"Đã đổi {cnt} mốc Phù hiệu Man tộc.")
-        self._run_bg(_work, _done)
-
-    # -----------------------------------------------------------------------
-    # TAB: GỌI MAN ĐA CĂN CỨ
-    # -----------------------------------------------------------------------
     def _build_tab_goiman(self, nb: ttk.Notebook) -> None:
-        tab = tk.Frame(nb, bg=BG)
-        self.tab_goiman = tab
-        nb.add(tab, text="📣 Gọi Man")
-
-        self._gm_data: dict[str, Any] = {}
-        self._gm_selected_base_id: str = ""
-        self._gm_loading_base: bool = False
-        self._gm_inspecting: bool = False
-        self.var_gm_auto_claim = tk.BooleanVar(value=False)
-        self.var_gm_caller_enabled = tk.BooleanVar(value=False)
-        self.var_gm_interval = tk.IntVar(value=10)
-        self.var_gm_near_radius = tk.IntVar(value=DEFAULT_GOI_MAN_NEAR_RADIUS)
-        self.var_gm_max_runs = tk.IntVar(value=0)
-        self.var_gm_skip_wounded = tk.BooleanVar(value=False)
-        self.var_gm_min_morale = tk.IntVar(value=20)
-        self.var_gm_auto_train = tk.BooleanVar(value=False)
-        self.var_gm_army_thr = tk.IntVar(value=30)
-        self.var_gm_auto_balance = tk.BooleanVar(value=False)
-        self.var_gm_auto_refill = tk.BooleanVar(value=False)
-        self.var_gm_partial_refill = tk.BooleanVar(value=False)
-        self.var_gm_auto_recruit = tk.BooleanVar(value=False)
-        self.var_gm_res_pop = tk.IntVar(value=0)
-        self.var_gm_res_gold = tk.IntVar(value=0)
-        self.var_gm_sh_inf = tk.IntVar(value=0)
-        self.var_gm_sh_cav = tk.IntVar(value=0)
-        self.var_gm_sh_arc = tk.IntVar(value=0)
-        self._gm_tribe_vars: dict[str, tk.BooleanVar] = {tid: tk.BooleanVar(value=False) for tid in MAN_ORDER}
-        self._gm_army_order: list[str] = []
-        self._gm_armies_present_ids: list[str] = []
-        for _v in (
-            self.var_gm_near_radius,
-            self.var_gm_max_runs,
-            self.var_gm_skip_wounded,
-            self.var_gm_min_morale,
-            self.var_gm_auto_train,
-            self.var_gm_army_thr,
-            self.var_gm_auto_balance,
-            self.var_gm_auto_refill,
-            self.var_gm_partial_refill,
-            self.var_gm_auto_recruit,
-            self.var_gm_res_pop,
-            self.var_gm_res_gold,
-            self.var_gm_sh_inf,
-            self.var_gm_sh_cav,
-            self.var_gm_sh_arc,
-            *self._gm_tribe_vars.values(),
-        ):
-            _v.trace_add("write", lambda *_a: self._on_gm_editor_changed())
-
-        top = ttk.LabelFrame(tab, text="📣 Điều khiển Gọi Man Đa Căn Cứ", style="Card.TLabelframe")
-        top.pack(fill="x", padx=8, pady=(8, 4))
-        tr = tk.Frame(top, bg=CARD)
-        tr.pack(fill="x", padx=8, pady=(6, 2))
-        ttk.Checkbutton(tr, text="Tự đổi Phù hiệu", variable=self.var_gm_auto_claim, command=self._schedule_auto_save).pack(side="left", padx=4)
-        tk.Label(tr, text="Chu kỳ (s):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
-        ttk.Spinbox(tr, from_=2, to=600, textvariable=self.var_gm_interval, width=5, command=self._schedule_auto_save).pack(side="left")
-        self.lbl_gm_tokens = tk.Label(tr, text="", bg=CARD, fg=INFO, font=("Segoe UI", 9))
-        self.lbl_gm_tokens.pack(side="left", padx=(10, 4))
-        self.btn_tgl_gm = ttk.Button(tr, text="▶️ Bắt đầu Gọi Man", style="Success.TButton", command=lambda: self._toggle_task("goiman"))
-        self.btn_tgl_gm.pack(side="right", padx=2)
-        ttk.Button(tr, text="🔍 Quét thử", style="Action.TButton", command=self._on_gm_scan).pack(side="right", padx=4)
-        ttk.Button(tr, text="🔄 Đồng bộ Căn cứ", style="Primary.TButton", command=self._on_gm_sync).pack(side="right", padx=4)
-
-        tr2 = tk.Frame(top, bg=CARD)
-        tr2.pack(fill="x", padx=8, pady=(0, 6))
-        ttk.Checkbutton(tr2, text="Dùng Tài khoản Gọi hộ", variable=self.var_gm_caller_enabled, command=self._on_gm_global_changed).pack(side="left", padx=4)
-        self.cb_gm_caller = _LabeledCombobox(tr2, {"": "-- Chọn tài khoản gọi hộ --"}, initial_key="", width=28, on_change=self._on_gm_global_changed)
-        self.cb_gm_caller.widget.pack(side="left", padx=4)
-        self.lbl_gm_caller_status = tk.Label(tr2, text="Dừng cứng khi hết lệnh / hết phiên (không fallback)", bg=CARD, fg=MUTED, font=("Segoe UI", 8))
-        self.lbl_gm_caller_status.pack(side="left", padx=6)
-
-        mid = tk.Frame(tab, bg=BG)
-        mid.pack(fill="both", expand=True, padx=8, pady=4)
-        mid.columnconfigure(0, weight=2)
-        mid.columnconfigure(1, weight=3)
-        mid.rowconfigure(0, weight=1)
-
-        f_list = ttk.LabelFrame(mid, text="🗺️ Danh sách Căn cứ (nhấp đúp dòng để bật/tắt)", style="Card.TLabelframe")
-        f_list.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        self.gm_bases_tree = ttk.Treeview(f_list, columns=("kind", "near_radius", "tribes"), show="tree headings", height=8)
-        self.gm_bases_tree.heading("#0", text="Bật / Căn cứ")
-        self.gm_bases_tree.heading("kind", text="Loại")
-        self.gm_bases_tree.heading("near_radius", text="R gần")
-        self.gm_bases_tree.heading("tribes", text="Mục tiêu")
-        self.gm_bases_tree.column("#0", width=155)
-        self.gm_bases_tree.column("kind", width=65, anchor="center")
-        self.gm_bases_tree.column("near_radius", width=48, anchor="center")
-        self.gm_bases_tree.column("tribes", width=130)
-        self.gm_bases_tree.pack(fill="both", expand=True, padx=4, pady=4)
-        self.gm_bases_tree.bind("<<TreeviewSelect>>", self._on_gm_base_selected)
-        self.gm_bases_tree.bind("<Double-1>", self._on_gm_base_toggle)
-
-        f_cfg = ttk.LabelFrame(mid, text="⚙️ Cấu hình Căn cứ đang chọn (San đều → Bù lính → Luyện sĩ khí)", style="Card.TLabelframe")
-        f_cfg.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        r1 = tk.Frame(f_cfg, bg=CARD)
-        r1.pack(fill="x", padx=6, pady=3)
-        self.lbl_gm_cur = tk.Label(r1, text="Chưa chọn căn cứ", bg=CARD, fg=INFO, font=("Segoe UI", 9, "bold"))
-        self.lbl_gm_cur.pack(side="left")
-        ttk.Button(r1, text="💾 Lưu căn cứ", style="Primary.TButton", command=self._save_gm_current_base).pack(side="right")
-        tk.Label(r1, text="Lượt max:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
-        ttk.Spinbox(r1, from_=0, to=9999, textvariable=self.var_gm_max_runs, width=5).pack(side="right")
-        tk.Label(r1, text="R gần:", bg=CARD, fg=MUTED).pack(side="right", padx=(6, 2))
-        ttk.Spinbox(r1, from_=MIN_GOI_MAN_NEAR_RADIUS, to=MAX_GOI_MAN_NEAR_RADIUS, textvariable=self.var_gm_near_radius, width=4).pack(side="right")
-
-        r_tr = tk.Frame(f_cfg, bg=CARD)
-        r_tr.pack(fill="x", padx=6, pady=2)
-        for idx, tid in enumerate(MAN_ORDER):
-            ttk.Checkbutton(
-                r_tr,
-                text=format_man_target_label(tid, include_troops=is_festival_man(tid)),
-                variable=self._gm_tribe_vars[tid],
-            ).grid(row=idx // 5, column=idx % 5, sticky="w", padx=4, pady=1)
-
-        r2 = tk.Frame(f_cfg, bg=CARD)
-        r2.pack(fill="x", padx=6, pady=2)
-        ttk.Checkbutton(r2, text="Bỏ qua trọng thương", variable=self.var_gm_skip_wounded).pack(side="left", padx=3)
-        tk.Label(r2, text="SK tối thiểu:", bg=CARD, fg=MUTED).pack(side="left", padx=(6, 2))
-        ttk.Spinbox(r2, from_=20, to=100, textvariable=self.var_gm_min_morale, width=4).pack(side="left")
-        ttk.Checkbutton(r2, text="Tự luyện SK", variable=self.var_gm_auto_train).pack(side="left", padx=4)
-        self.cb_gm_train_goal = _LabeledCombobox(r2, TRAIN_MORALE_GOALS, initial_key="60", width=11, on_change=self._on_gm_editor_changed)
-        self.cb_gm_train_goal.widget.pack(side="left", padx=2)
-
-        r_op = tk.Frame(f_cfg, bg=CARD)
-        r_op.pack(fill="x", padx=6, pady=2)
-        tk.Label(r_op, text="Thành quản quân (Trại):", bg=CARD, fg=MUTED).pack(side="left")
-        self.cb_gm_from_city = _LabeledCombobox(r_op, {"": "--"}, initial_key="", width=16, on_change=self._on_gm_from_city_changed)
-        self.cb_gm_from_city.widget.pack(side="left", padx=4)
-        tk.Label(r_op, text="Hồi Thành %:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 0))
-        ttk.Spinbox(r_op, from_=0, to=95, textvariable=self.var_gm_army_thr, width=3).pack(side="left", padx=2)
-
-        r_rf = tk.Frame(f_cfg, bg=CARD)
-        r_rf.pack(fill="x", padx=6, pady=2)
-        ttk.Checkbutton(r_rf, text="1. San đều", variable=self.var_gm_auto_balance).pack(side="left", padx=2)
-        ttk.Checkbutton(r_rf, text="2. Tự bù quân", variable=self.var_gm_auto_refill).pack(side="left", padx=2)
-        self.cb_gm_refill_mode = _LabeledCombobox(r_rf, REFILL_MODES, initial_key="per_squad", width=13, on_change=self._on_gm_editor_changed)
-        self.cb_gm_refill_mode.widget.pack(side="left", padx=2)
-        ttk.Checkbutton(r_rf, text="Xuất thiếu", variable=self.var_gm_partial_refill).pack(side="left", padx=2)
-        ttk.Checkbutton(r_rf, text="Chiêu binh", variable=self.var_gm_auto_recruit).pack(side="left", padx=2)
-        tk.Label(r_rf, text="DT Dân:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
-        ttk.Entry(r_rf, textvariable=self.var_gm_res_pop, width=6).pack(side="left")
-        tk.Label(r_rf, text="DT Vàng:", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 1))
-        ttk.Entry(r_rf, textvariable=self.var_gm_res_gold, width=6).pack(side="left")
-
-        r_sh = tk.Frame(f_cfg, bg=CARD)
-        r_sh.pack(fill="x", padx=6, pady=1)
-        tk.Label(r_sh, text="Biên chế chung (Bộ/Kỵ/Cung):", bg=CARD, fg=MUTED).pack(side="left")
-        ttk.Entry(r_sh, textvariable=self.var_gm_sh_inf, width=7).pack(side="left", padx=2)
-        ttk.Entry(r_sh, textvariable=self.var_gm_sh_cav, width=7).pack(side="left", padx=2)
-        ttk.Entry(r_sh, textvariable=self.var_gm_sh_arc, width=7).pack(side="left", padx=2)
-
-        self.gm_armies_frame = ttk.LabelFrame(f_cfg, text="Đội quân xuất kích", style="Card.TLabelframe")
-        self.gm_armies_frame.pack(fill="both", expand=True, padx=6, pady=(2, 6))
-        gm_abar = tk.Frame(self.gm_armies_frame, bg=CARD)
-        gm_abar.pack(fill="x", padx=4, pady=(4, 2))
-        ttk.Button(gm_abar, text="⬆️ Lên", style="Action.TButton", command=lambda: self._move_gm_selected_army(-1)).pack(side="left", padx=(0, 3))
-        ttk.Button(gm_abar, text="⬇️ Xuống", style="Action.TButton", command=lambda: self._move_gm_selected_army(1)).pack(side="left", padx=2)
-        tk.Label(gm_abar, text="Nhấp cột Chọn để tick; Lên/Xuống xếp Thứ tự Xuất quân", bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=6)
-        self.gm_armies_tree = ttk.Treeview(
-            self.gm_armies_frame,
-            columns=("slot", "sel", "officer", "units", "morale", "status"),
-            show="headings",
-            height=5,
-        )
-        self.gm_armies_tree.heading("slot", text="#")
-        self.gm_armies_tree.heading("sel", text="Chọn")
-        self.gm_armies_tree.heading("officer", text="Võ tướng")
-        self.gm_armies_tree.heading("units", text="Quân")
-        self.gm_armies_tree.heading("morale", text="SK")
-        self.gm_armies_tree.heading("status", text="Trạng thái")
-        self.gm_armies_tree.column("slot", width=38, anchor="center")
-        self.gm_armies_tree.column("sel", width=44, anchor="center")
-        self.gm_armies_tree.column("officer", width=130)
-        self.gm_armies_tree.column("units", width=70, anchor="e")
-        self.gm_armies_tree.column("morale", width=42, anchor="center")
-        self.gm_armies_tree.column("status", width=105)
-        self.gm_armies_tree.pack(fill="both", expand=True, padx=4, pady=(0, 2))
-        self.lbl_gm_armies_empty = tk.Label(
-            self.gm_armies_frame,
-            text="Chưa có dữ liệu đội quân (bấm Đồng bộ Căn cứ).",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 8),
-        )
-        self.lbl_gm_armies_empty.pack(anchor="w", padx=6, pady=(0, 4))
-        self.gm_armies_tree.bind("<ButtonRelease-1>", self._on_gm_army_tree_click)
-
-        bot = tk.Frame(tab, bg=BG)
-        bot.pack(fill="both", expand=True, padx=8, pady=(4, 8))
-        bot.columnconfigure(0, weight=1)
-        bot.columnconfigure(1, weight=1)
-        bot.rowconfigure(0, weight=1)
-
-        f_scan = ttk.LabelFrame(bot, text="📍 Bãi gần sẵn có & Nguồn toàn bản đồ", style="Card.TLabelframe")
-        f_scan.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        self.lbl_gm_map_counts = tk.Label(f_scan, text="", bg=CARD, fg=INFO, font=("Segoe UI", 8), anchor="w")
-        self.lbl_gm_map_counts.pack(fill="x", padx=6, pady=(3, 0))
-        self.gm_scan_tree = ttk.Treeview(f_scan, columns=("coords", "dist", "march", "state"), show="tree headings", height=5)
-        self.gm_scan_tree.heading("#0", text="Mục tiêu")
-        self.gm_scan_tree.heading("coords", text="Tọa độ")
-        self.gm_scan_tree.heading("dist", text="Cách")
-        self.gm_scan_tree.heading("march", text="Hành quân")
-        self.gm_scan_tree.heading("state", text="Trạng thái")
-        self.gm_scan_tree.column("#0", width=130)
-        self.gm_scan_tree.column("coords", width=85, anchor="center")
-        self.gm_scan_tree.column("dist", width=60, anchor="e")
-        self.gm_scan_tree.column("march", width=75, anchor="e")
-        self.gm_scan_tree.column("state", width=90, anchor="center")
-        self.gm_scan_tree.pack(fill="both", expand=True, padx=4, pady=4)
-
-        f_log = ttk.LabelFrame(bot, text="📜 Nhật ký Gọi Man", style="Card.TLabelframe")
-        f_log.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        bl = tk.Frame(f_log, bg=CARD)
-        bl.pack(fill="x", padx=6, pady=2)
-        ttk.Button(bl, text="🗑️ Xóa", style="Action.TButton", command=lambda: self._clear_logs("goiman")).pack(side="right")
-        self.txt_gm_logs = scrolledtext.ScrolledText(f_log, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled", height=6)
-        self.txt_gm_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-
-    def _on_gm_global_changed(self) -> None:
-        if self._gm_loading_base or self._syncing_ui or not self.current_session:
-            return
-        gm = self.current_session.profile.goi_man
-        gm.caller_enabled = bool(self.var_gm_caller_enabled.get())
-        gm.caller_account_key = self.cb_gm_caller.get_key().strip()
-        self._schedule_auto_save()
-
-    def _render_gm_bases_tree(self) -> None:
-        if not self.current_session:
-            return
-        self.gm_bases_tree.delete(*self.gm_bases_tree.get_children())
-        gm = self.current_session.profile.goi_man
-        for bid, cfg in gm.bases.items():
-            mark = "☑" if cfg.enabled else "☐"
-            kind_lbl = "Trại" if cfg.base_kind == "outpost" else "Thành"
-            tribes = ", ".join(MAN_CATALOG[t]["title"] for t in cfg.man_types if t in MAN_CATALOG) or "—"
-            self.gm_bases_tree.insert("", "end", iid=bid, text=f"{mark} {cfg.name or bid}", values=(kind_lbl, cfg.near_radius, tribes))
-        if self._gm_selected_base_id and self.gm_bases_tree.exists(self._gm_selected_base_id):
-            self.gm_bases_tree.selection_set(self._gm_selected_base_id)
-
-    def _render_gm_armies_tree(self, owner_city_id: str, selected_ids: list[str]) -> None:
-        self.gm_armies_tree.delete(*self.gm_armies_tree.get_children(""))
-        armies = (self._gm_data.get("armies_by_city") or {}).get(owner_city_id) or []
-        present_ids = [str(a.get("id") or "") for a in armies if isinstance(a, dict) and a.get("id")]
-        self._gm_armies_present_ids = present_ids
-        clean_order = dedupe_army_ids(selected_ids)
-        self._gm_army_order = clean_order
-        if not armies:
-            self.lbl_gm_armies_empty.pack(anchor="w", padx=6, pady=(0, 4))
-            return
-        self.lbl_gm_armies_empty.pack_forget()
-        active_order = filter_army_order_by_present(clean_order, present_ids)
-        order_pos = {aid: i for i, aid in enumerate(active_order)}
-        sel_set = set(clean_order)
-        for a in sort_armies_by_order(armies, clean_order):
-            aid = str(a.get("id") or "")
-            if not aid:
-                continue
-            slot_txt = f"#{order_pos[aid] + 1}" if aid in order_pos else "—"
-            mark = "☑" if aid in sel_set else "☐"
-            status = _format_army_status_label(a)
-            self.gm_armies_tree.insert(
-                "",
-                "end",
-                iid=aid,
-                values=(slot_txt, mark, str(a.get("officerTitle") or aid), f"{a.get('units', 0):,}", a.get("morale", 0), status),
-            )
-
-    def _apply_gm_army_order_change(self, new_order: list[str], focus_id: str) -> None:
-        self._gm_army_order = new_order
-        if self.current_session and self._gm_selected_base_id:
-            cfg = self.current_session.profile.goi_man.bases.get(self._gm_selected_base_id)
-            if cfg:
-                owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
-                self._render_gm_armies_tree(owner_cid, self._gm_army_order)
-                if self.gm_armies_tree.exists(focus_id):
-                    self.gm_armies_tree.selection_set(focus_id)
-        self._on_gm_editor_changed()
-
-    def _on_gm_army_tree_click(self, event) -> None:
-        iid = self.gm_armies_tree.identify_row(event.y)
-        col = self.gm_armies_tree.identify_column(event.x)
-        if not iid or col != "#2":
-            return
-        active = filter_army_order_by_present(self._gm_army_order, self._gm_armies_present_ids)
-        checked = iid not in active
-        self._apply_gm_army_order_change(toggle_army_id_order(active, iid, checked), iid)
-
-    def _move_gm_selected_army(self, delta: int) -> None:
-        sel = self.gm_armies_tree.selection()
-        if not sel:
-            return
-        aid = str(sel[0])
-        active = filter_army_order_by_present(self._gm_army_order, self._gm_armies_present_ids)
-        new_active = move_army_id_order(active, aid, delta)
-        if new_active == active and new_active == self._gm_army_order:
-            return
-        self._apply_gm_army_order_change(new_active, aid)
-
-    def _load_gm_base_editor(self, bid: str) -> None:
-        if not self.current_session or bid not in self.current_session.profile.goi_man.bases:
-            return
-        cfg = self.current_session.profile.goi_man.bases[bid]
-        self._gm_selected_base_id = bid
-        self._gm_loading_base = True
-        try:
-            kind_txt = "Doanh trại" if cfg.base_kind == "outpost" else "Thành trì"
-            self.lbl_gm_cur.config(text=f"{kind_txt}: {cfg.name or bid}")
-            self.var_gm_near_radius.set(int(cfg.near_radius))
-            self.var_gm_max_runs.set(int(cfg.max_runs))
-            self.var_gm_skip_wounded.set(bool(cfg.skip_wounded))
-            self.var_gm_min_morale.set(int(cfg.min_morale))
-            self.var_gm_auto_train.set(bool(cfg.auto_train_morale))
-            self.cb_gm_train_goal.set_key(str(cfg.train_morale_goal))
-            self.var_gm_army_thr.set(int(cfg.army_threshold))
-            self.var_gm_auto_balance.set(bool(cfg.auto_balance))
-            self.var_gm_auto_refill.set(bool(cfg.auto_refill))
-            self.cb_gm_refill_mode.set_key(cfg.refill_mode or "per_squad")
-            self.var_gm_partial_refill.set(bool(cfg.allow_partial_refill))
-            self.var_gm_auto_recruit.set(bool(cfg.auto_recruit))
-            self.var_gm_res_pop.set(int(cfg.recruit_reserve_pop))
-            self.var_gm_res_gold.set(int(cfg.recruit_reserve_gold))
-            sh = cfg.shared_targets or {}
-            self.var_gm_sh_inf.set(int(sh.get("infantry") or 0))
-            self.var_gm_sh_cav.set(int(sh.get("cavalry") or 0))
-            self.var_gm_sh_arc.set(int(sh.get("archery") or 0))
-            for tid, var in self._gm_tribe_vars.items():
-                var.set(tid in cfg.man_types)
-            city_opts = {str(c["id"]): str(c["title"]) for c in (self._gm_data.get("cities") or []) if c.get("id")}
-            owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
-            if not owner_cid and city_opts:
-                owner_cid = next(iter(city_opts))
-            self.cb_gm_from_city.set_options(city_opts or {"": "--"}, selected_key=owner_cid)
-            self._render_gm_armies_tree(owner_cid, cfg.army_ids)
-        finally:
-            self._gm_loading_base = False
-
-    def _update_gm_base_tree_row(self, bid: str) -> None:
-        if not self.current_session or not bid:
-            return
-        cfg = self.current_session.profile.goi_man.bases.get(bid)
-        if not cfg or not self.gm_bases_tree.exists(bid):
-            return
-        mark = "☑" if cfg.enabled else "☐"
-        kind_lbl = "Trại" if cfg.base_kind == "outpost" else "Thành"
-        tribes = ", ".join(MAN_CATALOG[t]["title"] for t in cfg.man_types if t in MAN_CATALOG) or "—"
-        self.gm_bases_tree.item(bid, text=f"{mark} {cfg.name or bid}", values=(kind_lbl, cfg.near_radius, tribes))
-
-    def _apply_gm_editor_to_profile(self) -> bool:
-        if (
-            self._gm_loading_base
-            or self._syncing_ui
-            or not self.current_session
-            or not self._gm_selected_base_id
-        ):
-            return False
-        bid = self._gm_selected_base_id
-        cfg = self.current_session.profile.goi_man.bases.get(bid)
-        if not cfg:
-            return False
-        cfg.near_radius = max(MIN_GOI_MAN_NEAR_RADIUS, min(MAX_GOI_MAN_NEAR_RADIUS, self._safe_int(self.var_gm_near_radius, DEFAULT_GOI_MAN_NEAR_RADIUS)))
-        cfg.max_runs = max(0, self._safe_int(self.var_gm_max_runs, 0))
-        cfg.skip_wounded = bool(self.var_gm_skip_wounded.get())
-        cfg.min_morale = max(MIN_COMBAT_MORALE, min(100, self._safe_int(self.var_gm_min_morale, MIN_COMBAT_MORALE)))
-        cfg.auto_train_morale = bool(self.var_gm_auto_train.get())
-        cfg.train_morale_goal = int(self.cb_gm_train_goal.get_key() or 60)
-        cfg.army_threshold = max(0, min(95, self._safe_int(self.var_gm_army_thr, 30)))
-        cfg.auto_balance = bool(self.var_gm_auto_balance.get())
-        cfg.auto_refill = bool(self.var_gm_auto_refill.get())
-        cfg.refill_mode = self.cb_gm_refill_mode.get_key() or "per_squad"
-        cfg.shared_targets = {
-            "infantry": max(0, self._safe_int(self.var_gm_sh_inf, 0)),
-            "cavalry": max(0, self._safe_int(self.var_gm_sh_cav, 0)),
-            "archery": max(0, self._safe_int(self.var_gm_sh_arc, 0)),
-        }
-        cfg.allow_partial_refill = bool(self.var_gm_partial_refill.get())
-        cfg.auto_recruit = bool(self.var_gm_auto_recruit.get())
-        cfg.recruit_reserve_pop = max(0, self._safe_int(self.var_gm_res_pop, 0))
-        cfg.recruit_reserve_gold = max(0, self._safe_int(self.var_gm_res_gold, 0))
-        if cfg.base_kind == "outpost":
-            cfg.from_city_id = self.cb_gm_from_city.get_key().strip()
-        cfg.man_types = [tid for tid, v in self._gm_tribe_vars.items() if v.get()]
-        if self._gm_armies_present_ids:
-            cfg.army_ids = filter_army_order_by_present(self._gm_army_order, self._gm_armies_present_ids)
-        return True
-
-    def _on_gm_editor_changed(self) -> None:
-        if self._gm_loading_base or self._syncing_ui or not self.current_session:
-            return
-        if self._apply_gm_editor_to_profile():
-            self._update_gm_base_tree_row(self._gm_selected_base_id)
-            self._schedule_auto_save()
-
-    def _save_gm_current_base(self) -> None:
-        if not self.current_session or not self._gm_selected_base_id:
-            return
-        if not self._apply_gm_editor_to_profile():
-            return
-        self.current_session.save_profile()
-        bid = self._gm_selected_base_id
-        if self.gm_bases_tree.exists(bid):
-            self._update_gm_base_tree_row(bid)
-        else:
-            self._render_gm_bases_tree()
-
-    def _on_gm_base_selected(self, _evt: Any = None) -> None:
-        sel = self.gm_bases_tree.selection()
-        if not sel:
-            return
-        next_bid = str(sel[0])
-        if (
-            not self._gm_loading_base
-            and self._gm_selected_base_id
-            and self._gm_selected_base_id != next_bid
-        ):
-            self._save_gm_current_base()
-        self._load_gm_base_editor(next_bid)
-
-    def _on_gm_base_toggle(self, _evt: Any = None) -> None:
-        if not self.current_session:
-            return
-        sel = self.gm_bases_tree.selection()
-        if not sel:
-            return
-        bid = str(sel[0])
-        cfg = self.current_session.profile.goi_man.bases.get(bid)
-        if cfg:
-            cfg.enabled = not cfg.enabled
-            self.current_session.save_profile()
-            self._render_gm_bases_tree()
-
-    def _on_gm_from_city_changed(self) -> None:
-        if self._gm_loading_base or self._syncing_ui:
-            return
-        self._gm_loading_base = True
-        try:
-            self._gm_army_order = []
-            self._gm_armies_present_ids = []
-            self._render_gm_armies_tree(self.cb_gm_from_city.get_key().strip(), [])
-        finally:
-            self._gm_loading_base = False
-        if self.current_session and self._gm_selected_base_id:
-            cfg = self.current_session.profile.goi_man.bases.get(self._gm_selected_base_id)
-            if cfg and cfg.base_kind == "outpost":
-                cfg.from_city_id = self.cb_gm_from_city.get_key().strip()
-                cfg.army_ids = []
-                self._schedule_auto_save()
-
-    def _update_gm_token_labels(self, data: dict[str, Any]) -> None:
-        stock = (data or {}).get("token_stock") or {}
-        parts = [f"{MAN_TOKENS[t]['short_label']}: {stock.get(t, 0)}" for t in MAN_TOKEN_ORDER]
-        caller_stock = (data or {}).get("caller_token_stock")
-        if isinstance(caller_stock, dict):
-            c_parts = [f"{MAN_TOKENS[t]['short_label']}: {caller_stock.get(t, 0)}" for t in MAN_TOKEN_ORDER]
-            self.lbl_gm_tokens.config(text=f"Lệnh [{' · '.join(parts)}] | Gọi hộ [{' · '.join(c_parts)}]", fg=INFO)
-        else:
-            self.lbl_gm_tokens.config(text=f"Lệnh: {' · '.join(parts)}", fg=INFO)
-        c_status = (data or {}).get("caller_status")
-        if c_status is not None:
-            if c_status:
-                self.lbl_gm_caller_status.config(text=str(c_status), fg=INFO)
-            else:
-                self.lbl_gm_caller_status.config(text="Dừng cứng khi hết lệnh / hết phiên (không fallback)", fg=MUTED)
-        if "helper_candidates" in (data or {}):
-            candidates = (data or {}).get("helper_candidates") or []
-            opts = {"": "-- Chọn tài khoản gọi hộ --"}
-            for c in candidates:
-                st = "Đã đăng nhập" if c.get("logged_in") else ("Hết phiên" if c.get("session_expired") else "Chưa đăng nhập")
-                opts[str(c["key"])] = f"{c['key']} ({st})"
-            cur_key = self.current_session.profile.goi_man.caller_account_key if self.current_session else ""
-            self.cb_gm_caller.set_options(opts, selected_key=cur_key)
-
-    def _refresh_gm_overview(self) -> None:
-        sess = self.current_session
-        if not sess or not sess.logged_in or self._gm_inspecting:
-            return
-        self._gm_inspecting = True
-        target_key = sess.key
-
-        def _work():
-            return sess.inspect_goi_man()
-
-        def _done(data, err):
-            self._gm_inspecting = False
-            if err or not self.current_session or self.current_session.key != target_key:
-                return
-            self._gm_data = data or {}
-            self._update_gm_token_labels(self._gm_data)
-            if self._gm_selected_base_id:
-                cfg = self.current_session.profile.goi_man.bases.get(self._gm_selected_base_id)
-                if cfg:
-                    owner_cid = cfg.from_city_id if cfg.base_kind == "outpost" else cfg.base_id
-                    selected_armies = list(self._gm_army_order) if self._gm_armies_present_ids else list(cfg.army_ids)
-                    self._render_gm_armies_tree(owner_cid, selected_armies)
-
-        self._run_bg(_work, _done)
-
-    def _on_gm_sync(self) -> None:
-        sess = self.current_session
-        if not sess or not sess.logged_in:
-            return
-        self._save_gm_current_base()
-        def _work():
-            return sess.sync_goi_man_bases()
-        def _done(data, err):
-            if err:
-                messagebox.showerror("Đồng bộ Gọi Man", str(err))
-                return
-            self._gm_data = data or {}
-            self._update_gm_token_labels(self._gm_data)
-            self._render_gm_bases_tree()
-            if self._gm_selected_base_id:
-                self._load_gm_base_editor(self._gm_selected_base_id)
-            elif sess.profile.goi_man.bases:
-                self._load_gm_base_editor(next(iter(sess.profile.goi_man.bases)))
-        self._run_bg(_work, _done)
-
-    def _on_gm_scan(self) -> None:
-        sess = self.current_session
-        if not sess or not sess.logged_in or not self._gm_selected_base_id:
-            return
-        self._save_gm_current_base()
-        bid = self._gm_selected_base_id
-        def _work():
-            return sess.scan_goi_man_targets(bid)
-        def _done(data, err):
-            if err:
-                messagebox.showerror("Quét Gọi Man", str(err))
-                return
-            payload = data or {}
-            self._update_gm_token_labels(payload)
-            counts = payload.get("map_counts") or {}
-            c_txt = " · ".join(f"{format_man_target_label(k)}: {v} bãi" for k, v in counts.items())
-            self.lbl_gm_map_counts.config(text=f"Nguồn toàn bản đồ: {c_txt}" if c_txt else "")
-            self.gm_scan_tree.delete(*self.gm_scan_tree.get_children())
-            for s in payload.get("sites") or []:
-                st_lbl = "Đang đánh" if s.get("fighting") else "Trống"
-                camp = str(s.get("camp") or "")
-                lbl = format_man_target_label(camp) if camp in MAN_CATALOG else str(s.get("title") or camp)
-                march_lbl = format_duration_s(s["march_seconds"]) if s.get("march_seconds") is not None else "—"
-                self.gm_scan_tree.insert("", "end", text=lbl, values=(f"({s.get('x')}, {s.get('y')})", f"{s.get('distance')} ô", march_lbl, st_lbl))
-            if payload.get("caller_error"):
-                messagebox.showwarning("Tài khoản Gọi hộ", str(payload["caller_error"]))
-        self._run_bg(_work, _done)
+        self.gm_panel = _ManTabPanel(self, nb, mode="goiman")
+        self.tab_goiman = self.gm_panel.tab
+        self.btn_tgl_gm = self.gm_panel.btn_toggle
 
     # -----------------------------------------------------------------------
     # TAB 2B: GIÁM SÁT CHIẾN TRƯỜNG (LÕI CHIẾN THUẬT CHUNG)
@@ -2669,36 +2290,8 @@ class DThienHaApp(tk.Tk):
             self.var_bt_cap_max.set(int(bt.capture_max_attempts))
             self.var_bt_interval.set(int(bt.interval_seconds))
 
-            bm = prof.binh_man
-            self._bm_data = {}
-            self._bm_selected_base_id = ""
-            self._update_bm_festival_label({})
-            self.bm_scan_tree.delete(*self.bm_scan_tree.get_children())
-            self.var_bm_auto_claim.set(bool(bm.auto_claim_emblems))
-            self.var_bm_interval.set(int(bm.interval_seconds))
-            self._render_bm_bases_tree()
-            if bm.bases:
-                first_bid = next(iter(bm.bases))
-                self._load_bm_base_editor(first_bid)
-            else:
-                self.lbl_bm_cur.config(text="Chưa chọn căn cứ")
-                self._render_bm_armies_tree("", [])
-
-            gm = prof.goi_man
-            self._gm_data = {}
-            self._gm_selected_base_id = ""
-            self.lbl_gm_tokens.config(text="")
-            self.lbl_gm_map_counts.config(text="")
-            self.gm_scan_tree.delete(*self.gm_scan_tree.get_children())
-            self.var_gm_auto_claim.set(bool(gm.auto_claim_emblems))
-            self.var_gm_caller_enabled.set(bool(gm.caller_enabled))
-            self.var_gm_interval.set(int(gm.interval_seconds))
-            self._render_gm_bases_tree()
-            if gm.bases:
-                self._load_gm_base_editor(next(iter(gm.bases)))
-            else:
-                self.lbl_gm_cur.config(text="Chưa chọn căn cứ")
-                self._render_gm_armies_tree("", [])
+            self.bm_panel.load_profile_into_ui(prof.binh_man)
+            self.gm_panel.load_profile_into_ui(prof.goi_man)
 
             ap = prof.arena
             self.cb_ar_city.set_options(city_opts, selected_key=ap.city_id)
@@ -2840,19 +2433,8 @@ class DThienHaApp(tk.Tk):
         bt.capture_max_attempts = max(1, min(50, self._safe_int(self.var_bt_cap_max, DEFAULT_CAPTURE_MAX_ATTEMPTS)))
         bt.interval_seconds = max(2.0, min(120.0, float(self.var_bt_interval.get() or 3)))
 
-        bm = prof.binh_man
-        bm.auto_claim_emblems = bool(self.var_bm_auto_claim.get())
-        bm.interval_seconds = max(2.0, min(600.0, float(self.var_bm_interval.get() or 10)))
-        if self._apply_bm_editor_to_profile():
-            self._update_bm_base_tree_row(self._bm_selected_base_id)
-
-        gm = prof.goi_man
-        gm.auto_claim_emblems = bool(self.var_gm_auto_claim.get())
-        gm.caller_enabled = bool(self.var_gm_caller_enabled.get())
-        gm.caller_account_key = self.cb_gm_caller.get_key().strip()
-        gm.interval_seconds = max(2.0, min(600.0, float(self._safe_int(self.var_gm_interval, 10))))
-        if self._apply_gm_editor_to_profile():
-            self._update_gm_base_tree_row(self._gm_selected_base_id)
+        self.bm_panel.save_ui_to_profile(prof.binh_man)
+        self.gm_panel.save_ui_to_profile(prof.goi_man)
 
         ap = prof.arena
         ap.city_id = self.cb_ar_city.get_key().strip()
@@ -4687,11 +4269,11 @@ class DThienHaApp(tk.Tk):
 
         bm_logs = self.current_session.get_logs(channel="binhman", limit=150)
         bm_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in bm_logs)
-        self._write_log_widget(self.txt_bm_logs, bm_text)
+        self._write_log_widget(self.bm_panel.txt_logs, bm_text)
 
         gm_logs = self.current_session.get_logs(channel="goiman", limit=150)
         gm_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in gm_logs)
-        self._write_log_widget(self.txt_gm_logs, gm_text)
+        self._write_log_widget(self.gm_panel.txt_logs, gm_text)
 
         bt_logs = self.current_session.get_logs(channel="battle", limit=150)
         bt_text = "\n".join(f"[{l['ts']}] {l['message']}" for l in bt_logs)

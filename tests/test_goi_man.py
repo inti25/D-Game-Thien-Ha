@@ -420,14 +420,49 @@ def test_goi_man_city_and_outpost_prep_order_balance_refill_train() -> None:
         notify=lambda _m: None,
     )
     with (
-        patch("dthienha.tasks.goi_man.balance_selected_squads", side_effect=lambda *_a, **_kw: order_city.append("balance") or {"transfers": [], "waiting_training_dues": []}),
-        patch("dthienha.tasks.goi_man.refill_selected_squads", side_effect=lambda *_a, **_kw: order_city.append("refill") or {"refilled": False, "recruited": False, "complete": True, "unmet_reasons": [], "waiting_training_dues": []}),
+        patch("dthienha.tasks.binh_man.balance_selected_squads", side_effect=lambda *_a, **_kw: order_city.append("balance") or {"transfers": [], "waiting_training_dues": []}),
+        patch("dthienha.tasks.binh_man.refill_selected_squads", side_effect=lambda *_a, **_kw: order_city.append("refill") or {"refilled": False, "recruited": False, "complete": True, "unmet_reasons": [], "waiting_training_dues": []}),
         patch.object(gm_city, "_train_morale_in_city", side_effect=lambda *_a, **_kw: order_city.append("train") or False),
     ):
         res = gm_city.run_step()
     assert res == "waiting_morale"
     assert order_city == ["balance", "refill", "train"]
     assert gw_city.move_calls == []  # chưa sẵn sàng -> tuyệt đối không tốn lệnh!
+
+    # Outpost: đội ở Thành quản quân phải san đều -> bù lính trước khi điều ra trại
+    order_op: list[str] = []
+    state_op = _make_state(
+        armies=[_make_army("a1", morale=80, units=500), _make_army("a2", morale=80, units=900)],
+        outposts=[{"id": "op1", "title": "Trại 1", "x": 120, "y": 120, "ready": True}],
+        garrisons=[],
+    )
+    gw_op = FakeGateway(state_op)
+    gm_op = GoiManTask(
+        gw_op,
+        GoiManProfile(
+            bases={
+                "op1": GoiManBaseConfig(
+                    base_id="op1",
+                    base_kind="outpost",
+                    from_city_id="c1",
+                    enabled=True,
+                    army_ids=["a1", "a2"],
+                    auto_balance=True,
+                    auto_refill=True,
+                    auto_train_morale=True,
+                    min_morale=80,
+                )
+            }
+        ),
+        BattleTacticsConfig(),
+        notify=lambda _m: None,
+    )
+    with (
+        patch("dthienha.tasks.binh_man.balance_selected_squads", side_effect=lambda *_a, **_kw: order_op.append("balance") or {"transfers": [], "waiting_training_dues": []}),
+        patch("dthienha.tasks.binh_man.refill_selected_squads", side_effect=lambda *_a, **_kw: order_op.append("refill") or {"refilled": False, "recruited": False, "complete": True, "unmet_reasons": [], "waiting_training_dues": []}),
+    ):
+        gm_op.run_step()
+    assert order_op == ["balance", "refill"]
 
 
 # ---------------------------------------------------------------------------
