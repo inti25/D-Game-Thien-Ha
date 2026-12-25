@@ -341,6 +341,7 @@ class TutorialTask:
         order_guard: Optional[OrderGuard] = None,
         notify: Callable[[str], None] = print,
         status_cb: Optional[Callable[[str], None]] = None,
+        progress_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         self.gateway = gateway
         self._config_src = config
@@ -348,6 +349,8 @@ class TutorialTask:
         self.order_guard = order_guard or OrderGuard()
         self.notify = notify
         self._status_cb = status_cb
+        self._progress_cb = progress_cb
+        self._last_progress_sig: Optional[tuple] = None
         self._waiting_reason: str = ""
         self._last_notices: dict[str, str] = {}
         self._next_wait_s: Optional[float] = None
@@ -381,6 +384,28 @@ class TutorialTask:
                     self._status_cb(clean)
                 except Exception:
                     pass
+
+    def _emit_progress(self, state: dict[str, Any]) -> None:
+        if self._progress_cb is None:
+            return
+        summary = summarize_tutorial_state(state)
+        sig = (
+            summary["available"],
+            summary["completed"],
+            summary["total"],
+            summary["done"],
+            summary["current"],
+            summary["ready"],
+            summary["can_claim"],
+            summary["locked"],
+        )
+        if sig == self._last_progress_sig:
+            return
+        self._last_progress_sig = sig
+        try:
+            self._progress_cb(summary)
+        except Exception:
+            pass
 
     def _notify_once(self, key: str, msg: str) -> None:
         if self._last_notices.get(key) != msg:
@@ -1556,6 +1581,8 @@ class TutorialTask:
             self._set_waiting("Chưa đọc được dữ liệu Hành trình Tân thủ từ máy chủ.")
             self._next_wait_s = max(5.0, cfg.interval_seconds)
             return "tutorial_unavailable"
+
+        self._emit_progress(state)
 
         # 1. Đóng hướng dẫn nhập thành nếu còn
         if self._handle_welcome(tut, main_id):

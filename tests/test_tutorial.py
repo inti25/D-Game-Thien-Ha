@@ -816,3 +816,54 @@ def test_live_contract_regression_fixes():
     t.start()
     assert done.wait(timeout=5.0), "world_mines.find_nearby_mines deadlocked on cold start!"
     assert result_box and result_box[0]
+
+
+def test_tutorial_realtime_ws_progress_updates(tmp_path: Path):
+    events: list[tuple[str, str, dict[str, Any]]] = []
+    entry = AccountEntry(username="rtuser", server_id="S1")
+    sess = runtime.AccountSession(
+        entry,
+        base_dir=tmp_path,
+        event_cb=lambda key, ev, payload: events.append((key, ev, payload)),
+    )
+    st_02 = _make_state("02", completed=2)
+    gw = _FakeTutorialGateway(st_02)
+    sess.gateway = gw
+    sess.logged_in = True
+
+    task = TutorialTask(
+        gw,
+        TutorialProfile(auto_economy=False),
+        status_cb=sess._set_tutorial_waiting_reason,
+        progress_cb=sess._set_tutorial_progress,
+    )
+    task.run_step()
+    assert sess.to_summary()["tutorial"]["current"] == "02"
+    assert sess.to_summary()["tutorial"]["completed"] == 2
+    status_evs = [p for _k, ev, p in events if ev == "status_changed"]
+    assert status_evs and status_evs[-1]["tutorial"]["current"] == "02"
+
+    # Unchanged state must not spam status_changed
+    prev_count = len(status_evs)
+    task.run_step()
+    assert len([p for _k, ev, p in events if ev == "status_changed"]) == prev_count
+
+    # Advancing to step 03 emits status_changed with new progress
+    gw.state = _make_state("03", completed=3)
+    task.run_step()
+    status_evs = [p for _k, ev, p in events if ev == "status_changed"]
+    assert len(status_evs) == prev_count + 1
+    assert status_evs[-1]["tutorial"]["current"] == "03"
+    assert status_evs[-1]["tutorial"]["completed"] == 3
+
+    # Completing tutorial emits done=True
+    gw.state = _make_state("", completed=61)
+    assert task.run_step() == "tutorial_completed"
+    status_evs = [p for _k, ev, p in events if ev == "status_changed"]
+    assert status_evs[-1]["tutorial"]["done"] is True
+
+    # Web UI wires #tut-step-text and #tut-progress-bar live updates from acc?.tutorial
+    app_js = Path("dthienha/web/static/app.js").read_text(encoding="utf-8")
+    assert 'id="tut-step-text"' in app_js
+    assert 'id="tut-progress-bar"' in app_js
+    assert "acc?.tutorial" in app_js

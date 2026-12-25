@@ -265,6 +265,7 @@ class AccountSession:
         self._man_scanner: Optional[ManMapScanner] = None
         self._festival_tracker: Optional[FestivalQuotaTracker] = None
         self._tutorial_waiting_reason: str = ""
+        self._tutorial_summary: Optional[dict[str, Any]] = None
         self.engine = AutomationEngine(log_cb=self._on_task_log, status_cb=self._on_task_status)
 
     def _set_tutorial_waiting_reason(self, reason: str, *, force: bool = False) -> None:
@@ -276,6 +277,17 @@ class AccountSession:
                 return
             self._tutorial_waiting_reason = clean
         self._emit("status_changed", self.to_summary())
+
+    def _set_tutorial_progress(self, summary: dict[str, Any], *, emit: bool = True) -> None:
+        if not isinstance(summary, dict):
+            return
+        clean = dict(summary)
+        with self._renew_lock:
+            if clean == self._tutorial_summary:
+                return
+            self._tutorial_summary = clean
+        if emit:
+            self._emit("status_changed", self.to_summary())
 
     def _shared_man_helpers(self) -> tuple[ManMapScanner, FestivalQuotaTracker]:
         """Trả cặp (ManMapScanner, FestivalQuotaTracker) dùng chung giữa Bình Man và Gọi Man."""
@@ -1105,6 +1117,9 @@ class AccountSession:
                 }
             )
 
+        tut_snap = summarize_tutorial_state(state)
+        self._set_tutorial_progress(tut_snap, emit=False)
+
         return {
             "city": {
                 "id": str(city.get("id") or ""),
@@ -1153,7 +1168,7 @@ class AccountSession:
             "gear_crafting": gear_info["crafting_by_gear"],
             "gear_status": gear_status,
             "tutorial": {
-                **summarize_tutorial_state(state),
+                **tut_snap,
                 "waiting_reason": self._tutorial_waiting_reason,
             },
         }
@@ -1359,6 +1374,7 @@ class AccountSession:
             state = self.gateway.get_state()
             tut_info = summarize_tutorial_state(state)
             if tut_info["available"] and tut_info["done"]:
+                self._set_tutorial_progress(tut_info, emit=True)
                 self._append_log(
                     "tutorial",
                     f"🎓 Tài khoản đã hoàn tất Hành trình Tân thủ ({tut_info['completed']}/{tut_info['total']}) — không cần chạy lại.",
@@ -1366,6 +1382,7 @@ class AccountSession:
                 self._remove_persisted_task("tutorial")
                 self._set_tutorial_waiting_reason("", force=True)
                 return False
+            self._set_tutorial_progress(tut_info, emit=False)
             stopped_conflicts: list[str] = []
             for cid in TUTORIAL_CONFLICT_TASKS:
                 if self.engine.is_running(cid):
@@ -1383,6 +1400,7 @@ class AccountSession:
                 order_guard=self.order_guard,
                 notify=lambda m: self._append_log("tutorial", m),
                 status_cb=self._set_tutorial_waiting_reason,
+                progress_cb=self._set_tutorial_progress,
             )
             ok = self.engine.start("tutorial", task_tut, interval=self.profile.tutorial.interval_seconds)
             return self._finish_start_task("tutorial", ok)
@@ -2490,6 +2508,11 @@ class AccountSession:
             "last_error": self.last_error,
             "profile_filename": self.profile_store.path.name,
             "tutorial_waiting_reason": self._tutorial_waiting_reason,
+            "tutorial": (
+                {**self._tutorial_summary, "waiting_reason": self._tutorial_waiting_reason}
+                if self._tutorial_summary is not None
+                else None
+            ),
             "tasks": self.engine.snapshot_statuses(list(TASK_IDS)),
         }
 

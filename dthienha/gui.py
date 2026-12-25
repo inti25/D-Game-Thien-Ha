@@ -2625,7 +2625,8 @@ class DThienHaApp(tk.Tk):
     def _render_tutorial_card(self) -> None:
         if not self.current_session:
             return
-        tut = (self._current_state or {}).get("tutorial") or {}
+        summ = self.current_session.to_summary()
+        tut = summ.get("tutorial") or (self._current_state or {}).get("tutorial") or {}
         if tut.get("available") and tut.get("done"):
             completed = int(tut.get("completed") or 0)
             total = int(tut.get("total") or 61)
@@ -2643,7 +2644,6 @@ class DThienHaApp(tk.Tk):
             )
         else:
             self.lbl_tut_progress.config(text="Tiến độ: - / 61 (bấm Làm mới)")
-        summ = self.current_session.to_summary()
         reason = str(summ.get("tutorial_waiting_reason") or tut.get("waiting_reason") or "")
         self.lbl_tut_waiting.config(text=f"⏳ {reason}" if reason else "")
 

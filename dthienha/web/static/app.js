@@ -611,10 +611,14 @@ function updateRunningButtonsOnly() {
   setToggle("btn-tgl-battle", !!tasks.battle?.running, "Giám sát");
   setToggle("btn-tgl-arena", !!tasks.arena?.running, "Lôi đài");
   setToggle("btn-tgl-tutorial", !!tasks.tutorial?.running, "Tân thủ");
+  const tutState = acc?.tutorial || state.currentState?.tutorial || null;
+  if (tutState && state.currentState) {
+    state.currentState.tutorial = tutState;
+  }
   const tutCard = $("tut-card");
-  if (tutCard && tasks.tutorial?.status === "Hoàn tất quy hoạch") {
-    const tutState = state.currentState?.tutorial;
-    const completed = Number(tutState?.total || tutState?.completed || 60);
+  const tutIsDone = !!(tutState?.available && tutState?.done) || tasks.tutorial?.status === "Hoàn tất quy hoạch";
+  if (tutCard && tutIsDone && tutCard.tagName !== "DETAILS") {
+    const completed = Number(tutState?.completed || tutState?.total || 60);
     const total = Number(tutState?.total || completed);
     const details = document.createElement("details");
     details.className = "card";
@@ -630,10 +634,22 @@ function updateRunningButtonsOnly() {
     details.appendChild(summary);
     details.appendChild(p);
     tutCard.replaceWith(details);
+  } else if (tutState) {
+    const completed = Number(tutState.completed || 0);
+    const total = Number(tutState.total || 61);
+    const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+    const stepEl = $("tut-step-text");
+    if (stepEl) {
+      stepEl.textContent = tutState.available && tutState.current
+        ? `Chương ${tutState.chapter_label || "?"} · ${completed}/${total} — #${tutState.current} ${tutState.current_title || ""}`
+        : `Tiến độ: ${completed}/${total} (bấm Làm mới để nạp)`;
+    }
+    const barEl = $("tut-progress-bar");
+    if (barEl) barEl.style.width = `${pct}%`;
   }
   const tutWaitEl = $("tut-waiting-reason");
   if (tutWaitEl) {
-    const reason = acc?.tutorial_waiting_reason || "";
+    const reason = acc?.tutorial_waiting_reason || tutState?.waiting_reason || "";
     tutWaitEl.textContent = reason ? `⏳ ${reason}` : "";
     tutWaitEl.classList.toggle("hidden", !reason);
   }
@@ -1104,7 +1120,7 @@ function renderInternalTab(root) {
         </div>
 
         ${(() => {
-          const tutState = state.currentState?.tutorial || null;
+          const tutState = currentAccount()?.tutorial || state.currentState?.tutorial || null;
           const tutProf = prof.tutorial || { auto_build_pass: true, auto_expand: true, auto_economy: true, interval_seconds: 15 };
           const tutDone = !!(tutState && tutState.available && tutState.done);
           const tutCompleted = Number(tutState?.completed || 0);
@@ -1122,9 +1138,9 @@ function renderInternalTab(root) {
             : `Tiến độ: ${tutCompleted}/${tutTotal} (bấm Làm mới để nạp)`;
           return `<div id="tut-card" class="card">
             <div class="card-title">🎓 Hành trình Tân thủ</div>
-            <div class="hint" style="margin:0 0 6px;color:var(--fg);">${tutStepTxt}</div>
+            <div id="tut-step-text" class="hint" style="margin:0 0 6px;color:var(--fg);">${tutStepTxt}</div>
             <div style="height:6px;background:var(--border);border-radius:4px;overflow:hidden;margin-bottom:6px;">
-              <div style="width:${tutPct}%;height:100%;background:var(--success,#22c55e);"></div>
+              <div id="tut-progress-bar" style="width:${tutPct}%;height:100%;background:var(--success,#22c55e);"></div>
             </div>
             <div id="tut-waiting-reason" class="hint ${tutWait ? "" : "hidden"}" style="margin:0 0 8px;color:#fbbf24;">${tutWait ? `⏳ ${esc(tutWait)}` : ""}</div>
             <div class="ctrl-stack" style="margin-bottom:8px;">
