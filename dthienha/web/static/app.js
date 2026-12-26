@@ -2942,14 +2942,14 @@ function renderThaoPhatTab(root) {
         <label><input id="tp-allow-partial" type="checkbox" ${tp.allow_partial_refill ? "checked" : ""}> Cho phép xuất quân khi bù chưa đủ</label>
         <label><input id="tp-auto-balance" type="checkbox" ${tp.auto_balance ? "checked" : ""}> Tự san đều quân</label>
         <label><input id="tp-auto-recruit" type="checkbox" ${tp.auto_recruit ? "checked" : ""}> Tự chiêu binh</label>
-        <label>Dự trữ Dân <input id="tp-rsv-pop" class="num-sm" type="number" min="0" value="${tp.recruit_reserve_pop ?? 0}"></label>
-        <label>Dự trữ Vàng <input id="tp-rsv-gold" class="num-sm" type="number" min="0" value="${tp.recruit_reserve_gold ?? 0}"></label>
+        <label>Dự trữ Dân <input id="tp-rsv-pop" class="num-md" type="number" min="0" value="${tp.recruit_reserve_pop ?? 0}"></label>
+        <label>Dự trữ Vàng <input id="tp-rsv-gold" class="num-md" type="number" min="0" value="${tp.recruit_reserve_gold ?? 0}"></label>
       </div>
       <div class="form-row" style="margin-top:2px;">
         <label>Chế độ định mức <select id="tp-refill-mode">${optsHtml(refillModesCat, refillMode)}</select></label>
-        <label>Bộ <input id="tp-shared-infantry" class="num-sm" type="number" min="0" value="${shared.infantry ?? 0}"></label>
-        <label>Kỵ <input id="tp-shared-cavalry" class="num-sm" type="number" min="0" value="${shared.cavalry ?? 0}"></label>
-        <label>Cung <input id="tp-shared-archery" class="num-sm" type="number" min="0" value="${shared.archery ?? 0}"></label>
+        <label>Bộ <input id="tp-shared-infantry" class="num-md" type="number" min="0" value="${shared.infantry ?? 0}"></label>
+        <label>Kỵ <input id="tp-shared-cavalry" class="num-md" type="number" min="0" value="${shared.cavalry ?? 0}"></label>
+        <label>Cung <input id="tp-shared-archery" class="num-md" type="number" min="0" value="${shared.archery ?? 0}"></label>
         <button id="btn-tp-apply-shared" type="button" class="btn-primary btn-sm">📋 Áp dụng biên chế chung</button>
       </div>
       <div class="hint" style="margin:4px 0 0;">
@@ -3557,15 +3557,15 @@ function renderManTab(root, mode) {
           <label><input id="${p}-auto-refill" type="checkbox" ${selCfg.auto_refill ? "checked" : ""}> 2. Tự bù quân</label>
           <label><input id="${p}-partial-refill" type="checkbox" ${selCfg.allow_partial_refill ? "checked" : ""}> Xuất thiếu</label>
           <label><input id="${p}-auto-recruit" type="checkbox" ${selCfg.auto_recruit ? "checked" : ""}> Tự chiêu binh</label>
-          <label>Dự trữ Dân <input id="${p}-res-pop" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_pop ?? 0}"></label>
-          <label>Dự trữ Vàng <input id="${p}-res-gold" class="num-sm" type="number" min="0" value="${selCfg.recruit_reserve_gold ?? 0}"></label>
+          <label>Dự trữ Dân <input id="${p}-res-pop" class="num-md" type="number" min="0" value="${selCfg.recruit_reserve_pop ?? 0}"></label>
+          <label>Dự trữ Vàng <input id="${p}-res-gold" class="num-md" type="number" min="0" value="${selCfg.recruit_reserve_gold ?? 0}"></label>
         </div>
         <div class="form-row" style="margin-top:2px;">
           <label>Chế độ định mức <select id="${p}-refill-mode">${optsHtml(refillModesCat, selCfg.refill_mode || "per_squad")}</select></label>
           <span id="${p}-shared-row" class="form-row" style="margin:0;">
-            <label>Bộ <input id="${p}-sh-inf" class="num-sm" type="number" min="0" value="${curShared.infantry ?? 0}"></label>
-            <label>Kỵ <input id="${p}-sh-cav" class="num-sm" type="number" min="0" value="${curShared.cavalry ?? 0}"></label>
-            <label>Cung <input id="${p}-sh-arc" class="num-sm" type="number" min="0" value="${curShared.archery ?? 0}"></label>
+            <label>Bộ <input id="${p}-sh-inf" class="num-md" type="number" min="0" value="${curShared.infantry ?? 0}"></label>
+            <label>Kỵ <input id="${p}-sh-cav" class="num-md" type="number" min="0" value="${curShared.cavalry ?? 0}"></label>
+            <label>Cung <input id="${p}-sh-arc" class="num-md" type="number" min="0" value="${curShared.archery ?? 0}"></label>
           </span>
         </div>
         <div class="field" style="margin-top:6px;margin-bottom:6px;">
@@ -4228,7 +4228,7 @@ function renderBattleTab(root) {
       </div>
       <div class="form-row" style="padding:6px 8px;background:#0f172a;border-radius:6px;">
         <label><input id="bt-cap-auto" type="checkbox" ${bt.auto_capture_elite ? "checked" : ""}> Tự động Bắt sống Tướng Man (5 Coin/lượt)</label>
-        <label>Sàn Coin <input id="bt-cap-coin" class="num-sm" type="number" min="0" value="${bt.capture_min_coin ?? 100}"></label>
+        <label>Sàn Coin <input id="bt-cap-coin" class="num-md" type="number" min="0" value="${bt.capture_min_coin ?? 100}"></label>
         <label>Bắt khi địch &lt;= % <input id="bt-cap-hp" class="num-sm" type="number" min="1" max="100" value="${bt.capture_max_hp_pct ?? 35}"></label>
         <label>Tối đa lượt/trận <input id="bt-cap-max" class="num-sm" type="number" min="1" max="50" value="${bt.capture_max_attempts ?? 5}"></label>
       </div>
@@ -4529,7 +4529,7 @@ function renderArenaTab(root) {
         <td><b>${esc(lbl)}</b></td>
         <td>
           <div style="display:flex;gap:4px;align-items:center;">
-            <input type="number" class="num-sm ar-count" data-kind="${esc(g.kind)}" min="0" max="${maxTroops}" value="${Number(g.count || 0)}" style="width:84px;">
+            <input type="number" class="num-md ar-count" data-kind="${esc(g.kind)}" min="0" max="${maxTroops}" value="${Number(g.count || 0)}">
             <button type="button" class="btn-sm ar-fill" data-kind="${esc(g.kind)}">Tối đa</button>
           </div>
         </td>

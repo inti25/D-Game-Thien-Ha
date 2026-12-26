@@ -68,6 +68,7 @@ input, select, textarea {
 input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 input[type="checkbox"], input[type="radio"] { width: auto; accent-color: var(--accent); cursor: pointer; }
 input.num-sm { width: 60px; font-variant-numeric: tabular-nums; }
+input.num-md { width: 96px; font-variant-numeric: tabular-nums; }
 
 /* App Shell */
 .app-shell { display: flex; height: 100vh; overflow: hidden; }
