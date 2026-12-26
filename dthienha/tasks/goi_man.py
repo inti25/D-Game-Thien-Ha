@@ -20,10 +20,11 @@ import math
 import random
 import threading
 import time
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Iterable, Optional, Union
 
 from ..battle import BattleTacticsConfig, OrderGuard, format_launch_order
 from ..catalog import (
+    GOI_MAN_AVOID_MIN_CITY_LEVEL,
     MAN_CATALOG,
     MAX_CAMPAIGN_ARMIES,
     MAX_GOI_MAN_QUOTE_CANDIDATES,
@@ -43,6 +44,7 @@ from .binh_man import (
     ManMapScanner,
     ManPeer,
     ManSite,
+    PullableSiteStats,
     TargetLockRegistry,
     TrackedManRun,
     _ManTaskBase,
@@ -54,6 +56,7 @@ from .binh_man import (
     _resolve_target_troops_for_threshold,
     build_man_launch_option,
     claim_ready_man_emblems,
+    normalize_friendly_logins,
     summarize_festival_status,
 )
 
@@ -313,6 +316,7 @@ class GoiManTask(_ManTaskBase):
         *,
         binh_man_profile_getter: Optional[Callable[[], BinhManProfile]] = None,
         caller_resolver: Optional[Callable[[str], tuple[Optional[DThienHaGateway], str, str]]] = None,
+        friendly_logins_getter: Optional[Callable[[], Iterable[str]]] = None,
         order_guard: Optional[OrderGuard] = None,
         locks: Optional[TargetLockRegistry] = None,
         scanner: Optional[ManMapScanner] = None,
@@ -332,12 +336,23 @@ class GoiManTask(_ManTaskBase):
         self._battle_src = battle_config_or_getter
         self._binh_man_src = binh_man_profile_getter
         self._caller_resolver = caller_resolver
+        self._friendly_logins_getter = friendly_logins_getter
         self.dest_rotator = dest_rotator if dest_rotator is not None else DestTileRotator()
 
         self._token_blocked_logged: dict[str, str] = {}
+        self._avoid_blocked_logged: dict[str, str] = {}
         self._caller_alert_logged: str = ""
         self._rejected_types_until: dict[str, float] = {}
         self._rr_cursor: dict[str, int] = {}
+
+    def _collect_friendly_logins(self, main_state: dict[str, Any]) -> frozenset[str]:
+        candidates: list[str] = []
+        user = main_state.get("user") if isinstance(main_state, dict) else None
+        if isinstance(user, dict) and user.get("login"):
+            candidates.append(str(user["login"]))
+        if self._friendly_logins_getter is not None:
+            candidates.extend(self._friendly_logins_getter() or ())
+        return normalize_friendly_logins(candidates)
 
     def _current_profile(self) -> GoiManProfile:
         return self._profile_src() if callable(self._profile_src) else self._profile_src
@@ -351,6 +366,7 @@ class GoiManTask(_ManTaskBase):
     def reset(self) -> None:
         self._reset_common()
         self._token_blocked_logged.clear()
+        self._avoid_blocked_logged.clear()
         self._caller_alert_logged = ""
         self._rejected_types_until.clear()
         self._rr_cursor.clear()
@@ -575,6 +591,9 @@ class GoiManTask(_ManTaskBase):
         last_status = "no_target"
         occupied_coords: Optional[set[tuple[int, int]]] = None
         caller_city_id = None if is_helper else (city_id or None)
+        avoid_radius = max(0, int(prof.avoid_other_city_radius))
+        friendly_logins = self._collect_friendly_logins(main_state) if avoid_radius > 0 else frozenset()
+        skipped_near_other_total = 0
 
         for offset in range(total_types):
             idx = (start_idx + offset) % total_types
@@ -590,6 +609,7 @@ class GoiManTask(_ManTaskBase):
             if tier in exhausted_tiers or token_stock.get(tier, 0) <= 0:
                 continue
 
+            pull_stats = PullableSiteStats()
             source = self.scanner.find_pullable_site(
                 origin_x,
                 origin_y,
@@ -597,9 +617,17 @@ class GoiManTask(_ManTaskBase):
                 owner_base_id=lock_owner,
                 exclude_peers=binh_man_peers,
                 locks=self.locks,
+                avoid_other_radius=avoid_radius,
+                friendly_logins=friendly_logins,
+                min_city_level=GOI_MAN_AVOID_MIN_CITY_LEVEL,
+                stats=pull_stats,
             )
             if source is None:
-                last_status = "no_target"
+                skipped_near_other_total += pull_stats.skipped_near_other
+                if pull_stats.skipped_near_other > 0:
+                    last_status = "skipped_near_other_city"
+                elif last_status != "skipped_near_other_city":
+                    last_status = "no_target"
                 continue
 
             if not self.locks.claim(source.site_id, lock_owner):
@@ -752,6 +780,7 @@ class GoiManTask(_ManTaskBase):
             self.scanner.invalidate()
             self._rr_cursor[base_id] = (idx + 1) % total_types
             self._token_blocked_logged.pop(base_id, None)
+            self._avoid_blocked_logged.pop(base_id, None)
 
             moved_site = ManSite(
                 site_id=moved_id,
@@ -798,6 +827,19 @@ class GoiManTask(_ManTaskBase):
                 self.notify(f"⏸️ [{label}] {who} đã hết Man tộc lệnh cho toàn bộ loại mục tiêu đang chọn — tạm chờ.")
             self._update_wait(60.0)
             return status_code
+
+        if skipped_near_other_total > 0:
+            avoid_key = f"{avoid_radius}:{skipped_near_other_total}:{','.join(sorted(effective_types))}"
+            if self._avoid_blocked_logged.get(base_id) != avoid_key:
+                self._avoid_blocked_logged[base_id] = avoid_key
+                self.notify(
+                    f"⏸️ [{label}] Đã bỏ qua {skipped_near_other_total} mục tiêu nằm sát "
+                    f"Thành Lv.{GOI_MAN_AVOID_MIN_CITY_LEVEL}+ hoặc Doanh trại người chơi khác "
+                    f"(bán kính né {avoid_radius} ô) — không còn bãi sạch để kéo, tạm chờ."
+                )
+            self._update_wait(20.0)
+            if last_status in ("no_target", "skipped_near_other_city", "out_of_tokens", "caller_out_of_tokens"):
+                return "skipped_near_other_city"
 
         self._update_wait(20.0)
         return last_status

@@ -20,14 +20,17 @@ from .catalog import (
     DEFAULT_CAPTURE_MAX_ATTEMPTS,
     DEFAULT_CAPTURE_MAX_HP_PCT,
     DEFAULT_CAPTURE_MIN_COIN,
+    DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS,
     DEFAULT_GOI_MAN_NEAR_RADIUS,
     GEAR_CATALOG,
     GEAR_ORDER,
     MAN_CATALOG,
     MAN_ORDER,
     MAX_CAMPAIGN_STAGE,
+    MAX_GOI_MAN_AVOID_OTHER_RADIUS,
     MAX_GOI_MAN_NEAR_RADIUS,
     MAX_TECH_LEVEL,
+    MIN_GOI_MAN_AVOID_OTHER_RADIUS,
     MIN_GOI_MAN_NEAR_RADIUS,
     REFILL_MODES,
     SHARED_TROOP_ORDER,
@@ -1315,6 +1318,7 @@ class GoiManProfile:
     auto_claim_emblems: bool = False
     caller_enabled: bool = False
     caller_account_key: str = ""
+    avoid_other_city_radius: int = DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS
     interval_seconds: float = 10.0
     bases: dict[str, GoiManBaseConfig] = field(default_factory=dict)
 
@@ -1322,6 +1326,12 @@ class GoiManProfile:
         self.auto_claim_emblems = bool(self.auto_claim_emblems)
         self.caller_enabled = bool(self.caller_enabled)
         self.caller_account_key = str(self.caller_account_key or "").strip()
+        self.avoid_other_city_radius = _to_int(
+            self.avoid_other_city_radius,
+            DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS,
+            min_val=MIN_GOI_MAN_AVOID_OTHER_RADIUS,
+            max_val=MAX_GOI_MAN_AVOID_OTHER_RADIUS,
+        )
         self.interval_seconds = _to_float(self.interval_seconds, 10.0, min_val=2.0, max_val=600.0)
         self.bases = _normalize_man_bases(self.bases, GoiManBaseConfig)
 
@@ -1330,6 +1340,7 @@ class GoiManProfile:
             "auto_claim_emblems": self.auto_claim_emblems,
             "caller_enabled": self.caller_enabled,
             "caller_account_key": self.caller_account_key,
+            "avoid_other_city_radius": self.avoid_other_city_radius,
             "interval_seconds": self.interval_seconds,
             "bases": {bid: cfg.to_dict() for bid, cfg in self.bases.items()},
         }
@@ -1342,6 +1353,12 @@ class GoiManProfile:
             auto_claim_emblems=bool(data.get("auto_claim_emblems", False)),
             caller_enabled=bool(data.get("caller_enabled", False)),
             caller_account_key=str(data.get("caller_account_key") or "").strip(),
+            avoid_other_city_radius=_to_int(
+                data.get("avoid_other_city_radius"),
+                DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS,
+                min_val=MIN_GOI_MAN_AVOID_OTHER_RADIUS,
+                max_val=MAX_GOI_MAN_AVOID_OTHER_RADIUS,
+            ),
             interval_seconds=_to_float(data.get("interval_seconds"), 10.0, min_val=2.0, max_val=600.0),
             bases=_parse_man_bases(data.get("bases"), GoiManBaseConfig),
         )

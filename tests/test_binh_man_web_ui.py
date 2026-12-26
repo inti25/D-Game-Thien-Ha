@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 import pytest
 import uvicorn
 
+from dthienha.auth import SessionInfo
 from dthienha.profile import BinhManBaseConfig
 from dthienha.web.app import create_app
 
@@ -466,3 +467,42 @@ class CDP {{
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+def test_goi_man_avoid_other_radius_catalog_profile_and_friendly_logins(tmp_path):
+    app = create_app(base_dir=tmp_path, allow_no_auth=True)
+    with TestClient(app) as client:
+        mgr = app.state.manager
+        s1 = mgr.upsert_account("mainAcc", "S1")
+        s1.session_info = SessionInfo(user_id="1", login="MainLord", server_id="S1")
+        s2 = mgr.upsert_account("altAcc", "S1")
+        s2.last_state = {"user": {"login": "AltRenamed"}}
+        s3 = mgr.upsert_account("otherSrv", "S2")
+        s3.last_state = {"user": {"login": "OtherLord"}}
+
+        friendly = mgr.list_friendly_logins("s1")
+        assert friendly == frozenset({"mainacc", "mainlord", "altacc", "altrenamed"})
+        assert "othersrv" not in friendly
+        assert "otherlord" not in friendly
+
+        cat = client.get("/api/catalogs")
+        assert cat.status_code == 200
+        cat_data = cat.json()
+        assert cat_data["goi_man_default_avoid_other_radius"] == 2
+        assert cat_data["goi_man_min_avoid_other_radius"] == 0
+        assert cat_data["goi_man_max_avoid_other_radius"] == 20
+        assert cat_data["goi_man_avoid_min_city_level"] == 3
+
+        prof_get = client.get("/api/accounts/mainAcc%20%40%20S1/profile")
+        assert prof_get.status_code == 200
+        prof_body = prof_get.json()["profile"]
+        assert prof_body["goi_man"]["avoid_other_city_radius"] == 2
+
+        prof_body["goi_man"]["avoid_other_city_radius"] = 5
+        put_resp = client.put("/api/accounts/mainAcc%20%40%20S1/profile", json=prof_body)
+        assert put_resp.status_code == 200
+        assert put_resp.json()["profile"]["goi_man"]["avoid_other_city_radius"] == 5
+        assert s1.profile.goi_man.avoid_other_city_radius == 5
+
+    app_js = (Path(__file__).resolve().parent.parent / "dthienha/web/static/app.js").read_text(encoding="utf-8")
+    assert "gm-avoid-other-radius" in app_js

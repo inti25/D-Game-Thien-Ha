@@ -226,6 +226,10 @@ _Avoid_: Lệnh bài, token, bùa gọi, man-token
 Một **Hồ sơ Tài khoản** khác cùng máy chủ đã có phiên đăng nhập sẵn được chọn để tiêu hao **Man tộc lệnh** kéo mục tiêu về sát **Căn cứ** của tài khoản chính mà không fallback về túi đồ tài khoản chính.
 _Avoid_: Acc phụ, clone, helper bot
 
+**Vùng né Thành khác**:
+Khoảng cách an toàn quanh **Thành trì** cấp 3 trở lên và mọi **Doanh trại** của người chơi khác (tự động miễn trừ các **Hồ sơ Tài khoản** cùng máy chủ trong danh bạ của công cụ), nơi **Gọi Man** tuyệt đối không kéo **Trại Man** hay **Quân hội** bằng **Man tộc lệnh**.
+_Avoid_: Skip capital, anti-steal zone, vùng cấm kéo
+
 ## Hành trình Tân thủ
 
 **Hành trình Tân thủ**:

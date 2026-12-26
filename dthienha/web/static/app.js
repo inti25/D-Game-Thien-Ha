@@ -3337,12 +3337,28 @@ const MAN_TAB_CONFIG = {
   },
 };
 
+function _getGoiManAvoidBounds() {
+  return {
+    min: Number(state.catalogs.goi_man_min_avoid_other_radius ?? 0),
+    max: Number(state.catalogs.goi_man_max_avoid_other_radius ?? 20),
+    def: Number(state.catalogs.goi_man_default_avoid_other_radius ?? 2),
+    cityLv: Number(state.catalogs.goi_man_avoid_min_city_level ?? 3),
+  };
+}
+
 function _getManProfile(mode) {
   const cfg = MAN_TAB_CONFIG[mode];
   if (!state.profile) return null;
   if (!state.profile[cfg.profileKey]) {
     state.profile[cfg.profileKey] = cfg.showCallerControls
-      ? { auto_claim_emblems: false, caller_enabled: false, caller_account_key: "", interval_seconds: 10, bases: {} }
+      ? {
+          auto_claim_emblems: false,
+          caller_enabled: false,
+          caller_account_key: "",
+          avoid_other_city_radius: _getGoiManAvoidBounds().def,
+          interval_seconds: 10,
+          bases: {},
+        }
       : { auto_claim_emblems: false, interval_seconds: 10, bases: {} };
   }
   state.profile[cfg.profileKey].bases = state.profile[cfg.profileKey].bases || {};
@@ -3653,10 +3669,16 @@ function renderManTab(root, mode) {
         return `<option value="${esc(c.key)}" ${c.key === prof.caller_account_key ? "selected" : ""}>${esc(c.key)} (${st})</option>`;
       }),
     ].join("");
+    const avoidBounds = _getGoiManAvoidBounds();
+    const avoidVal = prof.avoid_other_city_radius ?? avoidBounds.def;
     callerRowHtml = `
       <div class="form-row" style="margin-bottom:2px;">
         <label><input id="gm-caller-enabled" type="checkbox" ${prof.caller_enabled ? "checked" : ""}> Dùng Tài khoản Gọi hộ</label>
         <select id="gm-caller-key" ${prof.caller_enabled ? "" : "disabled"}>${helperOpts}</select>
+        <label title="0 = tắt; không kéo bãi sát Thành Lv.${avoidBounds.cityLv}+ hoặc Doanh trại người chơi khác (bỏ qua các tài khoản trong danh sách của bạn)">
+          Né thành Lv.${avoidBounds.cityLv}+/Doanh trại khác (ô)
+          <input id="gm-avoid-other-radius" type="number" min="${avoidBounds.min}" max="${avoidBounds.max}" value="${avoidVal}" style="width:60px;">
+        </label>
         ${data.caller_status ? `<small class="hint" style="margin:0;">${esc(data.caller_status)}</small>` : `<small class="hint" style="margin:0;">Dừng cứng khi hết lệnh / hết phiên (không fallback).</small>`}
       </div>`;
 
@@ -3858,6 +3880,11 @@ function renderManTab(root, mode) {
     if (m.showCallerControls) {
       if ($("gm-caller-enabled")) liveProf.caller_enabled = $("gm-caller-enabled").checked;
       if ($("gm-caller-key")) liveProf.caller_account_key = $("gm-caller-key").value;
+      if ($("gm-avoid-other-radius")) {
+        const avoidBounds = _getGoiManAvoidBounds();
+        const nextAvoid = parseNumField("gm-avoid-other-radius", liveProf.avoid_other_city_radius ?? avoidBounds.def, avoidBounds.def, isBlur);
+        liveProf.avoid_other_city_radius = isBlur ? Math.max(avoidBounds.min, Math.min(avoidBounds.max, nextAvoid)) : nextAvoid;
+      }
     }
     if ($(`${p}-interval`)) {
       const nextInt = parseNumField(`${p}-interval`, liveProf.interval_seconds ?? 10, 10, isBlur);
@@ -4077,6 +4104,10 @@ function renderManTab(root, mode) {
       renderManTab(root, mode);
     };
     $("gm-caller-key").onchange = () => bindGlobal({ save: true, isBlur: true });
+    if ($("gm-avoid-other-radius")) {
+      $("gm-avoid-other-radius").oninput = () => bindGlobal({ save: true, isBlur: false });
+      $("gm-avoid-other-radius").onchange = () => bindGlobal({ save: true, isBlur: true });
+    }
   }
   $(`${p}-interval`).oninput = () => bindGlobal({ save: true, isBlur: false });
   $(`${p}-interval`).onchange = () => bindGlobal({ save: true, isBlur: true });

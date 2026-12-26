@@ -31,17 +31,21 @@ from .catalog import (
     DEFAULT_CAPTURE_MAX_ATTEMPTS,
     DEFAULT_CAPTURE_MAX_HP_PCT,
     DEFAULT_CAPTURE_MIN_COIN,
+    DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS,
     DEFAULT_GOI_MAN_NEAR_RADIUS,
     FORMATIONS,
     GEAR_CATALOG,
     GEAR_TIER_ROMAN,
+    GOI_MAN_AVOID_MIN_CITY_LEVEL,
     LOG_CHANNEL_LABELS,
     MAN_CATALOG,
     MAN_ORDER,
     MAN_TOKENS,
     MAN_TOKEN_ORDER,
+    MAX_GOI_MAN_AVOID_OTHER_RADIUS,
     MAX_GOI_MAN_NEAR_RADIUS,
     MIN_COMBAT_MORALE,
+    MIN_GOI_MAN_AVOID_OTHER_RADIUS,
     MIN_GOI_MAN_NEAR_RADIUS,
     REFILL_MODES,
     RESOURCE_LABELS,
@@ -221,6 +225,7 @@ class _ManTabPanel:
 
         self.var_auto_claim = tk.BooleanVar(value=False)
         self.var_caller_enabled = tk.BooleanVar(value=False)
+        self.var_avoid_other_radius = tk.IntVar(value=DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS)
         self.var_interval = tk.IntVar(value=10)
         self.var_radius = tk.IntVar(value=self.radius_default)
         self.var_max_runs = tk.IntVar(value=0)
@@ -266,6 +271,8 @@ class _ManTabPanel:
             *self._tribe_vars.values(),
         ):
             _v.trace_add("write", lambda *_a: self._on_editor_changed())
+        if self.is_goi_man:
+            self.var_avoid_other_radius.trace_add("write", lambda *_a: self._on_global_changed())
 
         self._build_ui()
 
@@ -313,6 +320,15 @@ class _ManTabPanel:
                 on_change=self._on_global_changed,
             )
             self.cb_caller.widget.pack(side="left", padx=4)
+            tk.Label(tr2, text=f"Né thành Lv.{GOI_MAN_AVOID_MIN_CITY_LEVEL}+/Doanh trại (ô):", bg=CARD, fg=MUTED).pack(side="left", padx=(8, 2))
+            ttk.Spinbox(
+                tr2,
+                from_=MIN_GOI_MAN_AVOID_OTHER_RADIUS,
+                to=MAX_GOI_MAN_AVOID_OTHER_RADIUS,
+                textvariable=self.var_avoid_other_radius,
+                width=4,
+                command=self._on_global_changed,
+            ).pack(side="left", padx=(0, 4))
             self.lbl_caller_status = tk.Label(
                 tr2,
                 text="Dừng cứng khi hết lệnh / hết phiên (không fallback)",
@@ -477,14 +493,26 @@ class _ManTabPanel:
         self.txt_logs = scrolledtext.ScrolledText(f_log, bg="#0a0c12", fg=FG, font=("Consolas", 9), state="disabled", height=6)
         self.txt_logs.pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
+    def _apply_global_controls_to_profile(self, prof: Any) -> None:
+        if not self.is_goi_man or self.cb_caller is None:
+            return
+        prof.caller_enabled = bool(self.var_caller_enabled.get())
+        prof.caller_account_key = self.cb_caller.get_key().strip()
+        prof.avoid_other_city_radius = max(
+            MIN_GOI_MAN_AVOID_OTHER_RADIUS,
+            min(
+                MAX_GOI_MAN_AVOID_OTHER_RADIUS,
+                self.app._safe_int(self.var_avoid_other_radius, DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS),
+            ),
+        )
+
     def _on_global_changed(self) -> None:
         if self._loading_base or self.app._syncing_ui or not self.is_goi_man:
             return
         prof = self._get_profile()
         if prof is None or self.cb_caller is None:
             return
-        prof.caller_enabled = bool(self.var_caller_enabled.get())
-        prof.caller_account_key = self.cb_caller.get_key().strip()
+        self._apply_global_controls_to_profile(prof)
         self.app._schedule_auto_save()
 
     def _render_bases_tree(self) -> None:
@@ -767,6 +795,7 @@ class _ManTabPanel:
             if self.lbl_map_counts is not None:
                 self.lbl_map_counts.config(text="")
             self.var_caller_enabled.set(bool(prof.caller_enabled))
+            self.var_avoid_other_radius.set(int(prof.avoid_other_city_radius))
             if self.cb_caller is not None:
                 cur_key = str(prof.caller_account_key or "").strip()
                 opts = {"": "-- Chọn tài khoản gọi hộ --"}
@@ -792,9 +821,7 @@ class _ManTabPanel:
 
     def save_ui_to_profile(self, prof: Any) -> None:
         prof.auto_claim_emblems = bool(self.var_auto_claim.get())
-        if self.is_goi_man and self.cb_caller is not None:
-            prof.caller_enabled = bool(self.var_caller_enabled.get())
-            prof.caller_account_key = self.cb_caller.get_key().strip()
+        self._apply_global_controls_to_profile(prof)
         prof.interval_seconds = max(2.0, min(600.0, float(self.app._safe_int(self.var_interval, 10))))
         if self.apply_editor_to_profile():
             self._update_base_tree_row(self._selected_base_id)

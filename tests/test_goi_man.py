@@ -27,7 +27,7 @@ from dthienha.profile import (
     Profile,
     merge_goi_man_bases,
 )
-from dthienha.tasks.binh_man import BinhManTask, ManMapScanner, ManPeer, TargetLockRegistry
+from dthienha.tasks.binh_man import BinhManTask, ManMapScanner, ManPeer, PullableSiteStats, TargetLockRegistry
 from dthienha.tasks.goi_man import DestTileRotator, GoiManTask, scan_goi_man_sites_for_base
 from dthienha.tasks.thao_phat import ThaoPhatTask
 
@@ -772,3 +772,298 @@ def test_binh_man_skips_active_runs_locked_by_goiman() -> None:
     bm.run_step()
     assert "cmd-gm-1" not in bm._active_runs_by_cmd
     assert locks.is_locked_with_prefix("s_gm", "goiman:") is True
+
+
+# ---------------------------------------------------------------------------
+# Avoid other players' Lv.3+ cities and outposts when pulling Man
+# ---------------------------------------------------------------------------
+def test_goi_man_avoid_other_city_radius_profile_defaults_and_clamping() -> None:
+    assert GoiManProfile().avoid_other_city_radius == 2
+    assert GoiManProfile.from_dict({}).avoid_other_city_radius == 2
+    assert GoiManProfile(avoid_other_city_radius=0).avoid_other_city_radius == 0
+    assert GoiManProfile(avoid_other_city_radius=-5).avoid_other_city_radius == 0
+    assert GoiManProfile(avoid_other_city_radius=99).avoid_other_city_radius == 20
+    loaded = GoiManProfile.from_dict(GoiManProfile(avoid_other_city_radius=4).to_dict())
+    assert loaded.avoid_other_city_radius == 4
+
+
+def test_find_pullable_site_avoids_other_lv3_city_across_sector_boundary() -> None:
+    # Lv.3 city at origin=(30, 30), mapSide=3 occupies x=30..32, y=30..32 (sector 0,0)
+    # Man at (34, 34) in sector (1,1) -> Chebyshev edge distance = 2 -> skipped
+    # Man at (35, 34) in sector (1,1) -> Chebyshev edge distance = 3 -> allowed
+    overview = {"patrols": [[34, 34, 1], [35, 34, 1]]}
+    sectors = {
+        (0, 0): {
+            "settlements": [
+                {
+                    "id": "city_enemy_lv3",
+                    "kind": "city",
+                    "login": "Stranger",
+                    "own": False,
+                    "level": 3,
+                    "origin": {"x": 30, "y": 30},
+                    "mapSide": 3,
+                    "x": 30,
+                    "y": 30,
+                }
+            ]
+        },
+        (1, 1): {
+            "settlements": [
+                {"id": "m_near", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 34, "y": 34, "fighting": False},
+                {"id": "m_safe", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 35, "y": 34, "fighting": False},
+            ]
+        },
+    }
+    gw = FakeGateway(_make_state(), overview=overview, sectors=sectors)
+    scanner = ManMapScanner(gw)
+    stats = PullableSiteStats()
+    site = scanner.find_pullable_site(
+        34,
+        34,
+        "uy-quoc",
+        owner_base_id="goiman:c1",
+        avoid_other_radius=2,
+        stats=stats,
+    )
+    assert site is not None
+    assert site.site_id == "m_safe"
+    assert stats.skipped_near_other == 1
+
+    # When avoid_other_radius=0, m_near is allowed again
+    site_off = scanner.find_pullable_site(
+        34,
+        34,
+        "uy-quoc",
+        owner_base_id="goiman:c1",
+        avoid_other_radius=0,
+    )
+    assert site_off is not None
+    assert site_off.site_id == "m_near"
+
+
+def test_find_pullable_site_avoids_outpost_any_level_but_allows_lv1_lv2_building_and_friendly() -> None:
+    overview = {"patrols": [[200, 200, 1], [210, 200, 1], [220, 200, 1], [230, 200, 1]]}
+    sectors = {
+        (200 // 32, 200 // 32): {
+            "settlements": [
+                # Enemy outpost level 1 -> MUST avoid
+                {"id": "m_outpost", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 200, "y": 200, "fighting": False},
+                {"id": "op_enemy", "kind": "outpost", "login": "Enemy1", "own": False, "level": 1, "x": 202, "y": 200},
+                # Friendly Lv.3 city (case-insensitive login match) -> MUST allow
+                {"id": "m_friend", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 210, "y": 200, "fighting": False},
+                {"id": "c_friend", "kind": "city", "login": "MyAlt", "own": False, "level": 3, "origin": {"x": 211, "y": 200}, "mapSide": 3, "x": 211, "y": 200},
+                # Enemy Lv.2 city -> MUST allow
+                {"id": "m_lv2", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 220, "y": 200, "fighting": False},
+                {"id": "c_lv2", "kind": "city", "login": "Enemy2", "own": False, "level": 2, "origin": {"x": 221, "y": 200}, "mapSide": 2, "x": 221, "y": 200},
+            ]
+        },
+        (230 // 32, 200 // 32): {
+            "settlements": [
+                # Enemy Lv.3 city still under construction (building=True) -> MUST allow
+                {"id": "m_bld", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 230, "y": 200, "fighting": False},
+                {"id": "c_bld", "kind": "city", "login": "Enemy3", "own": False, "level": 3, "building": True, "origin": {"x": 231, "y": 200}, "mapSide": 1, "x": 231, "y": 200},
+            ]
+        },
+    }
+    gw = FakeGateway(_make_state(), overview=overview, sectors=sectors)
+    scanner = ManMapScanner(gw)
+
+    # Distance from (200, 200) is smallest -> skips m_outpost, picks m_friend (friendly_logins={"myalt"})
+    site = scanner.find_pullable_site(
+        195,
+        200,
+        "uy-quoc",
+        avoid_other_radius=2,
+        friendly_logins={"myalt"},
+    )
+    assert site is not None
+    assert site.site_id == "m_friend"
+
+    # Without friendly_logins, m_friend is skipped too -> picks m_lv2
+    site_no_friend = scanner.find_pullable_site(
+        195,
+        200,
+        "uy-quoc",
+        avoid_other_radius=2,
+    )
+    assert site_no_friend is not None
+    assert site_no_friend.site_id == "m_lv2"
+
+    # Direct proximity check for building=True
+    assert (
+        scanner.has_other_player_settlement_near(230, 200, 2)
+        is False
+    )
+
+
+def test_has_other_player_settlement_near_allows_own_true_lv3_city() -> None:
+    sectors = {
+        (3, 3): {
+            "settlements": [
+                {"id": "c_own", "kind": "city", "login": "RenamedLord", "own": True, "level": 3, "origin": {"x": 100, "y": 100}, "mapSide": 3, "x": 100, "y": 100},
+            ]
+        }
+    }
+    gw = FakeGateway(_make_state(), sectors=sectors)
+    scanner = ManMapScanner(gw)
+    assert scanner.has_other_player_settlement_near(103, 100, 2) is False
+
+
+def test_goi_man_hard_blocks_and_rotates_to_clean_type_then_waits_with_log() -> None:
+    state = _make_state(
+        armies=[_make_army("a1", morale=90)],
+        bag_stock={"man-token:basic": 5, "man-token:medium": 5},
+    )
+    overview = {"patrols": [[200, 200, 1], [240, 200, 4]]}
+    sectors = {
+        (200 // 32, 200 // 32): {
+            "settlements": [
+                {"id": "m_uq", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 200, "y": 200, "fighting": False},
+                {"id": "c_enemy", "kind": "city", "login": "Rival", "own": False, "level": 3, "origin": {"x": 201, "y": 200}, "mapSide": 3, "x": 201, "y": 200},
+            ]
+        },
+        (240 // 32, 200 // 32): {
+            "settlements": [
+                {"id": "m_sv", "kind": "man", "camp": "son-viet", "level": 4, "x": 240, "y": 200, "fighting": False},
+            ]
+        },
+    }
+    gw = FakeGateway(state, overview=overview, sectors=sectors)
+    logs: list[str] = []
+    task = GoiManTask(
+        gw,
+        GoiManProfile(
+            avoid_other_city_radius=2,
+            bases={"c1": GoiManBaseConfig(base_id="c1", enabled=True, man_types=["uy-quoc", "son-viet"], army_ids=["a1"])},
+        ),
+        BattleTacticsConfig(),
+        notify=logs.append,
+    )
+    # uy-quoc is near enemy Lv.3 city -> rotates to son-viet and pulls it
+    res = task.run_step()
+    assert res == "called_and_launched"
+    assert len(gw.move_calls) == 1
+    assert gw.move_calls[0][0] == "m_sv"
+
+    # Now only uy-quoc enabled -> hard block, no token spent, logs skipped count
+    gw2 = FakeGateway(state, overview={"patrols": [[200, 200, 1]]}, sectors=sectors)
+    logs2: list[str] = []
+    task2 = GoiManTask(
+        gw2,
+        GoiManProfile(
+            avoid_other_city_radius=2,
+            bases={"c1": GoiManBaseConfig(base_id="c1", enabled=True, man_types=["uy-quoc"], army_ids=["a1"])},
+        ),
+        BattleTacticsConfig(),
+        notify=logs2.append,
+    )
+    res2 = task2.run_step()
+    assert res2 == "skipped_near_other_city"
+    assert gw2.move_calls == []
+    assert any("1 mục tiêu" in m and "Lv.3+" in m for m in logs2)
+
+
+def test_goi_man_skipped_near_other_city_not_masked_by_other_type_status() -> None:
+    # uy-quoc skipped due to enemy Lv.3 city (basic tokens still remain),
+    # son-viet hits rejected/unavailable status -> log & return MUST still report skipped_near_other_city
+    state = _make_state(
+        armies=[_make_army("a1", morale=90)],
+        bag_stock={"man-token:basic": 5, "man-token:medium": 5},
+    )
+    overview = {"patrols": [[200, 200, 1], [240, 200, 4]]}
+    sectors = {
+        (200 // 32, 200 // 32): {
+            "settlements": [
+                {"id": "m_uq", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 200, "y": 200, "fighting": False},
+                {"id": "c_enemy", "kind": "city", "login": "Rival", "own": False, "level": 3, "origin": {"x": 201, "y": 200}, "mapSide": 3, "x": 201, "y": 200},
+            ]
+        },
+        (240 // 32, 200 // 32): {
+            "settlements": [
+                {"id": "m_sv", "kind": "man", "camp": "son-viet", "level": 4, "x": 240, "y": 200, "fighting": False},
+            ]
+        },
+    }
+    gw = FakeGateway(
+        state,
+        overview=overview,
+        sectors=sectors,
+        quote_fn=lambda _sid, _x, _y: {"quote": {"allowed": False, "available": 0, "reason": "Hết lệnh trung cấp"}},
+    )
+    logs: list[str] = []
+    task = GoiManTask(
+        gw,
+        GoiManProfile(
+            avoid_other_city_radius=2,
+            bases={"c1": GoiManBaseConfig(base_id="c1", enabled=True, man_types=["uy-quoc", "son-viet"], army_ids=["a1"])},
+        ),
+        BattleTacticsConfig(),
+        notify=logs.append,
+    )
+    res = task.run_step()
+    assert res == "skipped_near_other_city"
+    assert gw.move_calls == []
+    assert any("1 mục tiêu" in m and "Lv.3+" in m for m in logs)
+
+
+def test_goi_man_direct_near_attack_not_blocked_by_other_city() -> None:
+    state = _make_state(
+        x=100,
+        y=100,
+        armies=[_make_army("a1", morale=90)],
+        bag_stock={"man-token:basic": 0},
+    )
+    overview = {"patrols": [[102, 100, 1]]}
+    sectors = {
+        (102 // 32, 100 // 32): {
+            "settlements": [
+                {"id": "m_close", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 102, "y": 100, "fighting": False},
+                {"id": "c_enemy", "kind": "city", "login": "Rival", "own": False, "level": 3, "origin": {"x": 103, "y": 100}, "mapSide": 3, "x": 103, "y": 100},
+            ]
+        }
+    }
+    gw = FakeGateway(state, overview=overview, sectors=sectors)
+    task = GoiManTask(
+        gw,
+        GoiManProfile(
+            avoid_other_city_radius=2,
+            bases={"c1": GoiManBaseConfig(base_id="c1", enabled=True, near_radius=6, man_types=["uy-quoc"], army_ids=["a1"])},
+        ),
+        BattleTacticsConfig(),
+        notify=lambda _m: None,
+    )
+    res = task.run_step()
+    assert res == "launched"
+    assert gw.move_calls == []
+    assert gw.district_calls and gw.district_calls[0][0] == "launch-campaign"
+
+
+def test_goi_man_friendly_logins_getter_exempts_multi_account() -> None:
+    state = _make_state(
+        armies=[_make_army("a1", morale=90)],
+        bag_stock={"man-token:basic": 5},
+    )
+    overview = {"patrols": [[200, 200, 1]]}
+    sectors = {
+        (200 // 32, 200 // 32): {
+            "settlements": [
+                {"id": "m_uq", "kind": "man", "camp": "uy-quoc", "level": 1, "x": 200, "y": 200, "fighting": False},
+                {"id": "op_alt", "kind": "outpost", "login": "MyAltLord", "own": False, "level": 1, "x": 201, "y": 200},
+            ]
+        }
+    }
+    gw = FakeGateway(state, overview=overview, sectors=sectors)
+    task = GoiManTask(
+        gw,
+        GoiManProfile(
+            avoid_other_city_radius=2,
+            bases={"c1": GoiManBaseConfig(base_id="c1", enabled=True, man_types=["uy-quoc"], army_ids=["a1"])},
+        ),
+        BattleTacticsConfig(),
+        friendly_logins_getter=lambda: frozenset({"myaltlord"}),
+        notify=lambda _m: None,
+    )
+    assert task.run_step() == "called_and_launched"
+    assert len(gw.move_calls) == 1
+    assert gw.move_calls[0][0] == "m_uq"

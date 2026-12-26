@@ -74,10 +74,12 @@ from .catalog import (
     CAMPAIGN_LABELS,
     CIVIC_AID_LABELS,
     DEFAULT_BASE_URL,
+    DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS,
     DEFAULT_GOI_MAN_NEAR_RADIUS,
     FORMATIONS,
     GEAR_CATALOG,
     GEAR_ORDER,
+    GOI_MAN_AVOID_MIN_CITY_LEVEL,
     LOG_CHANNEL_LABELS,
     MAN_CATALOG,
     MAN_LABELS,
@@ -85,7 +87,9 @@ from .catalog import (
     MAN_TOKENS,
     MAN_TOKEN_ORDER,
     MAX_CAMPAIGN_ARMIES,
+    MAX_GOI_MAN_AVOID_OTHER_RADIUS,
     MAX_GOI_MAN_NEAR_RADIUS,
+    MIN_GOI_MAN_AVOID_OTHER_RADIUS,
     MIN_GOI_MAN_NEAR_RADIUS,
     REFILL_MODES,
     read_man_token_stock,
@@ -143,6 +147,7 @@ from .tasks.binh_man import (
     ManMapScanner,
     TargetLockRegistry,
     claim_ready_man_emblems,
+    normalize_friendly_logins,
     scan_man_sites_for_base,
     summarize_festival_status,
 )
@@ -216,6 +221,7 @@ class AccountSession:
         event_cb: Optional[Callable[[str, str, dict[str, Any]], None]] = None,
         caller_lookup_cb: Optional[Callable[[str, str], tuple[Optional[DThienHaGateway], str, str]]] = None,
         helper_candidates_cb: Optional[Callable[[str, str], list[dict[str, Any]]]] = None,
+        friendly_logins_cb: Optional[Callable[[str], frozenset[str]]] = None,
     ):
         self.entry = entry
         self.base_dir = base_dir
@@ -224,6 +230,7 @@ class AccountSession:
         self._event_cb = event_cb
         self._caller_lookup_cb = caller_lookup_cb
         self._helper_candidates_cb = helper_candidates_cb
+        self._friendly_logins_cb = friendly_logins_cb
         self.key = entry.canonical_key
         self.logger = setup_logger(
             f"dthienha.acc.{safe_filename_part(self.key)}",
@@ -1517,6 +1524,7 @@ class AccountSession:
                 lambda: BattleTacticsConfig.from_profile(self.profile.battle),
                 binh_man_profile_getter=lambda: self.profile.binh_man,
                 caller_resolver=self._resolve_helper_caller,
+                friendly_logins_getter=self._list_friendly_logins,
                 order_guard=self.order_guard,
                 locks=self.man_locks,
                 scanner=scanner,
@@ -1642,6 +1650,23 @@ class AccountSession:
         if self._helper_candidates_cb is None:
             return []
         return self._helper_candidates_cb(self.key, self.entry.server_id)
+
+    def own_login_names(self) -> frozenset[str]:
+        return normalize_friendly_logins(
+            (
+                self.entry.username,
+                self.session_info.login if self.session_info is not None else "",
+                ((self.last_state or {}).get("user") or {}).get("login")
+                if isinstance(self.last_state, dict)
+                else "",
+            )
+        )
+
+    def _list_friendly_logins(self) -> frozenset[str]:
+        names = set(self.own_login_names())
+        if self._friendly_logins_cb is not None:
+            names.update(self._friendly_logins_cb(self.entry.server_id))
+        return frozenset(names)
 
     def sync_goi_man_bases(self) -> dict[str, Any]:
         """Đồng bộ bảo toàn danh sách Căn cứ Gọi Man (Thành trì + Doanh trại) từ máy chủ."""
@@ -2554,15 +2579,19 @@ class WorkspaceManager:
         self.sessions: dict[str, AccountSession] = {}
         self._login_jobs: dict[str, BrowserLoginJob] = {}
         for key, entry in self.registry.accounts.items():
-            self.sessions[key] = AccountSession(
-                entry,
-                base_dir=base_dir,
-                cookie_store=self.cookie_store,
-                task_state_store=self.task_state_store,
-                event_cb=self._broadcast,
-                caller_lookup_cb=self.resolve_helper_gateway,
-                helper_candidates_cb=self.list_helper_candidates,
-            )
+            self.sessions[key] = self._make_session(entry)
+
+    def _make_session(self, entry: AccountEntry) -> AccountSession:
+        return AccountSession(
+            entry,
+            base_dir=self.base_dir,
+            cookie_store=self.cookie_store,
+            task_state_store=self.task_state_store,
+            event_cb=self._broadcast,
+            caller_lookup_cb=self.resolve_helper_gateway,
+            helper_candidates_cb=self.list_helper_candidates,
+            friendly_logins_cb=self.list_friendly_logins,
+        )
 
     def resolve_helper_gateway(
         self,
@@ -2601,6 +2630,17 @@ class WorkspaceManager:
                 }
             )
         return out
+
+    def list_friendly_logins(self, server_id: str) -> frozenset[str]:
+        srv_up = str(server_id or "").strip().upper()
+        names: set[str] = set()
+        with self._lock:
+            sessions = list(self.sessions.values())
+        for sess in sessions:
+            if sess.entry.server_id.strip().upper() != srv_up:
+                continue
+            names.update(sess.own_login_names())
+        return frozenset(names)
 
     def subscribe(self, listener: Callable[[str, str, dict[str, Any]], None]) -> None:
         with self._lock:
@@ -2671,15 +2711,7 @@ class WorkspaceManager:
                 key = existing_key
             else:
                 key = entry.canonical_key
-                sess = AccountSession(
-                    entry,
-                    base_dir=self.base_dir,
-                    cookie_store=self.cookie_store,
-                    task_state_store=self.task_state_store,
-                    event_cb=self._broadcast,
-                    caller_lookup_cb=self.resolve_helper_gateway,
-                    helper_candidates_cb=self.list_helper_candidates,
-                )
+                sess = self._make_session(entry)
                 self.sessions[key] = sess
             self.registry.accounts[key] = entry
             self.registry.last_account = key
@@ -2938,6 +2970,10 @@ class WorkspaceManager:
             "goi_man_default_near_radius": DEFAULT_GOI_MAN_NEAR_RADIUS,
             "goi_man_min_near_radius": MIN_GOI_MAN_NEAR_RADIUS,
             "goi_man_max_near_radius": MAX_GOI_MAN_NEAR_RADIUS,
+            "goi_man_default_avoid_other_radius": DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS,
+            "goi_man_min_avoid_other_radius": MIN_GOI_MAN_AVOID_OTHER_RADIUS,
+            "goi_man_max_avoid_other_radius": MAX_GOI_MAN_AVOID_OTHER_RADIUS,
+            "goi_man_avoid_min_city_level": GOI_MAN_AVOID_MIN_CITY_LEVEL,
             "stage_modes": STAGE_MODES,
             "formations": FORMATIONS,
             "tactics": TACTICS,

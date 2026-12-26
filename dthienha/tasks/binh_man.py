@@ -23,7 +23,7 @@ import logging
 import math
 import threading
 import time
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Iterable, Optional, Union
 
 from ..battle import (
     BattleTacticsConfig,
@@ -36,6 +36,7 @@ from ..battle import (
 )
 from ..catalog import (
     FESTIVAL_MAN_ORDER,
+    GOI_MAN_AVOID_MIN_CITY_LEVEL,
     MAN_CATALOG,
     MAN_ID_TO_LEVEL,
     MAN_LEVEL_TO_ID,
@@ -72,6 +73,7 @@ _LOCK_TTL_SECONDS = 900.0
 _OVERVIEW_CACHE_TTL_S = 10.0
 _FESTIVAL_CACHE_TTL_S = 25.0
 _MAX_MOVE_QUOTE_CANDIDATES = 12
+_MAX_SETTLEMENT_SIDE_PAD = 2  # Thành cấp 3 có mapSide=3 → origin có thể nằm lùi 2 ô sang sector kề
 _MORALE_LAUNCH_MARGIN_S = 5.0
 _FESTIVAL_BLOCK_INFO: dict[str, tuple[str, str]] = {
     "inactive": ("festival_inactive", "⏸️ [{label}] Sự kiện Quân hội chưa mở hoặc đã kết thúc — tạm chờ."),
@@ -355,6 +357,66 @@ class FestivalQuotaTracker:
         return [], ""
 
 
+@dataclass
+class PullableSiteStats:
+    skipped_near_other: int = 0
+
+
+def normalize_friendly_logins(logins: Optional[Iterable[str]]) -> frozenset[str]:
+    if not logins:
+        return frozenset()
+    return frozenset(str(x or "").strip().lower() for x in logins if str(x or "").strip())
+
+
+def _settlement_is_avoided_other_player(
+    s: dict[str, Any],
+    friendly_logins: frozenset[str],
+    *,
+    min_city_level: int = GOI_MAN_AVOID_MIN_CITY_LEVEL,
+) -> bool:
+    # Bundle game dùng `kind !== "man"` và `kind !== "outpost"` cho Thành trì (thường không gắn `kind="city"`).
+    if not isinstance(s, dict) or s.get("kind") == "man":
+        return False
+    if bool(s.get("own")):
+        return False
+    login = str(s.get("login") or "").strip().lower()
+    if login and login in friendly_logins:
+        return False
+    if s.get("kind") == "outpost":
+        return True
+    if bool(s.get("building")):
+        return False
+    try:
+        level = int(s.get("level") or 0)
+    except (TypeError, ValueError):
+        level = 0
+    return level >= int(min_city_level)
+
+
+def _chebyshev_distance_to_settlement(mx: int, my: int, s: dict[str, Any]) -> Optional[int]:
+    origin = s.get("origin")
+    raw_x: Any = None
+    raw_y: Any = None
+    if isinstance(origin, dict):
+        raw_x = origin.get("x")
+        raw_y = origin.get("y")
+    if raw_x is None or raw_y is None:
+        raw_x = s.get("x")
+        raw_y = s.get("y")
+    if raw_x is None or raw_y is None:
+        return None
+    try:
+        ox = int(raw_x)
+        oy = int(raw_y)
+    except (TypeError, ValueError):
+        return None
+    try:
+        side = max(1, int(s.get("mapSide") or 1))
+    except (TypeError, ValueError):
+        side = 1
+    return max(0, ox - mx, mx - (ox + side - 1), oy - my, my - (oy + side - 1))
+
+
 class ManMapScanner:
     """Quét Trại Man 2 tầng (`overview` → `sector`) có cache ngắn hạn theo chu kỳ."""
 
@@ -422,6 +484,45 @@ class ManMapScanner:
                 counts[camp_id] += 1
         return counts
 
+    def has_other_player_settlement_near(
+        self,
+        mx: int,
+        my: int,
+        radius: int,
+        *,
+        friendly_logins: Optional[Iterable[str]] = None,
+        min_city_level: int = GOI_MAN_AVOID_MIN_CITY_LEVEL,
+        force_refresh: bool = False,
+        fresh_sectors: Optional[set[tuple[int, int]]] = None,
+    ) -> bool:
+        """Kiểm tra có Thành trì Lv.3+ (hoặc Doanh trại) của người chơi khác nằm trong `radius` ô (Chebyshev tới mép)."""
+        r = max(0, int(radius))
+        if r <= 0:
+            return False
+        friendly = normalize_friendly_logins(friendly_logins)
+        x_lo = max(0, int(mx) - r - _MAX_SETTLEMENT_SIDE_PAD)
+        x_hi = min(WORLD_MAP_SIZE - 1, int(mx) + r)
+        y_lo = max(0, int(my) - r - _MAX_SETTLEMENT_SIDE_PAD)
+        y_hi = min(WORLD_MAP_SIZE - 1, int(my) + r)
+        cx_lo, cx_hi = x_lo // MAP_SECTOR_SIZE, x_hi // MAP_SECTOR_SIZE
+        cy_lo, cy_hi = y_lo // MAP_SECTOR_SIZE, y_hi // MAP_SECTOR_SIZE
+        for cy in range(cy_lo, cy_hi + 1):
+            for cx in range(cx_lo, cx_hi + 1):
+                key = (cx, cy)
+                should_refresh = force_refresh and (fresh_sectors is None or key not in fresh_sectors)
+                settlements = self._get_sector_settlements(cx, cy, force_refresh=should_refresh)
+                if fresh_sectors is not None and should_refresh:
+                    fresh_sectors.add(key)
+                for s in settlements:
+                    if not _settlement_is_avoided_other_player(
+                        s, friendly, min_city_level=min_city_level
+                    ):
+                        continue
+                    edge_dist = _chebyshev_distance_to_settlement(int(mx), int(my), s)
+                    if edge_dist is not None and edge_dist <= r:
+                        return True
+        return False
+
     def find_pullable_site(
         self,
         origin_x: int,
@@ -431,16 +532,25 @@ class ManMapScanner:
         owner_base_id: str = "",
         exclude_peers: Optional[list[ManPeer]] = None,
         locks: Optional[TargetLockRegistry] = None,
+        avoid_other_radius: int = 0,
+        friendly_logins: Optional[Iterable[str]] = None,
+        min_city_level: int = GOI_MAN_AVOID_MIN_CITY_LEVEL,
+        stats: Optional[PullableSiteStats] = None,
         force_refresh: bool = False,
     ) -> Optional[ManSite]:
         """Tìm 1 mục tiêu chưa giao chiến trên toàn bản đồ 512×512 để kéo bằng Man tộc lệnh.
 
         Ưu tiên mục tiêu nằm ngoài bán kính các Căn cứ Bình Man đang bật (`exclude_peers`),
         chỉ quay sang bãi trong vùng khi bên ngoài không còn mục tiêu khả dụng.
+        Khi `avoid_other_radius > 0`, chặn cứng mọi mục tiêu nằm sát Thành trì Lv.3+ hoặc
+        Doanh trại của người chơi khác (miễn trừ các tài khoản trong `friendly_logins`).
         """
         camp_id = str(man_type or "").strip()
         if camp_id not in MAN_CATALOG:
             return None
+        avoid_r = max(0, int(avoid_other_radius or 0))
+        friendly = normalize_friendly_logins(friendly_logins) if avoid_r > 0 else frozenset()
+        fresh_sectors: set[tuple[int, int]] = set()
         patrols = self._get_patrols(force_refresh=force_refresh)
         outside: list[tuple[float, int, int, int]] = []
         inside: list[tuple[float, int, int, int]] = []
@@ -460,10 +570,26 @@ class ManMapScanner:
         inside.sort(key=lambda item: (item[0], item[1], item[2]))
 
         for _dist, x, y, lv in outside + inside:
-            site = self._resolve_site(x, y, camp_id, lv, origin_x, origin_y, force_refresh=force_refresh)
+            sec_key = (max(0, x) // MAP_SECTOR_SIZE, max(0, y) // MAP_SECTOR_SIZE)
+            refresh_sec = force_refresh and sec_key not in fresh_sectors
+            site = self._resolve_site(x, y, camp_id, lv, origin_x, origin_y, force_refresh=refresh_sec)
+            if refresh_sec:
+                fresh_sectors.add(sec_key)
             if site is None or site.fighting:
                 continue
             if locks is not None and locks.is_locked_by_other(site.site_id, owner_base_id):
+                continue
+            if avoid_r > 0 and self.has_other_player_settlement_near(
+                site.x,
+                site.y,
+                avoid_r,
+                friendly_logins=friendly,
+                min_city_level=min_city_level,
+                force_refresh=force_refresh,
+                fresh_sectors=fresh_sectors,
+            ):
+                if stats is not None:
+                    stats.skipped_near_other += 1
                 continue
             return site
         return None

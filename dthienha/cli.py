@@ -30,12 +30,15 @@ from .catalog import (
     BUILDING_LABELS,
     CAMPAIGN_CATALOG,
     DEFAULT_BASE_URL,
+    DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS,
     DEFAULT_GOI_MAN_NEAR_RADIUS,
     GEAR_CATALOG,
     MAN_CATALOG,
     MAN_ORDER,
     MAX_CAMPAIGN_ARMIES,
+    MAX_GOI_MAN_AVOID_OTHER_RADIUS,
     MAX_GOI_MAN_NEAR_RADIUS,
+    MIN_GOI_MAN_AVOID_OTHER_RADIUS,
     MIN_GOI_MAN_NEAR_RADIUS,
     TARGET_MODES,
     TECH_LABELS,
@@ -73,7 +76,7 @@ from .profile import (
 )
 from .session_store import SessionCookieStore
 from .tasks.base import format_duration_s
-from .tasks.binh_man import BinhManTask, scan_man_sites_for_base
+from .tasks.binh_man import BinhManTask, normalize_friendly_logins, scan_man_sites_for_base
 from .tasks.goi_man import GoiManTask, scan_goi_man_sites_for_base
 from .tasks.building import BuildingTask
 from .tasks.craft import (
@@ -967,7 +970,13 @@ def _cmd_binh_man(args: argparse.Namespace) -> int:
     return _run_loop(engine, "Bình Man")
 
 
-def _resolve_cli_helper_caller(caller_key: str, server_id: str, cfg: dict) -> tuple[Optional[DThienHaGateway], str, str]:
+def _resolve_cli_helper_caller(
+    caller_key: str,
+    server_id: str,
+    cfg: dict,
+    *,
+    friendly_logins_sink: Optional[set[str]] = None,
+) -> tuple[Optional[DThienHaGateway], str, str]:
     """Khởi tạo gateway Tài khoản Gọi hộ từ Kho Phiên cục bộ (không hỏi mật khẩu)."""
     ck = str(caller_key or "").strip()
     if not ck:
@@ -990,6 +999,8 @@ def _resolve_cli_helper_caller(caller_key: str, server_id: str, cfg: dict) -> tu
         info = login_with_cookie(sess, cookie_hdr, base_url=base_url)
     except Exception as exc:
         return None, ck, f"Phiên tài khoản gọi hộ lỗi/hết hạn: {exc}"
+    if friendly_logins_sink is not None and info.login:
+        friendly_logins_sink.add(str(info.login).strip().lower())
     gw = DThienHaGateway(sess, info.user_id, base_url=base_url)
     install_response_cookie_hook(sess, base_url=base_url)
     return gw, entry.canonical_key, ""
@@ -1004,6 +1015,11 @@ def _cmd_goi_man(args: argparse.Namespace) -> int:
 
     if args.auto_claim_emblems:
         gm.auto_claim_emblems = True
+    if args.avoid_other_radius is not None:
+        gm.avoid_other_city_radius = max(
+            MIN_GOI_MAN_AVOID_OTHER_RADIUS,
+            min(MAX_GOI_MAN_AVOID_OTHER_RADIUS, int(args.avoid_other_radius)),
+        )
     if args.caller_key is not None:
         ck = str(args.caller_key).strip()
         if ck:
@@ -1014,12 +1030,29 @@ def _cmd_goi_man(args: argparse.Namespace) -> int:
             gm.caller_account_key = ""
 
     caller_cache: dict[str, tuple[Optional[DThienHaGateway], str, str]] = {}
+    registry = AccountRegistryStore().load()
+    srv_up = str(server_id or "").strip().upper()
+    live_friendly_logins: set[str] = set(
+        normalize_friendly_logins(
+            [
+                entry.username
+                for entry in registry.accounts.values()
+                if entry.server_id.strip().upper() == srv_up
+            ]
+            + [username]
+        )
+    )
 
     def _caller_resolver(key: str) -> tuple[Optional[DThienHaGateway], str, str]:
         if key == f"{username} @ {server_id}":
             return None, key, "Tài khoản Gọi hộ phải khác tài khoản chính."
         if key not in caller_cache:
-            caller_cache[key] = _resolve_cli_helper_caller(key, server_id, cfg)
+            caller_cache[key] = _resolve_cli_helper_caller(
+                key,
+                server_id,
+                cfg,
+                friendly_logins_sink=live_friendly_logins,
+            )
         return caller_cache[key]
 
     state = gw.get_state(full_sync=True)
@@ -1095,6 +1128,7 @@ def _cmd_goi_man(args: argparse.Namespace) -> int:
         BattleTacticsConfig.from_profile(bp),
         binh_man_profile_getter=lambda: profile.binh_man,
         caller_resolver=_caller_resolver,
+        friendly_logins_getter=lambda: frozenset(live_friendly_logins),
         notify=lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True),
     )
     if args.once:
@@ -1419,6 +1453,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_gm.add_argument("--from-city", default=None, help="Thành quản quân cho Doanh trại")
     p_gm.add_argument("--man-types", default=None, help="Danh sách bộ tộc/Quân hội cách nhau dấu phẩy")
     p_gm.add_argument("--near-radius", type=int, default=None, help=f"Bán kính gần quanh căn cứ ({MIN_GOI_MAN_NEAR_RADIUS}..{MAX_GOI_MAN_NEAR_RADIUS} ô)")
+    p_gm.add_argument(
+        "--avoid-other-radius",
+        type=int,
+        default=None,
+        help=(
+            f"Bán kính né Thành Lv.3+/Doanh trại người chơi khác "
+            f"({MIN_GOI_MAN_AVOID_OTHER_RADIUS}..{MAX_GOI_MAN_AVOID_OTHER_RADIUS} ô, 0 = tắt, mặc định {DEFAULT_GOI_MAN_AVOID_OTHER_RADIUS})"
+        ),
+    )
     p_gm.add_argument("--caller-key", default=None, help="Khóa Tài khoản Gọi hộ đã lưu phiên cùng máy chủ (VD: 'helper @ S1')")
     p_gm.add_argument("--armies", default=None, help="Danh sách army_id cách nhau dấu phẩy")
     p_gm.add_argument("--min-morale", type=int, default=None, help="Sĩ khí tối thiểu (20..100)")
