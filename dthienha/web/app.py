@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import hashlib
 import os
 from pathlib import Path
+import sys
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
@@ -19,7 +20,16 @@ from ..profile import Profile
 from ..runtime import WorkspaceManager
 from ..security import SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, WEB_COOKIE_SECURE_ENV, WebAdminAuth
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+def _resolve_static_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cand = Path(meipass) / "dthienha" / "web" / "static"
+        if cand.is_dir():
+            return cand
+    return Path(__file__).resolve().parent / "static"
+
+
+STATIC_DIR = _resolve_static_dir()
 
 _NO_CACHE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-cache, no-store, must-revalidate",

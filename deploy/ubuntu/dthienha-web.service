@@ -1,0 +1,19 @@
+[Unit]
+Description=D-Game Thien Ha Auto Bot & Web Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dthienha
+Group=dthienha
+WorkingDirectory=/var/lib/dthienha
+EnvironmentFile=-/etc/dthienha/env
+ExecStart=/usr/local/bin/DThienHaWeb
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

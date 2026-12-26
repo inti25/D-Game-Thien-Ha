@@ -1363,3 +1363,23 @@ def test_wounded_and_healing_status_in_state_binhman_and_web_ui(tmp_path):
     assert "formatArmyStatus(a)" in app_js
     # Overview tab must use formatArmyStatus(a) instead of raw status
     assert '<td>${esc(formatArmyStatus(a))}</td>' in app_js
+
+
+def test_resolve_static_dir_prefers_pyinstaller_meipass(tmp_path, monkeypatch):
+    import sys
+    from dthienha.web import app as web_app
+
+    default_static = web_app.Path(web_app.__file__).resolve().parent / "static"
+
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    assert web_app._resolve_static_dir() == default_static
+
+    empty_meipass = tmp_path / "empty_bundle"
+    empty_meipass.mkdir()
+    monkeypatch.setattr(sys, "_MEIPASS", str(empty_meipass), raising=False)
+    assert web_app._resolve_static_dir() == default_static
+
+    bundled_static = tmp_path / "bundle" / "dthienha" / "web" / "static"
+    bundled_static.mkdir(parents=True)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "bundle"), raising=False)
+    assert web_app._resolve_static_dir() == bundled_static

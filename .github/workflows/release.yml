@@ -1,0 +1,190 @@
+name: Build & Release D-Game Thiên Hạ (Windows + Ubuntu Web)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tên Tag Release (ví dụ: v0.1.0; để trống nếu chỉ build artifact)'
+        required: false
+        default: ''
+      draft:
+        description: 'Tạo bản nháp (Draft Release)'
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Tạo bản thử nghiệm (Pre-release)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Desktop & Web Exe
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[web,dev]" pyinstaller
+
+      - name: Run unit tests
+        run: |
+          python -m pytest -q
+
+      - name: Build Desktop & Web executables with PyInstaller
+        run: |
+          pyinstaller DThienHa.spec --clean --noconfirm
+          pyinstaller DThienHaWeb.spec --clean --noconfirm
+
+      - name: Smoke test Web executable
+        run: |
+          .\dist\DThienHaWeb.exe --help
+
+      - name: Prepare Windows Release Package & Checksums
+        id: package
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } elseif ($env:INPUT_RELEASE_TAG) { $env:INPUT_RELEASE_TAG } else { "latest" }
+          $zipName = "DThienHa-$ver-win64.zip"
+
+          New-Item -ItemType Directory -Path "dist/package" -Force | Out-Null
+          Copy-Item "dist/DThienHa.exe" -Destination "dist/package/"
+          Copy-Item "dist/DThienHaWeb.exe" -Destination "dist/package/"
+          if (Test-Path "config.example.json") { Copy-Item "config.example.json" -Destination "dist/package/" }
+
+          Compress-Archive -Path "dist/package/*" -DestinationPath "dist/$zipName" -Force
+
+          $exeHash = (Get-FileHash -Algorithm SHA256 "dist/DThienHa.exe").Hash
+          $webHash = (Get-FileHash -Algorithm SHA256 "dist/DThienHaWeb.exe").Hash
+          $zipHash = (Get-FileHash -Algorithm SHA256 "dist/$zipName").Hash
+
+          @(
+              "$exeHash  DThienHa.exe",
+              "$webHash  DThienHaWeb.exe",
+              "$zipHash  $zipName"
+          ) | Set-Content -Path "dist/checksums-win64.txt" -Encoding utf8
+
+          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          echo "tag_name=$ver" >> $env:GITHUB_OUTPUT
+        env:
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DThienHa-Windows
+          path: |
+            dist/DThienHa.exe
+            dist/DThienHaWeb.exe
+            dist/*.zip
+            dist/checksums-win64.txt
+          if-no-files-found: error
+
+  build-ubuntu-web:
+    name: Build Ubuntu Web Binary (linux-amd64)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[web,dev]" pyinstaller
+
+      - name: Run unit tests
+        run: |
+          python -m pytest -q
+
+      - name: Build Ubuntu Web binary
+        run: |
+          pyinstaller DThienHaWeb.spec --clean --noconfirm
+          chmod +x dist/DThienHaWeb
+
+      - name: Smoke test Ubuntu Web binary
+        run: |
+          ./dist/DThienHaWeb --help
+
+      - name: Package Ubuntu Web Binary & Checksums
+        id: package_linux
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VER="$GITHUB_REF_NAME"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            VER="$INPUT_RELEASE_TAG"
+          else
+            VER="latest"
+          fi
+          TAR_NAME="DThienHaWeb-${VER}-linux-amd64.tar.gz"
+          mkdir -p dist/linux-pkg
+          cp dist/DThienHaWeb dist/linux-pkg/
+          cp deploy/ubuntu/dthienha-web.service dist/linux-pkg/
+          cp deploy/ubuntu/env.example dist/linux-pkg/
+          cp deploy/ubuntu/nginx-dthienha.conf dist/linux-pkg/
+          cp deploy/ubuntu/install.sh dist/linux-pkg/
+          chmod +x dist/linux-pkg/install.sh
+          tar -czf "dist/${TAR_NAME}" -C dist/linux-pkg .
+          (cd dist && sha256sum DThienHaWeb "${TAR_NAME}" > checksums-linux-amd64.txt)
+          echo "tar_name=${TAR_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${VER}" >> "$GITHUB_OUTPUT"
+        env:
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+
+      - name: Upload Ubuntu Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DThienHaWeb-Ubuntu-amd64
+          path: |
+            dist/DThienHaWeb
+            dist/*.tar.gz
+            dist/checksums-linux-amd64.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-ubuntu-web]
+    if: github.event_name == 'push' || github.event.inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: Release ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.release_tag }}
+          draft: ${{ inputs.draft || false }}
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          files: |
+            artifacts/**/*
